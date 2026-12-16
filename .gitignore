@@ -1,0 +1,25 @@
+# Build outputs
+build/
+bin/
+*.o
+*.so
+*.a
+
+# Runtime logs & profiling artifacts
+logs/
+*.log
+*.nsys-rep
+*.sqlite
+*.qdstrm
+
+# Local model checkpoints & packed Engram shards
+models/
+engram/
+*.safetensors
+engram-l*.bin
+*.tmp
+
+# Editor & OS files
+.DS_Store
+.vscode/
+*.swp
