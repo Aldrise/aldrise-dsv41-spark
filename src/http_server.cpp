@@ -1520,6 +1520,18 @@ int run_http_server(AldriseDsv41Engine& engine, const BpeTokenizer& tokenizer,
                 ::close(cfd);
                 continue;
             }
+            if (engine.max_seq_len() > 0 && (int)prompt_ids.size() >= engine.max_seq_len()) {
+                // Without this check generate() refuses the prompt and the client gets an empty 200.
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                              "{\"error\":{\"message\":\"prompt is %zu tokens; this server's limit is %d tokens "
+                              "including the reply (start the server with a larger --max-seq-len)\","
+                              "\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+                              prompt_ids.size(), engine.max_seq_len());
+                send_json(cfd, 400, "Bad Request", msg);
+                ::close(cfd);
+                continue;
+            }
 
             long long created = unix_time_now();
             std::string id;

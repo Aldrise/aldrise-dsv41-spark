@@ -744,6 +744,9 @@ public:
     bool init(const Config& cfg);
     void shutdown();
 
+    // Prompt + generation budget in tokens (Config::max_seq_len); 0 before init().
+    int max_seq_len() const;
+
     // Worker loop for ranks 1 and 2 (runs in lockstep with rank 0 via `Tp3RdmaComm::broadcast_cmd`)
     void run_worker_loop();
 

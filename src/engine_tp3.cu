@@ -1120,6 +1120,10 @@ void AldriseDsv41Engine::run_worker_loop() {
     }
 }
 
+int AldriseDsv41Engine::max_seq_len() const {
+    return (impl_ && impl_->initialized) ? impl_->cfg.max_seq_len : 0;
+}
+
 bool AldriseDsv41Engine::generate(const std::vector<int32_t>& prompt_ids,
                                   const GenerationParams& params,
                                   std::vector<int32_t>* out_ids,
