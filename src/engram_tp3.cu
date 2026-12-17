@@ -536,6 +536,10 @@ struct EngramTp3Runtime::Impl {
     uint32_t offsets[2][24];
 
     std::vector<uint64_t> shadow_tags[2];
+    // Entries the current batch has looked up or inserted. When the table is full, an insert may
+    // only replace an entry that is not marked, so it never evicts a row the same batch still reads.
+    std::vector<uint32_t> shadow_pin[2];
+    uint32_t shadow_epoch[2] = {0u, 0u};
 
     uint64_t* d_tags[2] = {nullptr, nullptr};
     uint8_t* d_fp8[2] = {nullptr, nullptr};
@@ -620,6 +624,8 @@ struct EngramTp3Runtime::Impl {
             if (d_scales[s]) { cudaFree(d_scales[s]); d_scales[s] = nullptr; }
             shadow_tags[s].clear();
             shadow_tags[s].shrink_to_fit();
+            shadow_pin[s].clear();
+            shadow_pin[s].shrink_to_fit();
             slot_miss_vec[s].clear();
         }
         if (h_hash_pinned) { cudaFreeHost(h_hash_pinned); h_hash_pinned = nullptr; }
@@ -661,18 +667,47 @@ struct EngramTp3Runtime::Impl {
         return -1;
     }
 
+    // Start a new lookup batch: clears every pin in O(1).
+    void shadow_begin_batch(int slot) {
+        if (++shadow_epoch[slot] == 0u) {
+            std::fill(shadow_pin[slot].begin(), shadow_pin[slot].end(), 0u);
+            shadow_epoch[slot] = 1u;
+        }
+    }
+
+    // shadow_find() that also pins a hit, so a later insert in the same batch cannot evict it.
+    int shadow_find_pin(int slot, uint64_t tag) {
+        int idx = shadow_find(slot, tag);
+        if (idx >= 0) shadow_pin[slot][size_t(idx)] = shadow_epoch[slot];
+        return idx;
+    }
+
     int shadow_insert(int slot, uint64_t tag) {
         auto& v = shadow_tags[slot];
+        auto& pin = shadow_pin[slot];
+        const uint32_t ep = shadow_epoch[slot];
         uint32_t idx = uint32_t(engram_splitmix64(tag)) & cap_mask;
         for (uint32_t i = 0; i < uint32_t(cap); ++i) {
             if (v[idx] == 0ULL) {
                 v[idx] = tag;
+                pin[idx] = ep;
                 return int(idx);
             }
             idx = (idx + 1u) & cap_mask;
         }
-        idx = uint32_t(engram_splitmix64(tag)) & cap_mask;
+        // Table full: replace the first entry, from the home slot on, that this batch does not use.
+        // The table has no empty slots now, so the device probe (engram_probe_tag) walks until it
+        // finds the tag wherever it lands. Only if the batch alone fills the table do we fall back to
+        // the home slot (the old behaviour).
+        const uint32_t home = uint32_t(engram_splitmix64(tag)) & cap_mask;
+        idx = home;
+        for (uint32_t i = 0; i < uint32_t(cap); ++i) {
+            if (pin[idx] != ep) break;
+            idx = (idx + 1u) & cap_mask;
+        }
+        if (pin[idx] == ep) idx = home;
         v[idx] = tag;
+        pin[idx] = ep;
         return int(idx);
     }
 
@@ -761,13 +796,14 @@ struct EngramTp3Runtime::Impl {
 
     void gather_misses(int slot, const uint32_t* hash_ids, size_t ncols) {
         scratch_miss.clear();
+        shadow_begin_batch(slot);
         uint64_t lo = files[slot].lo;
         uint64_t hi = files[slot].hi;
         for (size_t i = 0; i < ncols; ++i) {
             uint64_t row = uint64_t(hash_ids[i]);
             if (row >= lo && row < hi) {
                 uint64_t tag = row + 1ULL;
-                if (shadow_find(slot, tag) < 0) scratch_miss.push_back(tag);
+                if (shadow_find_pin(slot, tag) < 0) scratch_miss.push_back(tag);
             }
         }
         if (scratch_miss.size() > 1) {
@@ -974,6 +1010,8 @@ struct EngramTp3Runtime::Impl {
 
         for (int slot = 0; slot < 2; ++slot) {
             shadow_tags[slot].assign(size_t(cap), 0ULL);
+            shadow_pin[slot].assign(size_t(cap), 0u);
+            shadow_epoch[slot] = 0u;
         }
 
         for (int slot = 0; slot < 2; ++slot) {
@@ -1068,6 +1106,7 @@ struct EngramTp3Runtime::Impl {
         compute_hash_from_hist(slot, start_pos, M, h_hash_slot[slot]);
         auto& mv = slot_miss_vec[slot];
         mv.clear();
+        shadow_begin_batch(slot);
         const uint64_t lo = files[slot].lo;
         const uint64_t hi = files[slot].hi;
         const size_t ncols = size_t(M) * ENGRAM_HASH_COLS;
@@ -1076,7 +1115,7 @@ struct EngramTp3Runtime::Impl {
             const uint64_t row = uint64_t(hids[i]);
             if (row >= lo && row < hi) {
                 const uint64_t tag = row + 1ULL;
-                if (shadow_find(slot, tag) < 0) mv.push_back(tag);
+                if (shadow_find_pin(slot, tag) < 0) mv.push_back(tag);
             }
         }
         if (mv.size() > 1) {
