@@ -43,6 +43,8 @@ bool batch_run_prefill_chunk(int bank, const batch::Request& req,
         std::memcpy(begin.tokens, &req.cfg.seed, sizeof(req.cfg.seed));
         std::memcpy(begin.tokens + 2, &req.cfg.temperature, sizeof(req.cfg.temperature));
         begin.tokens[4] = bank;
+        begin.tokens[8] = req.cfg.starts_in_think ? 1 : 0;
+        begin.tokens[9] = req.cfg.max_think_tokens;
         begin.tokens[10] = 1;
         begin.tokens[11] = req.cfg.prefix_cache ? 1 : 0; // FIX C warm snapshot
         if (!comm.broadcast_cmd(&begin) || !begin_request(begin)) return false;
@@ -677,6 +679,9 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         bc.temperature = cmd.slots[s].temperature;
         bc.seed = cmd.slots[s].seed;
         bc.prompt_len = L[s];
+        bc.starts_in_think = (cmd.slots[s].flags & batch::kPlanFlagStartsInThink) != 0;
+        bc.max_think_tokens = cmd.slots[s].reserved;
+        bc.think_st.reset(bc.starts_in_think);
         if ((cmd.slots[s].flags & batch::kPlanFlagPrefixCache) &&
             L[s] >= prefix::minimum) {
             nsa_state.select_slot(bank);
@@ -825,6 +830,9 @@ GenerationParams batch_make_gp(const batch::Request& req, bool prefix_cache) con
     gp.prefix_cache = prefix_cache;
     gp.cache_salt = req.cfg.cache_salt;
     gp.echo_logprobs = req.cfg.echo_logprobs;
+    gp.chat_top_logprobs = req.cfg.chat_top_logprobs;
+    gp.starts_in_think = req.cfg.starts_in_think;
+    gp.max_think_tokens = req.cfg.max_think_tokens;
     return gp;
 }
 
@@ -865,8 +873,13 @@ void batch_run_exclusive(const batch::RequestPtr& req, int64_t /*t_ms*/) {
     const bool warm_hit = batch_prefix_request_hit(*req);
     GenerationParams gp = batch_make_gp(*req, warm_hit);
     const int P = int(req->prompt_ids.size());
+    excl_save_warm_b0_req_ = !warm_hit && req->cfg.prefix_cache && !req->cfg.echo_logprobs &&
+                             req->cfg.temperature == 0.0f && req->cfg.chat_top_logprobs >= 0 &&
+                             P >= prefix::minimum;
     req->prompt_logprobs.clear();
     if (req->cfg.echo_logprobs) gp.out_logprobs = &req->prompt_logprobs;
+    req->first_logprobs = FirstTokenLogprobs{};
+    if (req->cfg.chat_top_logprobs >= 0) gp.out_first_logprobs = &req->first_logprobs;
 
     BatchExclusiveAdapter adapter;
     adapter.im = this;
@@ -881,6 +894,8 @@ void batch_run_exclusive(const batch::RequestPtr& req, int64_t /*t_ms*/) {
     }
     const bool ok = owner->generate(req->prompt_ids, gp, nullptr, &gm,
                                     &BatchExclusiveAdapter::on_token, &adapter);
+    excl_save_warm_b0_req_ = false;
+    if (ok && batch_warm_valid_[0]) batch_warm_salt_[0] = req->cfg.cache_salt;
     const double elapsed = now_ms() - t0;
 
     req->metrics.prompt_tokens = gm.prompt_tokens ? gm.prompt_tokens : P;
@@ -949,6 +964,8 @@ bool batch_warm_restore_local(const batch::BatchSlotPlan& p, int32_t* out_anchor
     }
     if (!batch_warm_snap_[bank].transfer(nsa_state, final_normed, false, stream))
         return false;
+    chat_top_lp_k_ = (p.reserved > 0) ? std::min(20, p.reserved - 1) : -1;
+    first_lp_host_ = FirstTokenLogprobs{};
     if (!evaluate_anchor(p.pos)) return false;
     auto& bc = batch_ctx_[size_t(bank)];
     bc.temperature = p.temperature;
@@ -956,6 +973,10 @@ bool batch_warm_restore_local(const batch::BatchSlotPlan& p, int32_t* out_anchor
     bc.host_seq = batch_warm_tokens_[bank];
     batch_sam_reset_bank(bank);
     batch_sam_commit_bank(bank, bc.host_seq);
+    bc.prompt_len = p.pos;
+    bc.starts_in_think = (p.flags & batch::kPlanFlagStartsInThink) != 0;
+    bc.max_think_tokens = 0;
+    bc.think_st.reset(bc.starts_in_think);
     bc.pos = p.pos;
     bc.anchor_pos = p.pos - 1;
     bc.anchor = anchor_token;
@@ -982,6 +1003,9 @@ void batch_run_warm_replay(const batch::RequestPtr& req, int bank, int64_t /*t_m
     wcmd.slots[0].pos = P;
     wcmd.slots[0].temperature = req->cfg.temperature;
     wcmd.slots[0].seed = req->cfg.seed;
+    wcmd.slots[0].flags = req->cfg.starts_in_think ? batch::kPlanFlagStartsInThink : 0;
+    wcmd.slots[0].reserved = (req->cfg.chat_top_logprobs >= 0)
+        ? (std::min(20, req->cfg.chat_top_logprobs) + 1) : 0;
     batch::finalize_batch_cmd(wcmd);
     if (!comm.broadcast_batch_cmd(&wcmd)) {
         req->finish("error", true, int64_t(now_ms()));
@@ -992,6 +1016,8 @@ void batch_run_warm_replay(const batch::RequestPtr& req, int bank, int64_t /*t_m
         req->finish("error", true, int64_t(now_ms()));
         return;
     }
+    req->first_logprobs = FirstTokenLogprobs{};
+    if (req->cfg.chat_top_logprobs >= 0) req->first_logprobs = first_lp_host_;
     const double t_after_prefill = now_ms();
     req->metrics.prompt_tokens = P;
     req->metrics.prefix_cached_tokens = P;
@@ -1043,7 +1069,8 @@ void batch_run_warm_replay(const batch::RequestPtr& req, int bank, int64_t /*t_m
     gcmd.start_pos = P - 1;
     gcmd.rows = gp.max_tokens;
     gcmd.flags = (gp.use_dspark ? 1 : 0) | (gp.use_dual_sam ? 2 : 0) |
-                 (gp.ignore_eos ? 4 : 0) | (gp.adaptive_draft ? 8 : 0) | 64;
+                 (gp.ignore_eos ? 4 : 0) | (gp.adaptive_draft ? 8 : 0) | 64 |
+                 (gp.starts_in_think ? 128 : 0);
     gcmd.tokens[0] = anchor;
     gcmd.tokens[1] = P - 1;
     gcmd.tokens[2] = gp.min_draft;
@@ -1055,6 +1082,7 @@ void batch_run_warm_replay(const batch::RequestPtr& req, int bank, int64_t /*t_m
     gcmd.tokens[7] = gp.verify_cut ? 1 : 0;
     gcmd.tokens[8] = gp.draft_svd ? 1 : 0;
     gcmd.tokens[9] = bank + 1;
+    gcmd.tokens[10] = gp.max_think_tokens;
     if (!comm.broadcast_cmd(&gcmd)) {
         req->finish("error", true, int64_t(now_ms()));
         return;
@@ -1208,6 +1236,8 @@ bool batch_run_single_stream_round(int bank, batch::BatchScheduler& sched,
     gp.eos_token_id = req.cfg.eos_token_id;
     gp.ignore_eos = req.cfg.ignore_eos;
     gp.prefix_cache = false;
+    gp.starts_in_think = req.cfg.starts_in_think;
+    gp.max_think_tokens = req.cfg.max_think_tokens;
 
     // Broadcast the op=3 decode command to Ranks 1..3 (same layout as
     // generate(), plus bank+1 in tokens[9] for bank binding).
@@ -1217,6 +1247,7 @@ bool batch_run_single_stream_round(int bank, batch::BatchScheduler& sched,
     gcmd.rows = gp.max_tokens;
     gcmd.flags = (gp.use_dspark ? 1 : 0) | (gp.use_dual_sam ? 2 : 0) |
                  (gp.ignore_eos ? 4 : 0) | (gp.adaptive_draft ? 8 : 0) |
+                 (gp.starts_in_think ? 128 : 0) |
                  prefix::interruptible;
     gcmd.tokens[0] = s.anchor;
     gcmd.tokens[1] = s.pos - 1;
@@ -1229,6 +1260,7 @@ bool batch_run_single_stream_round(int bank, batch::BatchScheduler& sched,
     gcmd.tokens[7] = gp.verify_cut ? 1 : 0;
     gcmd.tokens[8] = gp.draft_svd ? 1 : 0;
     gcmd.tokens[9] = bank + 1;
+    gcmd.tokens[10] = gp.max_think_tokens;
     if (!comm.broadcast_cmd(&gcmd)) return false;
 
     batch_bind_bank(bank);
@@ -1619,6 +1651,7 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         int seed_lo = 0;
         int seed_hi = 0;
         int flags = 0;
+        int max_think_tokens = 0;
         float temperature = 0.0f;
         batch::SlotTreeMeta tree; // Wave 50: optional heterogeneous tree topology
         // request-side (rank0)
@@ -1638,6 +1671,7 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         a.valid_drafts = p.valid_drafts;
         a.pos = p.pos;
         a.flags = p.flags;
+        a.max_think_tokens = p.reserved;
         a.temperature = p.temperature;
         if (p.tree_n_nodes == uint8_t(p.rows) && p.rows >= 1 && p.rows <= batch::kMaxRowsPerSlot) {
             a.tree.n_nodes = p.tree_n_nodes;
@@ -2231,6 +2265,29 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         }
         engram.commit_tokens_host(o.accepted_tokens, a.pos, o.accepted_rows, stream);
         for (int r = 0; r < o.accepted_rows; ++r) host_seq.push_back(o.accepted_tokens[r]);
+        // Wave 61-B: deterministic opt-in thinking budget & loop guard (identical across all 4 TP ranks).
+        {
+            auto& bc_tg = batch_ctx_[size_t(a.bank)];
+            const int req_mt = a.max_think_tokens > 0 ? a.max_think_tokens : bc_tg.max_think_tokens;
+            const auto& env_tg = dsv41_think_guard_env_cfg();
+            if (req_mt > 0 || env_tg.max_think_toks > 0 || env_tg.loop_break) {
+                for (int r = 0; r < o.accepted_rows; ++r) bc_tg.think_st.observe(o.accepted_tokens[r]);
+                const int gen_start = std::max(0, std::min(bc_tg.prompt_len, int(host_seq.size())));
+                const int gen_len = int(host_seq.size()) - gen_start;
+                const char* why = (gen_len > 0)
+                    ? detect_dsv41_think_guard(
+                          host_seq.data() + gen_start, gen_len,
+                          bc_tg.think_st.in_think, bc_tg.think_st.toks_cur, bc_tg.think_st.toks_total,
+                          bc_tg.think_st.breaks_cnt, req_mt)
+                    : nullptr;
+                const bool bonus_is_eos = !(a.flags & batch::kPlanFlagIgnoreEos) &&
+                                          o.bonus_token == EOS_TOKEN_ID;
+                if (why && !bonus_is_eos && o.bonus_token != THINK_CLOSE_TOKEN_ID) {
+                    o.bonus_token = THINK_CLOSE_TOKEN_ID;
+                    bc_tg.think_st.breaks_cnt++;
+                }
+            }
+        }
         batch_sam_commit_bank(a.bank, host_seq);
         if (cfg.tp_rank == 0 && batch_shared_sam_enabled() && o.accepted_rows > 0) {
             batch_shared_sam().append(a.bank, o.accepted_tokens, o.accepted_rows);
@@ -2507,6 +2564,10 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
         // through the exclusive single-stream path once the batch is idle.
         if (sched.active_count() == 0 && !batch_queue_->empty()) {
             batch::RequestPtr head = batch_queue_->peek();
+            if (head && !head->exclusive &&
+                (head->cfg.chat_top_logprobs >= 0 || head->cfg.echo_logprobs)) {
+                head->exclusive = true;
+            }
             if (head && !head->exclusive && head->cfg.prefix_cache) {
                 if (batch_prefix_request_hit(*head) || batch_find_warm_bank(*head) >= 0)
                     head->exclusive = true;
@@ -2563,7 +2624,9 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                 sp.rows = int(req->prompt_ids.size());
                 sp.seed = req->cfg.seed;
                 sp.temperature = req->cfg.temperature;
-                sp.flags = req->cfg.prefix_cache ? batch::kPlanFlagPrefixCache : 0;
+                sp.flags = (req->cfg.prefix_cache ? batch::kPlanFlagPrefixCache : 0) |
+                           (req->cfg.starts_in_think ? batch::kPlanFlagStartsInThink : 0);
+                sp.reserved = req->cfg.max_think_tokens;
                 ptoks.insert(ptoks.end(), req->prompt_ids.begin(), req->prompt_ids.end());
             }
             batch::finalize_batch_cmd(pcmd);
@@ -2882,6 +2945,23 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                         w.max_v = std::max(0, std::min(batch::kMaxDraftPerSlot, sp.max_draft));
                     }
                     w.max_v = std::min(w.max_v, batch::kMaxDraftPerSlot);
+                    // Wave 61-B: clamp speculative draft width near active think budget cap.
+                    {
+                        const auto& env_tg = dsv41_think_guard_env_cfg();
+                        int eff_cap = env_tg.max_think_toks;
+                        if (sp.max_think_tokens > 0) {
+                            eff_cap = (eff_cap > 0)
+                                ? std::min(eff_cap, sp.max_think_tokens)
+                                : sp.max_think_tokens;
+                        }
+                        const auto& bctx_tg = batch_ctx_[size_t(sp.bank)];
+                        if (eff_cap > 0 && bctx_tg.think_st.in_think &&
+                            sp.anchor != THINK_CLOSE_TOKEN_ID) {
+                            const int rem_cur = std::max(0, eff_cap - bctx_tg.think_st.toks_cur);
+                            const int rem_tot = std::max(0, eff_cap - bctx_tg.think_st.toks_total);
+                            w.max_v = std::min(w.max_v, std::max(0, std::min(rem_cur, rem_tot) - 1));
+                        }
+                    }
                     int32_t mtp[batch::kMaxDraftPerSlot + 4] = {};
                     float p_mtp[batch::kMaxDraftPerSlot + 4] = {};
                     float g_mtp[batch::kMaxDraftPerSlot + 4] = {};
@@ -3168,6 +3248,26 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                     plan.total_rows = off;
                 }
                 wf_sam_toks_round /= std::max(1, B);
+            }
+            if (!wf_active) {
+                const auto& env_tg = dsv41_think_guard_env_cfg();
+                for (int i = 0; i < plan.n_slots; ++i) {
+                    auto& sp = plan.slots[size_t(i)];
+                    int eff_cap = env_tg.max_think_toks;
+                    if (sp.max_think_tokens > 0) {
+                        eff_cap = (eff_cap > 0)
+                            ? std::min(eff_cap, sp.max_think_tokens)
+                            : sp.max_think_tokens;
+                    }
+                    const auto& bctx_tg = batch_ctx_[size_t(sp.bank)];
+                    if (eff_cap > 0 && bctx_tg.think_st.in_think &&
+                        sp.anchor != THINK_CLOSE_TOKEN_ID) {
+                        const int rem_cur = std::max(0, eff_cap - bctx_tg.think_st.toks_cur);
+                        const int rem_tot = std::max(0, eff_cap - bctx_tg.think_st.toks_total);
+                        sp.valid_drafts = std::min(
+                            sp.valid_drafts, std::max(0, std::min(rem_cur, rem_tot) - 1));
+                    }
+                }
             }
             batch::BatchStepCmd decode_cmd = sched.build_decode_cmd(plan, epoch++,
                                                                     batch_draft_buf_);

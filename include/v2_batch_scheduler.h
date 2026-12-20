@@ -42,6 +42,19 @@
 #include <vector>
 
 namespace aldrise_dsv41 {
+
+#ifndef ALDRISE_FIRST_TOKEN_LOGPROBS_DEFINED
+#define ALDRISE_FIRST_TOKEN_LOGPROBS_DEFINED
+struct FirstTokenLogprobs {
+    int32_t chosen_id = -1;
+    float chosen_logprob = 0.0f;
+    int num_top = 0; // 0..20
+    int32_t top_ids[20]{};
+    float top_logprobs[20]{};
+    bool valid = false;
+};
+#endif
+
 namespace batch {
 
 // ----------------------------------------------------------------------------
@@ -117,6 +130,7 @@ static constexpr int kPlanFlagAdaptive    = 4;
 static constexpr int kPlanFlagIgnoreEos   = 8;
 static constexpr int kPlanFlagVerifyCut   = 16;
 static constexpr int kPlanFlagDraftSvd    = 32;
+static constexpr int kPlanFlagStartsInThink = 64;   // Wave 61-B: prompt ends inside open <think>
 static constexpr int kPlanFlagPrefixCache  = 256; // packed prefill: save warm snapshot
 
 // ----------------------------------------------------------------------------
@@ -139,8 +153,12 @@ struct SamplingConfig {
     bool     verify_cut = false;
     bool     draft_svd = false;
     bool     echo_logprobs = false;
+    int      chat_top_logprobs = -1; // -1 = off, 0..20 = exact first-token logprob + top-K
+    bool     starts_in_think = false;
+    int      max_think_tokens = 0;   // > 0 = per-request reasoning token cap
     std::string cache_salt;
 };
+using RequestConfig = SamplingConfig;
 
 struct BatchMetrics {
     int    prompt_tokens = 0;
@@ -207,6 +225,8 @@ struct Request {
     std::atomic<bool> cancel_requested{false};
     // FIX A: exact prompt_logprobs produced by the exclusive single-stream path.
     std::vector<float> prompt_logprobs;
+    // Wave 61-B: exact first-token logprobs produced by the exclusive single-stream path.
+    FirstTokenLogprobs first_logprobs;
 
     void push_token(int32_t tok, int64_t t_ms) {
         std::lock_guard<std::mutex> lk(mu);
@@ -753,6 +773,7 @@ struct SlotDecodePlan {
     bool ignore_eos = false;
     bool anchor_emitted = true; // false when resuming from a paused B=1 loop
     int output_budget_remaining = 0;
+    int max_think_tokens = 0;
     SlotTreeMeta tree;          // Wave 50: optional heterogeneous tree topology
 };
 
@@ -943,6 +964,7 @@ inline BatchSlotPlan make_slot_plan(const SlotDecodePlan& sp) {
     p.max_draft = sp.max_draft;
     p.fork_depth = sp.fork_depth;
     p.flags = sp.flags;
+    p.reserved = sp.max_think_tokens;
     p.seed = sp.seed;
     p.temperature = sp.temperature;
     p.tree_n_nodes = sp.tree.n_nodes;
@@ -1014,6 +1036,7 @@ inline BatchDecodePlan plan_from_decode_cmd(const BatchStepCmd& cmd) {
         sp.max_draft = p.max_draft;
         sp.fork_depth = p.fork_depth;
         sp.flags = p.flags;
+        sp.max_think_tokens = p.reserved;
         sp.eos_token_id = 1;
         sp.ignore_eos = (p.flags & kPlanFlagIgnoreEos) != 0;
         if (p.tree_n_nodes == uint8_t(p.rows) && p.rows >= 1 && p.rows <= kMaxRowsPerSlot) {
@@ -1360,7 +1383,9 @@ public:
                        (c.adaptive_draft ? kPlanFlagAdaptive : 0) |
                        (c.ignore_eos ? kPlanFlagIgnoreEos : 0) |
                        (c.verify_cut ? kPlanFlagVerifyCut : 0) |
-                       (c.draft_svd ? kPlanFlagDraftSvd : 0);
+                       (c.draft_svd ? kPlanFlagDraftSvd : 0) |
+                       (c.starts_in_think ? kPlanFlagStartsInThink : 0);
+            sp.max_think_tokens = c.max_think_tokens;
             sp.eos_token_id = c.eos_token_id;
             sp.ignore_eos = c.ignore_eos;
             sp.anchor_emitted = s.anchor_emitted;

@@ -18,6 +18,7 @@ static inline uint32_t __byte_perm(uint32_t a, uint32_t b, uint32_t s) {
 #define ALDRISE_DSV41_BPE_CLASS_PROVIDED
 #include "neon_bpe_dsv41.hpp"
 #include "v2_json_utf8.h"
+#include "v2_chat_template.h"
 #undef ALDRISE_DSV41_BPE_CLASS_PROVIDED
 
 #include <algorithm>
@@ -35,6 +36,7 @@ static inline uint32_t __byte_perm(uint32_t a, uint32_t b, uint32_t s) {
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -53,7 +55,7 @@ static inline uint32_t __byte_perm(uint32_t a, uint32_t b, uint32_t s) {
 namespace aldrise_dsv41 {
 
 // ============================================================================
-// Minimal recursive-descent JSON parser (no external dependencies)
+// Minimal recursive-descent JSON parser (fast zero-DOM INT_ARR for pre-tokenized prompts)
 // ============================================================================
 namespace {
 
@@ -126,12 +128,13 @@ private:
     const char* e_;
     const size_t max_ids_;
 
-    // Only the root prompt_token_ids field uses this path. Never round IDs
-    // through doubles or allocate one JSON object per input token.
+    // Only the root prompt_token_ids / prompt:[int,...] field uses this path.
     bool parse_ids(JVal& out) {
         skip_ws();
         if (p_ == e_ || *p_++ != '[') return false;
         out.type = JVal::INT_ARR;
+        skip_ws();
+        if (p_ < e_ && *p_ == ']') { ++p_; return true; }
         for (;;) {
             skip_ws();
             if (p_ == e_ || *p_ < '0' || *p_ > '9' || out.ids.size() >= max_ids_) return false;
@@ -320,6 +323,82 @@ private:
     }
 };
 
+// ============================================================================
+// Global Prometheus Metrics (Wave 61, Qwen4 V8.2 /metrics parity)
+// ============================================================================
+struct ServerMetrics {
+    std::atomic<uint64_t> prompt_tokens{0};
+    std::atomic<uint64_t> generation_tokens{0};
+    std::atomic<uint64_t> prefix_queries{0};
+    std::atomic<uint64_t> prefix_hits{0};
+    std::atomic<uint64_t> draft_steps{0};
+    std::atomic<uint64_t> draft_tokens{0};
+    std::atomic<uint64_t> accepted_tokens{0};
+    std::atomic<uint64_t> sam_hits{0};
+    std::atomic<int> active_requests{0};
+    std::atomic<int> peak_concurrency{0};
+    std::atomic<uint64_t> completed_requests{0};
+    std::atomic<uint64_t> batched_requests{0};
+
+    void record(const GenerationMetrics& gm, bool saw_concurrent) {
+        if (gm.prompt_tokens > 0) {
+            prompt_tokens.fetch_add((uint64_t)gm.prompt_tokens, std::memory_order_relaxed);
+            prefix_queries.fetch_add((uint64_t)gm.prompt_tokens, std::memory_order_relaxed);
+        }
+        if (gm.prefix_cached_tokens > 0)
+            prefix_hits.fetch_add((uint64_t)gm.prefix_cached_tokens, std::memory_order_relaxed);
+        if (gm.output_tokens > 0)
+            generation_tokens.fetch_add((uint64_t)gm.output_tokens, std::memory_order_relaxed);
+        if (gm.decode_rounds > 0)
+            draft_steps.fetch_add((uint64_t)gm.decode_rounds, std::memory_order_relaxed);
+        if (gm.drafted_tokens > 0)
+            draft_tokens.fetch_add((uint64_t)gm.drafted_tokens, std::memory_order_relaxed);
+        if (gm.accepted_tokens > 0)
+            accepted_tokens.fetch_add((uint64_t)gm.accepted_tokens, std::memory_order_relaxed);
+        if (gm.sam_hits > 0)
+            sam_hits.fetch_add((uint64_t)gm.sam_hits, std::memory_order_relaxed);
+        completed_requests.fetch_add(1, std::memory_order_relaxed);
+        if (saw_concurrent)
+            batched_requests.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    serving::PrometheusMetricsSnapshot snapshot(const char* model_name, int max_batch) const {
+        serving::PrometheusMetricsSnapshot s;
+        s.model_name = model_name ? model_name : "deepseek-v4.1-flash-1214";
+        s.prompt_tokens = prompt_tokens.load(std::memory_order_relaxed);
+        s.generation_tokens = generation_tokens.load(std::memory_order_relaxed);
+        s.prefix_queries = prefix_queries.load(std::memory_order_relaxed);
+        s.prefix_hits = prefix_hits.load(std::memory_order_relaxed);
+        s.draft_steps = draft_steps.load(std::memory_order_relaxed);
+        s.draft_tokens = draft_tokens.load(std::memory_order_relaxed);
+        s.accepted_tokens = accepted_tokens.load(std::memory_order_relaxed);
+        s.sam_hits = sam_hits.load(std::memory_order_relaxed);
+        s.max_batch = max_batch;
+        s.active_requests = active_requests.load(std::memory_order_relaxed);
+        s.waiting_requests = std::max(0, s.active_requests - max_batch);
+        s.peak_concurrency = peak_concurrency.load(std::memory_order_relaxed);
+        s.completed_requests = completed_requests.load(std::memory_order_relaxed);
+        s.batched_requests = batched_requests.load(std::memory_order_relaxed);
+        return s;
+    }
+};
+
+static ServerMetrics g_metrics;
+
+struct ActiveReqGuard {
+    bool saw_concurrent = false;
+    ActiveReqGuard() {
+        int cur = g_metrics.active_requests.fetch_add(1, std::memory_order_relaxed) + 1;
+        saw_concurrent = (cur >= 2);
+        int prev = g_metrics.peak_concurrency.load(std::memory_order_relaxed);
+        while (cur > prev && !g_metrics.peak_concurrency.compare_exchange_weak(
+                                 prev, cur, std::memory_order_relaxed)) {}
+    }
+    ~ActiveReqGuard() {
+        g_metrics.active_requests.fetch_sub(1, std::memory_order_relaxed);
+    }
+};
+
 static std::atomic<bool> g_http_stop{false};
 
 static void http_signal_handler(int) { g_http_stop.store(true); }
@@ -349,7 +428,7 @@ static bool send_all(int fd, const char* data, size_t len) {
 static bool send_str(int fd, const std::string& s) { return send_all(fd, s.data(), s.size()); }
 
 static bool send_json(int fd, int status, const char* status_text, const std::string& body) {
-    char hdr[256];
+    char hdr[320];
     int n = std::snprintf(hdr, sizeof(hdr),
                           "HTTP/1.1 %d %s\r\n"
                           "Content-Type: application/json; charset=utf-8\r\n"
@@ -357,6 +436,20 @@ static bool send_json(int fd, int status, const char* status_text, const std::st
                           "Access-Control-Allow-Origin: *\r\n"
                           "Connection: close\r\n\r\n",
                           status, status_text, body.size());
+    if (n <= 0) return false;
+    return send_all(fd, hdr, (size_t)n) && send_str(fd, body);
+}
+
+static bool send_text(int fd, int status, const char* status_text, const char* content_type,
+                      const std::string& body) {
+    char hdr[320];
+    int n = std::snprintf(hdr, sizeof(hdr),
+                          "HTTP/1.1 %d %s\r\n"
+                          "Content-Type: %s\r\n"
+                          "Content-Length: %zu\r\n"
+                          "Access-Control-Allow-Origin: *\r\n"
+                          "Connection: close\r\n\r\n",
+                          status, status_text, content_type, body.size());
     if (n <= 0) return false;
     return send_all(fd, hdr, (size_t)n) && send_str(fd, body);
 }
@@ -436,7 +529,8 @@ static bool parse_http_request(int fd, HttpRequest& req) {
         if (next == std::string::npos) break;
         pos = next + 2;
     }
-    if (content_length > (16u << 20)) return false;
+    // 64 MiB body cap so full 1M-context JSON payloads are never rejected.
+    if (content_length > (64u << 20)) return false;
     while (body.size() < content_length) {
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n < 0) {
@@ -484,21 +578,52 @@ static std::string timings_json(const aldrise_dsv41::GenerationMetrics& m) {
     return std::string(buf);
 }
 
+static std::string format_first_lp_json(const FirstTokenLogprobs& lp, const BpeTokenizer& tok) {
+    std::vector<std::pair<std::string, float>> top;
+    top.reserve(lp.num_top > 0 ? (size_t)lp.num_top : 0);
+    for (int i = 0; i < lp.num_top && i < 20; ++i) {
+        top.emplace_back(tok.decode_token(lp.top_ids[i]), lp.top_logprobs[i]);
+    }
+    return serving::format_chat_first_token_logprobs_json(
+        tok.decode_token(lp.chosen_id), lp.chosen_logprob, top);
+}
+
+// ============================================================================
+// Unified OpenAI + Anthropic Streaming Context
+// ============================================================================
 struct SseContext {
     int fd = -1;
     bool chat = false;
+    bool anthropic = false;
     bool ok = true;
     bool got_first = false;
+    bool include_usage = true;
+    bool starts_in_think = false;
+    bool has_tools = false;
+    bool has_stops = false;
+    bool stopped_by_seq = false;
+    bool saw_tool_calls = false;
+    std::string matched_stop;
     std::string id;
     std::string model;
     long long created = 0;
     const BpeTokenizer* tok = nullptr;
     std::string pending;
+
+    // Optional first-token chat logprobs (Wave 61-B)
+    const FirstTokenLogprobs* first_lp = nullptr;
+    bool first_lp_emitted = false;
+
+    // Incremental filters (Wave 61-A)
+    std::unique_ptr<serving::ThinkStreamSplitter> think_split;
+    std::unique_ptr<serving::StopSequenceFilter> stop_filter;
+    std::unique_ptr<serving::DsmlToolStreamFilter> dsml_filter;
+    std::unique_ptr<serving::AnthropicSseWriter> anth_writer;
 };
 
 static bool client_gone(void* user) {
     auto& ctx = *static_cast<SseContext*>(user);
-    if (!ctx.ok || g_http_stop.load()) return true;
+    if (!ctx.ok || ctx.stopped_by_seq || g_http_stop.load()) return true;
     pollfd pfd{ctx.fd, POLLRDHUP, 0};
     int n = ::poll(&pfd, 1, 0);
     if ((n < 0 && errno != EINTR) || (pfd.revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)))
@@ -506,11 +631,21 @@ static bool client_gone(void* user) {
     return !ctx.ok;
 }
 
-static bool sse_emit_chunk(SseContext& ctx, const std::string& text, const char* finish_reason,
-                           const aldrise_dsv41::GenerationMetrics* metrics) {
+static bool sse_emit_openai_chunk(SseContext& ctx,
+                                  const std::string& text,
+                                  bool is_reasoning,
+                                  const std::string* raw_tool_calls_delta_json,
+                                  const char* finish_reason,
+                                  const aldrise_dsv41::GenerationMetrics* metrics) {
     if (!ctx.ok) return false;
+    std::string lp_json;
+    if (ctx.chat && ctx.first_lp && ctx.first_lp->valid && !ctx.first_lp_emitted) {
+        lp_json = format_first_lp_json(*ctx.first_lp, *ctx.tok);
+        ctx.first_lp_emitted = true;
+    }
+
     std::string obj;
-    obj.reserve(text.size() + 256);
+    obj.reserve(text.size() + lp_json.size() + (raw_tool_calls_delta_json ? raw_tool_calls_delta_json->size() : 0) + 320);
     obj += "data: {\"id\":\"";
     obj += json_escape(ctx.id);
     obj += "\",\"object\":\"";
@@ -520,31 +655,54 @@ static bool sse_emit_chunk(SseContext& ctx, const std::string& text, const char*
     obj += ",\"model\":\"";
     obj += json_escape(ctx.model);
     obj += "\",\"choices\":[{";
-    if (ctx.chat && finish_reason) {
+    if (ctx.chat && finish_reason && !raw_tool_calls_delta_json) {
         obj += "\"index\":0,\"delta\":{},";
     } else if (ctx.chat) {
         obj += "\"index\":0,\"delta\":{";
+        bool need_comma = false;
         if (!ctx.got_first) {
-            obj += "\"role\":\"assistant\",";
+            obj += "\"role\":\"assistant\"";
             ctx.got_first = true;
+            need_comma = true;
         }
-        obj += "\"content\":\"";
-        obj += json_escape(text);
-        obj += "\"},";
+        if (raw_tool_calls_delta_json) {
+            if (need_comma) obj.push_back(',');
+            obj += "\"tool_calls\":";
+            obj += *raw_tool_calls_delta_json;
+            need_comma = true;
+        } else if (is_reasoning) {
+            if (need_comma) obj.push_back(',');
+            obj += "\"reasoning_content\":\"";
+            obj += json_escape(text);
+            obj.push_back('"');
+            need_comma = true;
+        } else if (!text.empty() || !finish_reason) {
+            if (need_comma) obj.push_back(',');
+            obj += "\"content\":\"";
+            obj += json_escape(text);
+            obj.push_back('"');
+            need_comma = true;
+        }
+        obj += "},";
     } else {
         obj += "\"index\":0,\"text\":\"";
         obj += json_escape(text);
         obj += "\",";
     }
+    if (!lp_json.empty()) {
+        obj += "\"logprobs\":";
+        obj += lp_json;
+        obj.push_back(',');
+    }
     obj += "\"finish_reason\":";
     if (finish_reason) {
-        obj += "\"";
+        obj.push_back('"');
         obj += finish_reason;
-        obj += "\"";
+        obj.push_back('"');
     } else {
         obj += "null";
     }
-    if (finish_reason && metrics) {
+    if (finish_reason && metrics && ctx.include_usage) {
         obj += "}],\"usage\":{\"prompt_tokens\":";
         obj += std::to_string(metrics->prompt_tokens);
         obj += ",\"completion_tokens\":";
@@ -563,15 +721,123 @@ static bool sse_emit_chunk(SseContext& ctx, const std::string& text, const char*
     return ctx.ok;
 }
 
+static void sse_emit_visible_piece(SseContext& ctx, const std::string& vis) {
+    if (!ctx.ok || vis.empty()) return;
+    std::string safe = vis;
+    if (ctx.has_stops && ctx.stop_filter) {
+        safe = ctx.stop_filter->feed(vis);
+        if (ctx.stop_filter->stopped) {
+            ctx.stopped_by_seq = true;
+            ctx.matched_stop = ctx.stop_filter->matched_stop;
+        }
+    }
+    if (safe.empty()) return;
+    if (ctx.has_tools && ctx.dsml_filter) {
+        safe = ctx.dsml_filter->feed(safe);
+    }
+    if (safe.empty()) return;
+    if (ctx.anthropic && ctx.anth_writer) {
+        std::string ev = ctx.anth_writer->emit_text_delta(safe);
+        if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
+    } else {
+        sse_emit_openai_chunk(ctx, safe, /*is_reasoning=*/false, nullptr, nullptr, nullptr);
+    }
+}
+
+static void sse_emit_reasoning_piece(SseContext& ctx, const std::string& piece) {
+    if (!ctx.ok || piece.empty()) return;
+    if (ctx.anthropic && ctx.anth_writer) {
+        std::string ev = ctx.anth_writer->emit_thinking_delta(piece);
+        if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
+    } else {
+        sse_emit_openai_chunk(ctx, piece, /*is_reasoning=*/true, nullptr, nullptr, nullptr);
+    }
+}
+
+static void sse_feed_utf8_text(SseContext& ctx, const std::string& text) {
+    if (!ctx.ok || text.empty() || ctx.stopped_by_seq) return;
+    if ((ctx.chat || ctx.anthropic) && ctx.think_split) {
+        auto parts = ctx.think_split->feed(text);
+        for (const auto& kv : parts) {
+            if (!ctx.ok || ctx.stopped_by_seq) break;
+            if (kv.first) sse_emit_reasoning_piece(ctx, kv.second);
+            else sse_emit_visible_piece(ctx, kv.second);
+        }
+    } else {
+        sse_emit_visible_piece(ctx, text);
+    }
+}
+
+static void sse_flush_filters(SseContext& ctx) {
+    if (!ctx.ok) return;
+    if (!ctx.pending.empty() && !ctx.stopped_by_seq) {
+        std::string rem = std::move(ctx.pending);
+        ctx.pending.clear();
+        sse_feed_utf8_text(ctx, rem);
+    }
+    if ((ctx.chat || ctx.anthropic) && ctx.think_split && !ctx.stopped_by_seq) {
+        auto parts = ctx.think_split->flush();
+        for (const auto& kv : parts) {
+            if (!ctx.ok || ctx.stopped_by_seq) break;
+            if (kv.first) sse_emit_reasoning_piece(ctx, kv.second);
+            else sse_emit_visible_piece(ctx, kv.second);
+        }
+    }
+    if (ctx.has_stops && ctx.stop_filter) {
+        std::string tail = ctx.stop_filter->flush();
+        if (ctx.stop_filter->stopped) {
+            ctx.stopped_by_seq = true;
+            ctx.matched_stop = ctx.stop_filter->matched_stop;
+        }
+        if (!tail.empty() && ctx.ok) {
+            if (ctx.has_tools && ctx.dsml_filter) {
+                tail = ctx.dsml_filter->feed(tail);
+            }
+            if (!tail.empty() && ctx.ok) {
+                if (ctx.anthropic && ctx.anth_writer) {
+                    std::string ev = ctx.anth_writer->emit_text_delta(tail);
+                    if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
+                } else {
+                    sse_emit_openai_chunk(ctx, tail, false, nullptr, nullptr, nullptr);
+                }
+            }
+        }
+    }
+    if (ctx.has_tools && ctx.dsml_filter && ctx.ok) {
+        auto fr = ctx.dsml_filter->flush();
+        if (!fr.trailing_text.empty() && ctx.ok) {
+            if (ctx.anthropic && ctx.anth_writer) {
+                std::string ev = ctx.anth_writer->emit_text_delta(fr.trailing_text);
+                if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
+            } else {
+                sse_emit_openai_chunk(ctx, fr.trailing_text, false, nullptr, nullptr, nullptr);
+            }
+        }
+        if (!fr.tool_calls.empty() && ctx.ok) {
+            ctx.saw_tool_calls = true;
+            if (ctx.anthropic && ctx.anth_writer) {
+                for (const auto& tc : fr.tool_calls) {
+                    std::string ev = ctx.anth_writer->emit_tool_use_complete(tc);
+                    if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
+                    if (!ctx.ok) break;
+                }
+            } else {
+                std::string tc_delta = serving::format_openai_tool_calls_delta_json(fr.tool_calls);
+                sse_emit_openai_chunk(ctx, "", false, &tc_delta, nullptr, nullptr);
+            }
+        }
+    }
+}
+
 static void sse_on_token(int32_t token_id, void* user) {
     SseContext* ctx = reinterpret_cast<SseContext*>(user);
-    if (!ctx || !ctx->ok) return;
+    if (!ctx || !ctx->ok || ctx->stopped_by_seq) return;
     ctx->pending += ctx->tok->decode_token(token_id);
     size_t good = valid_utf8_prefix(ctx->pending);
     if (good > 0) {
         std::string text = ctx->pending.substr(0, good);
         ctx->pending.erase(0, good);
-        sse_emit_chunk(*ctx, text, nullptr, nullptr);
+        sse_feed_utf8_text(*ctx, text);
     }
 }
 
@@ -594,6 +860,138 @@ static void batch_metrics_to_gen(const batch::BatchMetrics& b, GenerationMetrics
 static int64_t steady_ms_now() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static std::string extract_cache_salt_jval(const JVal& root) {
+    const JVal* cs = root.find("cache_salt");
+    if (!cs) return {};
+    if (cs->type == JVal::STR) return cs->str;
+    if (cs->type == JVal::NUM) {
+        char sb[64];
+        std::snprintf(sb, sizeof(sb), "%.17g", cs->num);
+        return sb;
+    }
+    if (cs->type == JVal::BOOL) return cs->b ? "true" : "false";
+    return {};
+}
+
+static std::string build_openai_chat_json(const std::string& id,
+                                          long long created,
+                                          const std::string& model,
+                                          const std::string& raw_text,
+                                          bool starts_in_think,
+                                          bool has_tools,
+                                          const std::vector<std::string>& stop_seqs,
+                                          const char* base_finish_reason,
+                                          const FirstTokenLogprobs* first_lp,
+                                          const BpeTokenizer& tokenizer,
+                                          const GenerationMetrics& gm) {
+    std::string matched_stop;
+    bool did_stop = false;
+    auto split = serving::split_think_text(raw_text, starts_in_think);
+    std::string visible = split.content;
+    if (!stop_seqs.empty()) {
+        visible = serving::apply_stop_sequences(visible, stop_seqs, matched_stop, &did_stop);
+    }
+    std::vector<serving::ParsedToolCall> tool_calls;
+    if (has_tools) {
+        auto dp = serving::parse_dsml_tool_calls(visible);
+        visible = std::move(dp.cleaned_content);
+        tool_calls = std::move(dp.tool_calls);
+    }
+
+    const char* finish = base_finish_reason;
+    if (!tool_calls.empty()) finish = "tool_calls";
+    else if (did_stop) finish = "stop";
+
+    std::string body;
+    body.reserve(split.reasoning.size() + visible.size() + 640);
+    body += "{\"id\":\"";
+    body += json_escape(id);
+    body += "\",\"object\":\"chat.completion\",\"created\":";
+    body += std::to_string(created);
+    body += ",\"model\":\"";
+    body += json_escape(model);
+    body += "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",";
+    if (!tool_calls.empty() && visible.empty()) {
+        body += "\"content\":null";
+    } else {
+        body += "\"content\":\"";
+        body += json_escape(visible);
+        body.push_back('"');
+    }
+    if (split.has_reasoning && !split.reasoning.empty()) {
+        body += ",\"reasoning_content\":\"";
+        body += json_escape(split.reasoning);
+        body.push_back('"');
+    }
+    if (!tool_calls.empty()) {
+        body += ",\"tool_calls\":";
+        body += serving::format_openai_tool_calls_json(tool_calls);
+    }
+    body += "},";
+    if (first_lp && first_lp->valid) {
+        body += "\"logprobs\":";
+        body += format_first_lp_json(*first_lp, tokenizer);
+        body.push_back(',');
+    }
+    body += "\"finish_reason\":\"";
+    body += finish;
+    body += "\"}],\"usage\":{\"prompt_tokens\":";
+    body += std::to_string(gm.prompt_tokens);
+    body += ",\"completion_tokens\":";
+    body += std::to_string(gm.output_tokens);
+    body += ",\"total_tokens\":";
+    body += std::to_string(gm.prompt_tokens + gm.output_tokens);
+    body += ",\"prompt_tokens_details\":{\"cached_tokens\":";
+    body += std::to_string(gm.prefix_cached_tokens);
+    body += "}},";
+    body += timings_json(gm);
+    body += "}";
+    return body;
+}
+
+static std::string build_anthropic_json(const std::string& id,
+                                        const std::string& model,
+                                        bool want_thinking,
+                                        bool starts_in_think,
+                                        bool has_tools,
+                                        const std::vector<std::string>& stop_seqs,
+                                        const std::string& raw_text,
+                                        bool hit_max_tokens,
+                                        const GenerationMetrics& gm) {
+    auto split = serving::split_think_text(raw_text, starts_in_think);
+    std::string visible = split.content;
+    std::string matched_stop;
+    bool did_stop = false;
+    if (!stop_seqs.empty()) {
+        visible = serving::apply_stop_sequences(visible, stop_seqs, matched_stop, &did_stop);
+    }
+    std::vector<serving::ParsedToolCall> tool_calls;
+    if (has_tools) {
+        auto dp = serving::parse_dsml_tool_calls(visible);
+        visible = std::move(dp.cleaned_content);
+        tool_calls = std::move(dp.tool_calls);
+    }
+
+    serving::AnthropicResponseParams p;
+    p.id = id;
+    p.model = model;
+    p.want_thinking = want_thinking;
+    p.reasoning = std::move(split.reasoning);
+    p.content = std::move(visible);
+    p.tool_calls = std::move(tool_calls);
+    if (!p.tool_calls.empty()) p.stop_reason = "tool_use";
+    else if (did_stop) { p.stop_reason = "stop_sequence"; p.has_stop_sequence = true; p.stop_sequence = matched_stop; }
+    else if (hit_max_tokens) p.stop_reason = "max_tokens";
+    else p.stop_reason = "end_turn";
+
+    const int cached = std::min(gm.prompt_tokens, std::max(0, gm.prefix_cached_tokens));
+    p.usage.input_tokens = std::max(0, gm.prompt_tokens - cached);
+    p.usage.cache_creation_input_tokens = 0;
+    p.usage.cache_read_input_tokens = cached;
+    p.usage.output_tokens = gm.output_tokens;
+    return serving::format_anthropic_json_response(p);
 }
 
 static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
@@ -634,7 +1032,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 "HTTP/1.1 204 No Content\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
                 "Connection: close\r\n\r\n";
             send_str(cfd, hdr);
             ::close(cfd);
@@ -646,6 +1044,15 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             body += model_name;
             body += "\",\"engine\":\"aldrise-dsv41\"}";
             send_json(cfd, 200, "OK", body);
+            ::close(cfd);
+            continue;
+        }
+
+        if (req.method == "GET" && req.path == "/metrics") {
+            const int max_b = engine.batch_service_enabled() ? engine.batch_max_slots() : 1;
+            auto snap = g_metrics.snapshot(model_name, max_b);
+            send_text(cfd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8",
+                      serving::format_prometheus_metrics(snap));
             ::close(cfd);
             continue;
         }
@@ -668,9 +1075,21 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 ::close(cfd);
                 continue;
             }
-            std::string prompt = root.str_or("prompt", root.str_or("text", ""));
-            bool add_special = root.bool_or("add_special_tokens", false);
-            auto ids = tokenizer.encode(prompt, add_special);
+            std::vector<int32_t> ids;
+            if (root.has("messages")) {
+                auto cr = serving::render_deepseek_chat_template(req.body);
+                if (!cr.ok) {
+                    send_json(cfd, 400, "Bad Request",
+                              "{\"error\":{\"message\":\"" + json_escape(cr.error) + "\",\"type\":\"invalid_request_error\"}}");
+                    ::close(cfd);
+                    continue;
+                }
+                ids = tokenizer.encode(cr.rendered, /*add_bos=*/false);
+            } else {
+                std::string prompt = root.str_or("prompt", root.str_or("text", ""));
+                bool add_special = root.bool_or("add_special_tokens", false);
+                ids = tokenizer.encode(prompt, add_special);
+            }
             std::string body;
             body.reserve(ids.size() * 7 + 64);
             body += "{\"count\":";
@@ -686,8 +1105,239 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             continue;
         }
 
+        // ---- Native Anthropic token counting: POST /v1/messages/count_tokens ----
+        if (req.method == "POST" && req.path == "/v1/messages/count_tokens") {
+            auto conv = serving::convert_anthropic_to_deepseek_chat(req.body);
+            if (!conv.ok) {
+                send_json(cfd, 400, "Bad Request",
+                          serving::format_anthropic_error_json("invalid_request_error", conv.error));
+                ::close(cfd);
+                continue;
+            }
+            auto ids = tokenizer.encode(conv.rendered.rendered, /*add_bos=*/false);
+            send_json(cfd, 200, "OK", serving::format_anthropic_count_tokens_json((int)ids.size()));
+            ::close(cfd);
+            continue;
+        }
+
+        // ---- Native Anthropic Messages API: POST /v1/messages ----
+        if (req.method == "POST" && req.path == "/v1/messages") {
+            ActiveReqGuard active_guard;
+            const auto tokenize_start = std::chrono::steady_clock::now();
+            auto conv = serving::convert_anthropic_to_deepseek_chat(req.body);
+            if (!conv.ok) {
+                send_json(cfd, 400, "Bad Request",
+                          serving::format_anthropic_error_json("invalid_request_error", conv.error));
+                ::close(cfd);
+                continue;
+            }
+            std::string model = conv.model.empty() ? std::string(model_name) : conv.model;
+            auto gp = engine.request_defaults();
+            gp.prefix_cache = true;
+            gp.cache_salt = conv.cache_salt;
+            gp.cancelled = client_gone;
+            gp.starts_in_think = conv.rendered.starts_in_think;
+            gp.max_think_tokens = conv.max_think_tokens;
+            gp.temperature = (float)conv.temperature;
+            if (!std::isfinite(gp.temperature) || gp.temperature < 0.0f) {
+                send_json(cfd, 400, "Bad Request",
+                          serving::format_anthropic_error_json("invalid_request_error", "temperature must be finite and >= 0"));
+                ::close(cfd);
+                continue;
+            }
+            if (gp.temperature > 0.0f &&
+                getrandom(&gp.seed, sizeof(gp.seed), 0) != sizeof(gp.seed)) {
+                send_json(cfd, 500, "Server Error",
+                          serving::format_anthropic_error_json("api_error", "no sampling entropy"));
+                ::close(cfd);
+                continue;
+            }
+            const int max_out_cap = engine.max_seq_len() > 0 ? engine.max_seq_len() : 1048576;
+            gp.max_tokens = std::max(1, std::min(conv.max_tokens, max_out_cap));
+            if (conv.is_title_gen) gp.max_tokens = std::min(gp.max_tokens, 64);
+
+            std::vector<int32_t> prompt_ids = tokenizer.encode(conv.rendered.rendered, /*add_bos=*/false);
+            const double tokenize_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tokenize_start).count();
+            const int max_seq = engine.max_seq_len();
+            if (prompt_ids.empty() || (max_seq > 0 && prompt_ids.size() >= (size_t)max_seq)) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg), "prompt is %zu tokens; maximum context is %d",
+                              prompt_ids.size(), max_seq);
+                send_json(cfd, 400, "Bad Request",
+                          serving::format_anthropic_error_json("invalid_request_error", msg));
+                ::close(cfd);
+                continue;
+            }
+            const int prompt_len = (int)prompt_ids.size();
+            if (max_seq > 0 && gp.max_tokens > max_seq - prompt_len) {
+                gp.max_tokens = std::max(1, max_seq - prompt_len);
+            }
+
+            std::string msg_id;
+            {
+                char buf[64];
+                static std::atomic<unsigned long long> aseq{0};
+                std::snprintf(buf, sizeof(buf), "msg_%lld_%llu", unix_time_now(),
+                              aseq.fetch_add(1, std::memory_order_relaxed));
+                msg_id = buf;
+            }
+
+            SseContext ctx;
+            ctx.fd = cfd;
+            ctx.anthropic = true;
+            ctx.id = msg_id;
+            ctx.model = model;
+            ctx.tok = &tokenizer;
+            ctx.starts_in_think = conv.rendered.starts_in_think;
+            ctx.has_tools = conv.has_tools;
+            ctx.has_stops = !conv.stop_sequences.empty();
+            if (conv.stream) {
+                ctx.think_split = std::make_unique<serving::ThinkStreamSplitter>(ctx.starts_in_think);
+                if (ctx.has_stops)
+                    ctx.stop_filter = std::make_unique<serving::StopSequenceFilter>(conv.stop_sequences);
+                if (ctx.has_tools)
+                    ctx.dsml_filter = std::make_unique<serving::DsmlToolStreamFilter>();
+                ctx.anth_writer = std::make_unique<serving::AnthropicSseWriter>(
+                    msg_id, model, prompt_len, conv.want_thinking);
+                ctx.ok = send_sse_headers(cfd);
+                if (ctx.ok) ctx.ok = send_str(cfd, ctx.anth_writer->emit_message_start(0, 0));
+            }
+
+            if (engine.batch_service_enabled()) {
+                auto breq = std::make_shared<batch::Request>();
+                static std::atomic<unsigned long long> bseq{0};
+                breq->id = bseq.fetch_add(1, std::memory_order_relaxed);
+                breq->exclusive = (gp.temperature > 0.0f);
+                breq->prompt_ids = std::move(prompt_ids);
+                breq->cfg.max_tokens = gp.max_tokens;
+                breq->cfg.ignore_eos = gp.ignore_eos;
+                breq->cfg.eos_token_id = gp.eos_token_id;
+                breq->cfg.temperature = gp.temperature;
+                breq->cfg.seed = gp.seed;
+                breq->cfg.min_draft = gp.min_draft;
+                breq->cfg.max_draft = gp.max_draft;
+                breq->cfg.use_dspark = gp.use_dspark;
+                breq->cfg.use_dual_sam = gp.use_dual_sam;
+                breq->cfg.adaptive_draft = gp.adaptive_draft;
+                breq->cfg.confidence_threshold = gp.confidence_threshold;
+                breq->cfg.prefix_cache = gp.prefix_cache;
+                breq->cfg.fork_depth = gp.fork_depth;
+                breq->cfg.verify_cut = gp.verify_cut;
+                breq->cfg.draft_svd = gp.draft_svd;
+                breq->cfg.cache_salt = gp.cache_salt;
+                breq->cfg.starts_in_think = gp.starts_in_think;
+                breq->cfg.max_think_tokens = gp.max_think_tokens;
+                breq->metrics.tokenize_ms = tokenize_ms;
+                breq->prompt_len = prompt_len;
+                breq->enqueue_ms = steady_ms_now();
+                if (!engine.batch_submit(breq)) {
+                    if (!conv.stream)
+                        send_json(cfd, 500, "Internal Server Error",
+                                  serving::format_anthropic_error_json("api_error", "batch submit failed"));
+                    ::close(cfd);
+                    continue;
+                }
+                if (conv.stream) {
+                    std::vector<int32_t> batch_toks;
+                    batch_toks.reserve(32);
+                    while (true) {
+                        batch_toks.clear();
+                        if (breq->wait_tokens(batch_toks, 50)) {
+                            if (ctx.ok && !ctx.stopped_by_seq) {
+                                for (int32_t t : batch_toks) ctx.pending += tokenizer.decode_token(t);
+                                size_t good = valid_utf8_prefix(ctx.pending);
+                                if (good > 0) {
+                                    std::string text = ctx.pending.substr(0, good);
+                                    ctx.pending.erase(0, good);
+                                    sse_feed_utf8_text(ctx, text);
+                                }
+                            }
+                            if (!ctx.ok || ctx.stopped_by_seq) { breq->cancel(); break; }
+                            continue;
+                        }
+                        if (client_gone(&ctx)) { breq->cancel(); break; }
+                        if (breq->is_finished()) break;
+                    }
+                    if (ctx.ok && (breq->is_finished() || ctx.stopped_by_seq)) {
+                        while (!breq->is_finished()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        GenerationMetrics gm;
+                        batch_metrics_to_gen(breq->metrics, gm);
+                        g_metrics.record(gm, active_guard.saw_concurrent);
+                        sse_flush_filters(ctx);
+                        std::string stop_reason = "end_turn";
+                        if (ctx.saw_tool_calls) stop_reason = "tool_use";
+                        else if (ctx.stopped_by_seq) stop_reason = "stop_sequence";
+                        else if (breq->finish_reason == "length") stop_reason = "max_tokens";
+                        if (ctx.ok) {
+                            send_str(cfd, ctx.anth_writer->emit_finish(
+                                stop_reason, ctx.stopped_by_seq, ctx.matched_stop,
+                                gm.output_tokens, std::min(gm.prompt_tokens, std::max(0, gm.prefix_cached_tokens))));
+                        }
+                    }
+                } else {
+                    while (!breq->is_finished()) {
+                        if (client_gone(&ctx)) { breq->cancel(); break; }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    if (!client_gone(&ctx)) {
+                        if (breq->failed) {
+                            send_json(cfd, 500, "Internal Server Error",
+                                      serving::format_anthropic_error_json("api_error", "generation failed"));
+                        } else {
+                            GenerationMetrics gm;
+                            batch_metrics_to_gen(breq->metrics, gm);
+                            g_metrics.record(gm, active_guard.saw_concurrent);
+                            std::string raw = tokenizer.decode(breq->emitted_tokens);
+                            send_json(cfd, 200, "OK",
+                                      build_anthropic_json(msg_id, model, conv.want_thinking,
+                                                           ctx.starts_in_think, ctx.has_tools,
+                                                           conv.stop_sequences, raw,
+                                                           breq->finish_reason == "length", gm));
+                        }
+                    }
+                }
+            } else {
+                std::unique_lock<std::timed_mutex> lock(slot, std::defer_lock);
+                while (!client_gone(&ctx) && !lock.try_lock_for(std::chrono::milliseconds(50))) {}
+                if (!lock || client_gone(&ctx)) { ::close(cfd); continue; }
+                std::vector<int32_t> out_ids;
+                GenerationMetrics gm;
+                const bool ok = engine.generate(prompt_ids, gp, &out_ids, &gm,
+                                                conv.stream ? sse_on_token : nullptr, &ctx);
+                lock.unlock();
+                gm.tokenize_ms = tokenize_ms;
+                g_metrics.record(gm, active_guard.saw_concurrent);
+                if (!ok && !ctx.stopped_by_seq) {
+                    if (!conv.stream)
+                        send_json(cfd, 500, "Internal Server Error",
+                                  serving::format_anthropic_error_json("api_error", "generation failed"));
+                } else if (conv.stream && ctx.ok) {
+                    sse_flush_filters(ctx);
+                    std::string stop_reason = "end_turn";
+                    if (ctx.saw_tool_calls) stop_reason = "tool_use";
+                    else if (ctx.stopped_by_seq) stop_reason = "stop_sequence";
+                    else if (gm.output_tokens >= gp.max_tokens && gp.max_tokens > 0) stop_reason = "max_tokens";
+                    send_str(cfd, ctx.anth_writer->emit_finish(
+                        stop_reason, ctx.stopped_by_seq, ctx.matched_stop,
+                        gm.output_tokens, std::min(gm.prompt_tokens, std::max(0, gm.prefix_cached_tokens))));
+                } else if (!conv.stream && ctx.ok) {
+                    std::string raw = tokenizer.decode(out_ids);
+                    send_json(cfd, 200, "OK",
+                              build_anthropic_json(msg_id, model, conv.want_thinking,
+                                                   ctx.starts_in_think, ctx.has_tools,
+                                                   conv.stop_sequences, raw,
+                                                   gm.output_tokens >= gp.max_tokens && gp.max_tokens > 0, gm));
+                }
+            }
+            ::close(cfd);
+            continue;
+        }
+
+        // ---- OpenAI /v1/completions & /v1/chat/completions ----
         if (req.method == "POST" &&
             (req.path == "/v1/completions" || req.path == "/v1/chat/completions")) {
+            ActiveReqGuard active_guard;
             bool is_chat = (req.path == "/v1/chat/completions");
             JVal root;
             JsonParser jp(req.body.data(), req.body.size(), engine.max_seq_len());
@@ -700,17 +1350,9 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             std::string model = root.str_or("model", model_name);
             auto gp = engine.request_defaults();
             gp.prefix_cache = root.bool_or("prefix_cache", true);
-            if (const JVal* cs = root.find("cache_salt")) {
-                if (cs->type == JVal::STR) gp.cache_salt = cs->str;
-                else if (cs->type == JVal::NUM) {
-                    char sb[64];
-                    std::snprintf(sb, sizeof(sb), "%.17g", cs->num);
-                    gp.cache_salt = sb;
-                } else if (cs->type == JVal::BOOL) {
-                    gp.cache_salt = cs->b ? "true" : "false";
-                }
-            }
+            gp.cache_salt = extract_cache_salt_jval(root);
             gp.cancelled = client_gone;
+
             bool logprobs_requested = false;
             if (const JVal* lpj = root.find("logprobs")) {
                 if (lpj->type == JVal::NUM) logprobs_requested = lpj->num >= 1.0;
@@ -719,33 +1361,38 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             const bool echo_flag = root.bool_or("echo", false);
             const bool echo_logprobs = echo_flag && logprobs_requested && !is_chat;
             gp.echo_logprobs = echo_logprobs;
+
             const double raw_max_tok = root.num_or("max_tokens", root.num_or("max_completion_tokens", 256.0));
             const int max_out_cap = engine.max_seq_len() > 0 ? engine.max_seq_len() : 1048576;
             if (!std::isfinite(raw_max_tok) || raw_max_tok <= 0.0) gp.max_tokens = 0;
             else if (raw_max_tok >= static_cast<double>(max_out_cap)) gp.max_tokens = max_out_cap;
             else gp.max_tokens = static_cast<int>(raw_max_tok);
+
             gp.temperature = (float)root.num_or("temperature", 0.0);
-            double seed=root.num_or("seed",0);
-            double depth=root.num_or("fork_depth",gp.fork_depth);
-            const auto bad_number=[&](const char* key){
-                const auto* v=root.find(key);
-                return v && v->type!=JVal::NUM;
+            double seed = root.num_or("seed", 0);
+            double depth = root.num_or("fork_depth", gp.fork_depth);
+            const auto bad_number = [&](const char* key) {
+                const auto* v = root.find(key);
+                return v && v->type != JVal::NUM;
             };
             if (bad_number("seed") || bad_number("temperature") || bad_number("fork_depth") ||
-                !std::isfinite(gp.temperature) || gp.temperature<0 || !(seed>=0 && seed<=9007199254740991.0)
-                 || seed!=std::floor(seed) || !(depth>=0 && depth<=3) || depth!=std::floor(depth)
-                 || (gp.temperature>0 && (root.num_or("top_p",1)!=1 || root.num_or("top_k",0)!=0))) {
-                send_json(cfd,400,"Bad Request",R"({"error":{"message":"Expected finite T>=0, integer seed 0..2^53-1, fork_depth 0..3 and unrestricted sampling"}})");
-                ::close(cfd);continue;
+                !std::isfinite(gp.temperature) || gp.temperature < 0 || !(seed >= 0 && seed <= 9007199254740991.0)
+                || seed != std::floor(seed) || !(depth >= 0 && depth <= 3) || depth != std::floor(depth)
+                || (gp.temperature > 0 && (root.num_or("top_p", 1) != 1 || root.num_or("top_k", 0) != 0))) {
+                send_json(cfd, 400, "Bad Request",
+                          R"({"error":{"message":"Expected finite T>=0, integer seed 0..2^53-1, fork_depth 0..3 and unrestricted sampling"}})");
+                ::close(cfd);
+                continue;
             }
-            gp.fork_depth=int(depth);
-            gp.verify_cut=root.bool_or("verify_cut",gp.verify_cut);
-            gp.draft_svd=root.bool_or("draft_svd",gp.draft_svd);
-            gp.seed=uint64_t(seed);
-            if (gp.temperature>0 && !root.has("seed") &&
-                getrandom(&gp.seed,sizeof(gp.seed),0)!=sizeof(gp.seed)) {
-                send_json(cfd,500,"Server Error",R"({"error":{"message":"No sampling entropy"}})");
-                ::close(cfd);continue;
+            gp.fork_depth = int(depth);
+            gp.verify_cut = root.bool_or("verify_cut", gp.verify_cut);
+            gp.draft_svd = root.bool_or("draft_svd", gp.draft_svd);
+            gp.seed = uint64_t(seed);
+            if (gp.temperature > 0 && !root.has("seed") &&
+                getrandom(&gp.seed, sizeof(gp.seed), 0) != sizeof(gp.seed)) {
+                send_json(cfd, 500, "Server Error", R"({"error":{"message":"No sampling entropy"}})");
+                ::close(cfd);
+                continue;
             }
             bool stream = root.bool_or("stream", false);
             bool spec_default = root.bool_or("speculative", true);
@@ -764,6 +1411,11 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             const auto tokenize_start = std::chrono::steady_clock::now();
             std::vector<int32_t> prompt_ids;
             bool pre_tokenized = false;
+            bool starts_in_think = false;
+            bool has_tools = false;
+            bool include_usage = true;
+            std::vector<std::string> stop_seqs;
+
             for (auto& field : root.obj) {
                 if (field.second.type == JVal::INT_ARR) {
                     prompt_ids = std::move(field.second.ids);
@@ -771,58 +1423,78 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                     break;
                 }
             }
-            if (pre_tokenized) {
-                // Raw token IDs: /v1/completions accepts "prompt": [int,...] or "prompt_token_ids".
-            } else if (is_chat) {
-                const JVal* msgs = root.find("messages");
-                if (msgs && msgs->type == JVal::ARR) {
-                    std::vector<std::pair<std::string, std::string>> messages;
-                    for (const auto& mj : msgs->arr) {
-                        if (mj.type != JVal::OBJ) continue;
-                        std::string role = mj.str_or("role", "user");
-                        std::string content;
-                        const JVal* cj = mj.find("content");
-                        if (cj) {
-                            if (cj->type == JVal::STR) {
-                                content = cj->str;
-                            } else if (cj->type == JVal::ARR) {
-                                for (size_t k = 0; k < cj->arr.size(); ++k) {
-                                    const JVal& part = cj->arr[k];
-                                    if (part.type == JVal::OBJ) {
-                                        std::string t = part.str_or("text", "");
-                                        if (!t.empty()) {
-                                            if (!content.empty()) content += "\n\n";
-                                            content += t;
-                                        }
-                                    } else if (part.type == JVal::STR) {
-                                        if (!content.empty()) content += "\n\n";
-                                        content += part.str;
-                                    }
-                                }
-                            }
-                        }
-                        messages.emplace_back(role, content);
+
+            // Extract stop sequences (works for both /v1/completions and /v1/chat/completions)
+            if (const JVal* stj = root.find("stop")) {
+                if (stj->type == JVal::STR && !stj->str.empty()) {
+                    stop_seqs.push_back(stj->str);
+                } else if (stj->type == JVal::ARR) {
+                    for (const auto& s : stj->arr) {
+                        if (s.type == JVal::STR && !s.str.empty() && stop_seqs.size() < 8)
+                            stop_seqs.push_back(s.str);
                     }
-                    bool enable_thinking = false;
-                    if (root.has("enable_thinking")) {
-                        enable_thinking = root.bool_or("enable_thinking", false);
-                    } else if (root.has("thinking")) {
-                        const JVal* tj = root.find("thinking");
-                        if (tj && tj->type == JVal::BOOL) enable_thinking = tj->b;
-                    } else if (root.has("thinking_mode")) {
-                        enable_thinking = (root.str_or("thinking_mode", "chat") == "thinking");
-                    } else if (const JVal* ck = root.find("chat_template_kwargs")) {
-                        if (ck && ck->type == JVal::OBJ) {
-                            if (ck->has("thinking_mode"))
-                                enable_thinking = (ck->str_or("thinking_mode", "chat") == "thinking");
-                            else if (ck->has("enable_thinking"))
-                                enable_thinking = ck->bool_or("enable_thinking", false);
-                            else if (ck->has("thinking"))
-                                enable_thinking = ck->bool_or("thinking", false);
-                        }
-                    }
-                    prompt_ids = tokenizer.encode_chat(messages, enable_thinking);
                 }
+            }
+            if (const JVal* soj = root.find("stream_options")) {
+                if (soj->type == JVal::OBJ && soj->has("include_usage")) {
+                    include_usage = soj->bool_or("include_usage", true);
+                }
+            }
+
+            if (pre_tokenized) {
+                // Fast pre-tokenized path (/v1/completions prompt:[int,...] or prompt_token_ids).
+                if (is_chat) {
+                    serving::JsonVal sroot;
+                    if (serving::parse_json(req.body, sroot)) {
+                        int chat_top_lp = -1;
+                        std::string lp_err;
+                        if (!serving::validate_chat_logprobs_params(sroot, chat_top_lp, lp_err)) {
+                            send_json(cfd, 400, "Bad Request",
+                                      "{\"error\":{\"message\":\"" + json_escape(lp_err) + "\",\"type\":\"invalid_request_error\"}}");
+                            ::close(cfd);
+                            continue;
+                        }
+                        gp.chat_top_logprobs = chat_top_lp;
+                    }
+                }
+            } else if (is_chat) {
+                serving::JsonVal sroot;
+                if (!serving::parse_json(req.body, sroot) || !sroot.is_object()) {
+                    send_json(cfd, 400, "Bad Request",
+                              "{\"error\":{\"message\":\"invalid JSON body\",\"type\":\"invalid_request_error\"}}");
+                    ::close(cfd);
+                    continue;
+                }
+                int chat_top_lp = -1;
+                std::string lp_err;
+                if (!serving::validate_chat_logprobs_params(sroot, chat_top_lp, lp_err)) {
+                    send_json(cfd, 400, "Bad Request",
+                              "{\"error\":{\"message\":\"" + json_escape(lp_err) + "\",\"type\":\"invalid_request_error\"}}");
+                    ::close(cfd);
+                    continue;
+                }
+                gp.chat_top_logprobs = chat_top_lp;
+
+                // Optional per-request max_think_tokens or thinking.budget_tokens
+                int req_think_cap = (int)sroot.int_or("max_think_tokens", 0);
+                if (req_think_cap <= 0) {
+                    if (const serving::JsonVal* tj = sroot.find("thinking")) {
+                        if (tj->is_object()) req_think_cap = (int)tj->int_or("budget_tokens", 0);
+                    }
+                }
+                if (req_think_cap > 0) gp.max_think_tokens = req_think_cap;
+
+                auto cr = serving::render_deepseek_chat_template(sroot);
+                if (!cr.ok) {
+                    send_json(cfd, 400, "Bad Request",
+                              "{\"error\":{\"message\":\"" + json_escape(cr.error) + "\",\"type\":\"invalid_request_error\"}}");
+                    ::close(cfd);
+                    continue;
+                }
+                starts_in_think = cr.starts_in_think;
+                has_tools = cr.has_tools;
+                gp.starts_in_think = starts_in_think;
+                prompt_ids = tokenizer.encode(cr.rendered, /*add_bos=*/false);
             } else {
                 const JVal* pj = root.find("prompt");
                 std::string prompt;
@@ -834,6 +1506,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 bool add_bos = root.bool_or("add_bos", root.bool_or("add_special_tokens", false));
                 prompt_ids = tokenizer.encode(prompt, add_bos);
             }
+
             const double tokenize_ms = pre_tokenized ? 0.0 :
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tokenize_start).count();
             if (prompt_ids.empty()) {
@@ -870,7 +1543,9 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
 
             std::vector<int32_t> out_ids;
             std::vector<float> prompt_logprobs;
+            FirstTokenLogprobs first_lp;
             if (echo_logprobs) gp.out_logprobs = &prompt_logprobs;
+            if (gp.chat_top_logprobs >= 0) gp.out_first_logprobs = &first_lp;
             GenerationMetrics metrics;
 
             SseContext ctx;
@@ -880,17 +1555,26 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             ctx.model = model;
             ctx.created = created;
             ctx.tok = &tokenizer;
-            if (stream) ctx.ok = send_sse_headers(cfd);
+            ctx.include_usage = include_usage;
+            ctx.starts_in_think = starts_in_think;
+            ctx.has_tools = has_tools;
+            ctx.has_stops = !stop_seqs.empty();
+            if (stream) {
+                if (is_chat)
+                    ctx.think_split = std::make_unique<serving::ThinkStreamSplitter>(starts_in_think);
+                if (ctx.has_stops)
+                    ctx.stop_filter = std::make_unique<serving::StopSequenceFilter>(stop_seqs);
+                if (is_chat && has_tools)
+                    ctx.dsml_filter = std::make_unique<serving::DsmlToolStreamFilter>();
+                ctx.ok = send_sse_headers(cfd);
+            }
 
-            // ---- Wave 30 + FIX A: continuous-batching path ----
-            // Greedy requests are batched; T>0 / echo_logprobs / warm-hit
-            // requests are queued as exclusive and run through the exact
-            // single-stream generate() path in lockstep across Ranks 0..3.
+            // ---- Wave 30 + FIX A + Wave 61: continuous-batching path ----
             if (engine.batch_service_enabled()) {
                 auto breq = std::make_shared<batch::Request>();
                 static std::atomic<unsigned long long> bseq{0};
                 breq->id = bseq.fetch_add(1, std::memory_order_relaxed);
-                breq->exclusive = (gp.temperature > 0.0f || echo_logprobs);
+                breq->exclusive = (gp.temperature > 0.0f || echo_logprobs || gp.chat_top_logprobs >= 0);
                 if (echo_logprobs) breq->prompt_ids = prompt_ids;
                 else breq->prompt_ids = std::move(prompt_ids);
                 breq->cfg.max_tokens = gp.max_tokens;
@@ -910,6 +1594,9 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 breq->cfg.draft_svd = gp.draft_svd;
                 breq->cfg.cache_salt = gp.cache_salt;
                 breq->cfg.echo_logprobs = echo_logprobs;
+                breq->cfg.chat_top_logprobs = gp.chat_top_logprobs;
+                breq->cfg.starts_in_think = gp.starts_in_think;
+                breq->cfg.max_think_tokens = gp.max_think_tokens;
                 {
                     const int room = engine.max_seq_len() - int(breq->prompt_ids.size());
                     if (breq->cfg.max_tokens > room) breq->cfg.max_tokens = std::max(0, room);
@@ -917,6 +1604,8 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 breq->metrics.tokenize_ms = tokenize_ms;
                 breq->prompt_len = int(breq->prompt_ids.size());
                 breq->enqueue_ms = steady_ms_now();
+                if (gp.chat_top_logprobs >= 0) ctx.first_lp = &breq->first_logprobs;
+
                 if (!engine.batch_submit(breq)) {
                     if (stream)
                         send_str(cfd, R"(data: {"error":{"message":"batch submit failed","type":"server_error"}})" "\n\n");
@@ -932,36 +1621,37 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                     while (true) {
                         batch_toks.clear();
                         if (breq->wait_tokens(batch_toks, 50)) {
-                            // Wave 50: coalesce an entire verified round into ONE UTF-8 decode + ONE send()!
-                            if (ctx.ok) {
+                            if (ctx.ok && !ctx.stopped_by_seq) {
                                 for (int32_t t : batch_toks) ctx.pending += tokenizer.decode_token(t);
                                 size_t good = valid_utf8_prefix(ctx.pending);
                                 if (good > 0) {
                                     std::string text = ctx.pending.substr(0, good);
                                     ctx.pending.erase(0, good);
-                                    sse_emit_chunk(ctx, text, nullptr, nullptr);
+                                    sse_feed_utf8_text(ctx, text);
                                 }
                             }
-                            if (!ctx.ok) { breq->cancel(); break; }
+                            if (!ctx.ok || ctx.stopped_by_seq) { breq->cancel(); break; }
                             continue;
                         }
                         if (client_gone(&ctx)) { breq->cancel(); break; }
                         if (breq->is_finished()) break;
                     }
-                    if (!client_gone(&ctx) && breq->is_finished()) {
-                        if (breq->failed) {
+                    if (ctx.ok && (breq->is_finished() || ctx.stopped_by_seq)) {
+                        while (!breq->is_finished()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        if (breq->failed && !ctx.stopped_by_seq) {
                             send_str(cfd, R"(data: {"error":{"message":"generation failed","type":"server_error"}})" "\n\n");
                         } else {
                             GenerationMetrics gm;
                             batch_metrics_to_gen(breq->metrics, gm);
-                            if (!ctx.pending.empty() && ctx.ok) {
-                                sse_emit_chunk(ctx, ctx.pending, nullptr, nullptr);
-                                ctx.pending.clear();
-                            }
+                            g_metrics.record(gm, active_guard.saw_concurrent);
+                            sse_flush_filters(ctx);
                             const char* finish = breq->finish_reason.empty() ? "stop"
                                                 : breq->finish_reason.c_str();
-                            if (!ctx.got_first && is_chat) sse_emit_chunk(ctx, "", nullptr, nullptr);
-                            if (sse_emit_chunk(ctx, "", finish, &gm))
+                            if (ctx.saw_tool_calls) finish = "tool_calls";
+                            else if (ctx.stopped_by_seq) finish = "stop";
+                            if (!ctx.got_first && is_chat)
+                                sse_emit_openai_chunk(ctx, "", false, nullptr, nullptr, nullptr);
+                            if (sse_emit_openai_chunk(ctx, "", false, nullptr, finish, &gm))
                                 send_str(cfd, "data: [DONE]\n\n");
                         }
                     }
@@ -977,30 +1667,36 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                         } else {
                             GenerationMetrics gm;
                             batch_metrics_to_gen(breq->metrics, gm);
+                            g_metrics.record(gm, active_guard.saw_concurrent);
                             std::vector<int32_t> btok;
                             breq->drain_tokens(btok);
-                            // drain_tokens only pops queued; use emitted_tokens for full history.
                             btok = breq->emitted_tokens;
                             std::string text = tokenizer.decode(btok);
                             const char* finish = breq->finish_reason.empty() ? "stop"
                                                 : breq->finish_reason.c_str();
-                            std::string body;
-                            body.reserve(text.size() * 2 + 512);
-                            body += "{\"id\":\"";
-                            body += json_escape(id);
-                            body += "\",\"object\":\"";
-                            body += is_chat ? "chat.completion" : "text_completion";
-                            body += "\",\"created\":";
-                            body += std::to_string(created);
-                            body += ",\"model\":\"";
-                            body += json_escape(model);
-                            body += "\",\"choices\":[{";
                             if (is_chat) {
-                                body += "\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
-                                body += json_escape(text);
-                                body += "\"},\"finish_reason\":\"";
+                                send_json(cfd, 200, "OK",
+                                          build_openai_chat_json(id, created, model, text,
+                                                                 starts_in_think, has_tools, stop_seqs,
+                                                                 finish,
+                                                                 gp.chat_top_logprobs >= 0 ? &breq->first_logprobs : nullptr,
+                                                                 tokenizer, gm));
                             } else {
-                                body += "\"index\":0,\"text\":\"";
+                                std::string matched_stop;
+                                bool did_stop = false;
+                                if (!stop_seqs.empty()) {
+                                    text = serving::apply_stop_sequences(text, stop_seqs, matched_stop, &did_stop);
+                                    if (did_stop) finish = "stop";
+                                }
+                                std::string body;
+                                body.reserve(text.size() * 2 + 512);
+                                body += "{\"id\":\"";
+                                body += json_escape(id);
+                                body += "\",\"object\":\"text_completion\",\"created\":";
+                                body += std::to_string(created);
+                                body += ",\"model\":\"";
+                                body += json_escape(model);
+                                body += "\",\"choices\":[{\"index\":0,\"text\":\"";
                                 body += json_escape(text);
                                 body += "\",";
                                 if (echo_logprobs) {
@@ -1042,20 +1738,20 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                                     body += "]},";
                                 }
                                 body += "\"finish_reason\":\"";
+                                body += finish;
+                                body += "\"}],\"usage\":{\"prompt_tokens\":";
+                                body += std::to_string(gm.prompt_tokens);
+                                body += ",\"completion_tokens\":";
+                                body += std::to_string(gm.output_tokens);
+                                body += ",\"total_tokens\":";
+                                body += std::to_string(gm.prompt_tokens + gm.output_tokens);
+                                body += ",\"prompt_tokens_details\":{\"cached_tokens\":";
+                                body += std::to_string(gm.prefix_cached_tokens);
+                                body += "}},";
+                                body += timings_json(gm);
+                                body += "}";
+                                send_json(cfd, 200, "OK", body);
                             }
-                            body += finish;
-                            body += "\"}],\"usage\":{\"prompt_tokens\":";
-                            body += std::to_string(gm.prompt_tokens);
-                            body += ",\"completion_tokens\":";
-                            body += std::to_string(gm.output_tokens);
-                            body += ",\"total_tokens\":";
-                            body += std::to_string(gm.prompt_tokens + gm.output_tokens);
-                            body += ",\"prompt_tokens_details\":{\"cached_tokens\":";
-                            body += std::to_string(gm.prefix_cached_tokens);
-                            body += "}},";
-                            body += timings_json(gm);
-                            body += "}";
-                            send_json(cfd, 200, "OK", body);
                         }
                     }
                 }
@@ -1063,6 +1759,8 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 continue;
             }
 
+            // ---- Legacy single-stream path ----
+            if (gp.chat_top_logprobs >= 0) ctx.first_lp = &first_lp;
             std::unique_lock<std::timed_mutex> lock(slot, std::defer_lock);
             while (!client_gone(&ctx) && !lock.try_lock_for(std::chrono::milliseconds(50))) {}
             if (!lock || client_gone(&ctx)) {
@@ -1073,11 +1771,12 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                                             stream ? sse_on_token : nullptr, &ctx);
             lock.unlock();
             metrics.tokenize_ms = tokenize_ms;
-            if (client_gone(&ctx)) {
+            g_metrics.record(metrics, active_guard.saw_concurrent);
+            if (!ctx.ok) {
                 ::close(cfd);
                 continue;
             }
-            if (!ok) {
+            if (!ok && !ctx.stopped_by_seq) {
                 if (stream)
                     send_str(cfd, R"(data: {"error":{"message":"generation failed","type":"server_error"}})" "\n\n");
                 else
@@ -1087,35 +1786,42 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 continue;
             }
             if (stream) {
-                if (!ctx.pending.empty() && ctx.ok) {
-                    sse_emit_chunk(ctx, ctx.pending, nullptr, nullptr);
-                    ctx.pending.clear();
-                }
+                sse_flush_filters(ctx);
                 const char* finish = (metrics.output_tokens >= gp.max_tokens &&
                                       gp.max_tokens > 0) ? "length" : "stop";
-                if (!ctx.got_first && is_chat) sse_emit_chunk(ctx, "", nullptr, nullptr);
-                if (sse_emit_chunk(ctx, "", finish, &metrics)) send_str(cfd, "data: [DONE]\n\n");
+                if (ctx.saw_tool_calls) finish = "tool_calls";
+                else if (ctx.stopped_by_seq) finish = "stop";
+                if (!ctx.got_first && is_chat)
+                    sse_emit_openai_chunk(ctx, "", false, nullptr, nullptr, nullptr);
+                if (sse_emit_openai_chunk(ctx, "", false, nullptr, finish, &metrics))
+                    send_str(cfd, "data: [DONE]\n\n");
             } else {
                 std::string text = tokenizer.decode(out_ids);
                 const char* finish = (metrics.output_tokens >= gp.max_tokens &&
                                       gp.max_tokens > 0) ? "length" : "stop";
-                std::string body;
-                body.reserve(text.size() * 2 + 512);
-                body += "{\"id\":\"";
-                body += json_escape(id);
-                body += "\",\"object\":\"";
-                body += is_chat ? "chat.completion" : "text_completion";
-                body += "\",\"created\":";
-                body += std::to_string(created);
-                body += ",\"model\":\"";
-                body += json_escape(model);
-                body += "\",\"choices\":[{";
                 if (is_chat) {
-                    body += "\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
-                    body += json_escape(text);
-                    body += "\"},\"finish_reason\":\"";
+                    send_json(cfd, 200, "OK",
+                              build_openai_chat_json(id, created, model, text,
+                                                     starts_in_think, has_tools, stop_seqs,
+                                                     finish,
+                                                     gp.chat_top_logprobs >= 0 ? &first_lp : nullptr,
+                                                     tokenizer, metrics));
                 } else {
-                    body += "\"index\":0,\"text\":\"";
+                    std::string matched_stop;
+                    bool did_stop = false;
+                    if (!stop_seqs.empty()) {
+                        text = serving::apply_stop_sequences(text, stop_seqs, matched_stop, &did_stop);
+                        if (did_stop) finish = "stop";
+                    }
+                    std::string body;
+                    body.reserve(text.size() * 2 + 512);
+                    body += "{\"id\":\"";
+                    body += json_escape(id);
+                    body += "\",\"object\":\"text_completion\",\"created\":";
+                    body += std::to_string(created);
+                    body += ",\"model\":\"";
+                    body += json_escape(model);
+                    body += "\",\"choices\":[{\"index\":0,\"text\":\"";
                     body += json_escape(text);
                     body += "\",";
                     if (echo_logprobs) {
@@ -1157,20 +1863,20 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                         body += "]},";
                     }
                     body += "\"finish_reason\":\"";
+                    body += finish;
+                    body += "\"}],\"usage\":{\"prompt_tokens\":";
+                    body += std::to_string(metrics.prompt_tokens);
+                    body += ",\"completion_tokens\":";
+                    body += std::to_string(metrics.output_tokens);
+                    body += ",\"total_tokens\":";
+                    body += std::to_string(metrics.prompt_tokens + metrics.output_tokens);
+                    body += ",\"prompt_tokens_details\":{\"cached_tokens\":";
+                    body += std::to_string(metrics.prefix_cached_tokens);
+                    body += "}},";
+                    body += timings_json(metrics);
+                    body += "}";
+                    send_json(cfd, 200, "OK", body);
                 }
-                body += finish;
-                body += "\"}],\"usage\":{\"prompt_tokens\":";
-                body += std::to_string(metrics.prompt_tokens);
-                body += ",\"completion_tokens\":";
-                body += std::to_string(metrics.output_tokens);
-                body += ",\"total_tokens\":";
-                body += std::to_string(metrics.prompt_tokens + metrics.output_tokens);
-                body += ",\"prompt_tokens_details\":{\"cached_tokens\":";
-                body += std::to_string(metrics.prefix_cached_tokens);
-                body += "}},";
-                body += timings_json(metrics);
-                body += "}";
-                send_json(cfd, 200, "OK", body);
             }
             ::close(cfd);
             continue;

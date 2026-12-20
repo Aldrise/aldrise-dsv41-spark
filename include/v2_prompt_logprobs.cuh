@@ -28,7 +28,9 @@
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <cmath>
 #include <math_constants.h>
 
@@ -265,6 +267,319 @@ inline cudaError_t prompt_logprobs_chunk_balanced(
         if (e != cudaSuccess) return e;
     }
     return cudaSuccess;
+}
+
+// ============================================================================
+// Wave 61-B: Exact First-Token `top_logprobs` (0..20) across TP shards
+// (Qwen4 V8.2 PR #26 parity, strictly opt-in, zero extra persistent VRAM).
+// ============================================================================
+static constexpr int kFirstTokMaxTop = 21;
+
+struct alignas(16) FirstTokShardLocal {
+    float    local_max;
+    float    local_chosen_logit;
+    double   local_sum_exp;
+    int32_t  has_chosen;
+    int32_t  num_top;
+    int32_t  top_ids[kFirstTokMaxTop];
+    float    top_logits[kFirstTokMaxTop];
+};
+static_assert(sizeof(FirstTokShardLocal) == 192, "FirstTokShardLocal must stay 192B (16B-aligned)");
+
+static constexpr int kFirstTokBallotWordsPerRank =
+    static_cast<int>(sizeof(FirstTokShardLocal) / sizeof(uint32_t));
+static constexpr int kFirstTokBallotFloatsPerRank = kFirstTokBallotWordsPerRank * 2; // 96 floats
+
+// Order-preserving key: higher finite logit wins; ties broken by LOWER global token ID.
+// Normalizes -0.0f -> +0.0f so signed zero ties break cleanly by lowest token ID.
+__device__ __forceinline__ uint64_t first_lp_key(float x, int32_t global_id) {
+    float v = lp_finite(x);
+    if (v == 0.0f) v = 0.0f;
+    uint32_t u = __float_as_uint(v);
+    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return (static_cast<uint64_t>(u) << 32) |
+           static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(global_id));
+}
+
+// Single-CTA zero-spill shard reduction over valid_cols (<= 43,104) FP32 logits.
+// Computes exact local_max, FP64 local_sum_exp (unaffected by --use_fast_math),
+// local_chosen_logit (if chosen_id is owned by this shard), and exact top-21
+// sorted descending by logit with lowest global_id tie-break.
+__global__ __launch_bounds__(256) void k_first_tok_top21_local(
+    const float* __restrict__ logits,
+    int valid_cols,
+    int vocab_offset,
+    int32_t chosen_id,
+    FirstTokShardLocal* __restrict__ out) {
+    const int tid = threadIdx.x;
+    const int nth = blockDim.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (valid_cols <= 0) {
+        if (tid == 0) {
+            out->local_max = -1e30f;
+            out->local_chosen_logit = -1e30f;
+            out->local_sum_exp = 0.0;
+            out->has_chosen = 0;
+            out->num_top = 0;
+            for (int r = 0; r < kFirstTokMaxTop; ++r) {
+                out->top_ids[r] = -1;
+                out->top_logits[r] = -1e30f;
+            }
+        }
+        return;
+    }
+
+    __shared__ float    s_max[8];
+    __shared__ double   s_sum[8];
+    __shared__ uint64_t s_key[8];
+
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
+    const int cols4 = aligned4 ? (valid_cols >> 2) : 0;
+    const float4* lr4 = reinterpret_cast<const float4*>(logits);
+
+    // Pass 1: exact shard max
+    float vmax = -CUDART_INF_F;
+    for (int i = tid; i < cols4; i += nth) {
+        const float4 v = __ldg(lr4 + i);
+        const float m = fmaxf(fmaxf(lp_finite(v.x), lp_finite(v.y)),
+                              fmaxf(lp_finite(v.z), lp_finite(v.w)));
+        vmax = fmaxf(vmax, m);
+    }
+    for (int i = (cols4 << 2) + tid; i < valid_cols; i += nth) {
+        vmax = fmaxf(vmax, lp_finite(__ldg(logits + i)));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, off));
+    }
+    if (lane == 0) s_max[warp] = vmax;
+    __syncthreads();
+    float row_max = -CUDART_INF_F;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) row_max = fmaxf(row_max, s_max[w]);
+    const double dmax = static_cast<double>(row_max);
+
+    // Pass 2: exact FP64 sum_v exp(logit[v] - row_max) (scalar loop keeps 0 spills across exp(double))
+    double dsum = 0.0;
+    for (int i = tid; i < valid_cols; i += nth) {
+        dsum += exp(static_cast<double>(lp_finite(__ldg(logits + i))) - dmax);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        dsum += __shfl_down_sync(0xffffffffu, dsum, off);
+    }
+    if (lane == 0) s_sum[warp] = dsum;
+    __syncthreads();
+
+    const int K = (valid_cols < kFirstTokMaxTop) ? valid_cols : kFirstTokMaxTop;
+    if (tid == 0) {
+        double total = 0.0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += s_sum[w];
+        out->local_max = (row_max == row_max) ? row_max : -1e30f;
+        out->local_sum_exp = (total > 0.0 && total < 1e300) ? total : 1.0;
+        out->num_top = K;
+        const int local_c = chosen_id - vocab_offset;
+        if (chosen_id >= 0 && local_c >= 0 && local_c < valid_cols) {
+            float clg = lp_finite(logits[local_c]);
+            if (clg == 0.0f) clg = 0.0f;
+            out->local_chosen_logit = clg;
+            out->has_chosen = 1;
+        } else {
+            out->local_chosen_logit = -1e30f;
+            out->has_chosen = 0;
+        }
+        for (int r = K; r < kFirstTokMaxTop; ++r) {
+            out->top_ids[r] = -1;
+            out->top_logits[r] = -1e30f;
+        }
+    }
+
+    // Pass 3: exact local top-K (<= 21) via strictly unique (logit, lowest global_id) keys
+    uint64_t prev = ~0ull;
+    for (int r = 0; r < K; ++r) {
+        uint64_t best = 0ull;
+        for (int i = tid; i < cols4; i += nth) {
+            const float4 v = __ldg(lr4 + i);
+            const int base = vocab_offset + (i << 2);
+            uint64_t k = first_lp_key(v.x, base + 0);
+            if (k < prev && k > best) best = k;
+            k = first_lp_key(v.y, base + 1);
+            if (k < prev && k > best) best = k;
+            k = first_lp_key(v.z, base + 2);
+            if (k < prev && k > best) best = k;
+            k = first_lp_key(v.w, base + 3);
+            if (k < prev && k > best) best = k;
+        }
+        for (int i = (cols4 << 2) + tid; i < valid_cols; i += nth) {
+            const uint64_t k = first_lp_key(__ldg(logits + i), vocab_offset + i);
+            if (k < prev && k > best) best = k;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, best, off);
+            if (o > best) best = o;
+        }
+        if (lane == 0) s_key[warp] = best;
+        __syncthreads();
+        uint64_t gbest = 0ull;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_key[w] > gbest) gbest = s_key[w];
+        }
+        __syncthreads();
+        prev = gbest;
+        if (tid == 0) {
+            const int32_t gid = static_cast<int32_t>(
+                0xFFFFFFFFu - static_cast<uint32_t>(gbest & 0xFFFFFFFFull));
+            const int local_i = gid - vocab_offset;
+            float lg = (local_i >= 0 && local_i < valid_cols) ? lp_finite(logits[local_i]) : -1e30f;
+            if (lg == 0.0f) lg = 0.0f;
+            out->top_ids[r] = gid;
+            out->top_logits[r] = lg;
+        }
+    }
+}
+
+// Bit-exact 16-bit integer-in-float packing for non-V2 (TP3 / legacy comm) allreduce_f32_inplace gather.
+__global__ __launch_bounds__(128) void k_first_tok_pack_ballot(
+    const FirstTokShardLocal* __restrict__ src,
+    float* __restrict__ ballot,
+    int rank,
+    int tp_size) {
+    const int total = tp_size * kFirstTokBallotFloatsPerRank;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        ballot[i] = 0.0f;
+    }
+    __syncthreads();
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(src);
+    float* dst = ballot + rank * kFirstTokBallotFloatsPerRank;
+    for (int w = threadIdx.x; w < kFirstTokBallotWordsPerRank; w += blockDim.x) {
+        const uint32_t val = words[w];
+        dst[2 * w + 0] = static_cast<float>(val & 0xFFFFu);
+        dst[2 * w + 1] = static_cast<float>((val >> 16) & 0xFFFFu);
+    }
+}
+
+inline void unpack_first_tok_ballot(
+    const float* h_ballot, int tp_size, FirstTokShardLocal* out_shards) {
+    for (int r = 0; r < tp_size; ++r) {
+        uint32_t words[kFirstTokBallotWordsPerRank];
+        const float* src = h_ballot + r * kFirstTokBallotFloatsPerRank;
+        for (int w = 0; w < kFirstTokBallotWordsPerRank; ++w) {
+            const uint32_t lo = static_cast<uint32_t>(src[2 * w + 0] + 0.5f) & 0xFFFFu;
+            const uint32_t hi = static_cast<uint32_t>(src[2 * w + 1] + 0.5f) & 0xFFFFu;
+            words[w] = lo | (hi << 16);
+        }
+        std::memcpy(&out_shards[r], words, sizeof(FirstTokShardLocal));
+    }
+}
+
+inline cudaError_t first_token_top21_from_logits(
+    const float* d_logits, int valid_cols, int vocab_offset,
+    int32_t chosen_id, FirstTokShardLocal* d_out, cudaStream_t s) {
+    if (!d_logits || !d_out) return cudaErrorInvalidValue;
+    k_first_tok_top21_local<<<1, 256, 0, s>>>(
+        d_logits, valid_cols, vocab_offset, chosen_id, d_out);
+    return cudaGetLastError();
+}
+
+// Full helper: computes exact FP32 BF16-head logits for x_last [1, 5120] on this TP rank's
+// [vocab_shard, 5120] shard, then reduces [0..valid_cols) to FirstTokShardLocal (zero spills).
+inline cudaError_t compute_first_token_top21_local(
+    const __nv_bfloat16* x_last,
+    const __nv_bfloat16* lm_head_bf16_tp,
+    int vocab_shard,
+    int vocab_offset,
+    int valid_cols,
+    int32_t chosen_id,
+    float* logits_scratch,
+    FirstTokShardLocal* d_out,
+    cudaStream_t s) {
+    if (!x_last || !lm_head_bf16_tp || !logits_scratch || !d_out ||
+        vocab_shard <= 0 || valid_cols <= 0 || valid_cols > vocab_shard) {
+        return cudaErrorInvalidValue;
+    }
+    cudaError_t e = head_gemm_bf16_f32(x_last, lm_head_bf16_tp, vocab_shard, logits_scratch, 1, s);
+    if (e != cudaSuccess) return e;
+    return first_token_top21_from_logits(logits_scratch, valid_cols, vocab_offset, chosen_id, d_out, s);
+}
+
+// Host FP64 global log-sum-exp + top-K (0..20) merge across all TP shards.
+inline FirstTokenLogprobs merge_first_token_logprobs(
+    const FirstTokShardLocal* shards, int num_shards,
+    int32_t chosen_id, int top_k) {
+    FirstTokenLogprobs out{};
+    out.chosen_id = chosen_id;
+    out.valid = false;
+    if (!shards || num_shards <= 0 || top_k < 0) return out;
+    if (top_k > 20) top_k = 20;
+
+    double gmax = -1e300;
+    bool any_valid = false;
+    for (int r = 0; r < num_shards; ++r) {
+        if (shards[r].num_top <= 0) continue;
+        const double lm = static_cast<double>(shards[r].local_max);
+        if (std::isfinite(lm)) {
+            if (!any_valid || lm > gmax) gmax = lm;
+            any_valid = true;
+        }
+    }
+    if (!any_valid) return out;
+
+    double sum_exp = 0.0;
+    bool found_chosen = false;
+    double chosen_logit = -1e30;
+    for (int r = 0; r < num_shards; ++r) {
+        if (shards[r].num_top <= 0) continue;
+        const double lm = static_cast<double>(shards[r].local_max);
+        const double ls = shards[r].local_sum_exp;
+        if (std::isfinite(lm) && std::isfinite(ls) && ls > 0.0) {
+            sum_exp += ls * std::exp(lm - gmax);
+        }
+        if (shards[r].has_chosen && !found_chosen) {
+            chosen_logit = static_cast<double>(shards[r].local_chosen_logit);
+            found_chosen = true;
+        }
+    }
+    if (!(sum_exp > 0.0) || !std::isfinite(sum_exp)) return out;
+    const double global_lse = gmax + std::log(sum_exp);
+
+    out.chosen_logprob = found_chosen
+        ? static_cast<float>(chosen_logit - global_lse)
+        : -1e30f;
+
+    struct Cand {
+        float logit;
+        int32_t id;
+    };
+    Cand cands[MAX_TP_WORLD * kFirstTokMaxTop];
+    int nc = 0;
+    constexpr int cap = MAX_TP_WORLD * kFirstTokMaxTop;
+    for (int r = 0; r < num_shards; ++r) {
+        const int n = std::min(shards[r].num_top, kFirstTokMaxTop);
+        for (int i = 0; i < n && nc < cap; ++i) {
+            if (shards[r].top_ids[i] < 0) continue;
+            float lg = shards[r].top_logits[i];
+            if (lg == 0.0f) lg = 0.0f;
+            cands[nc++] = Cand{lg, shards[r].top_ids[i]};
+        }
+    }
+    std::sort(cands, cands + nc, [](const Cand& a, const Cand& b) {
+        if (a.logit != b.logit) return a.logit > b.logit;
+        return a.id < b.id;
+    });
+
+    const int K = std::min(top_k, nc);
+    out.num_top = K;
+    for (int i = 0; i < K; ++i) {
+        out.top_ids[i] = cands[i].id;
+        out.top_logprobs[i] = static_cast<float>(static_cast<double>(cands[i].logit) - global_lse);
+    }
+    out.valid = found_chosen || (chosen_id < 0);
+    return out;
 }
 
 } // namespace w31

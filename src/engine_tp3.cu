@@ -737,6 +737,12 @@ struct AldriseDsv41Engine::Impl {
     std::vector<float> prompt_lp_host;
     int prompt_lp_len = 0;
 
+    // Wave 61-B: opt-in exact first-token chat top_logprobs (zero overhead when -1).
+    int chat_top_lp_k_ = -1;
+    FirstTokenLogprobs first_lp_host_;
+    bool excl_save_warm_b0_req_ = false; // rank 0 request flag for lockstep Bank 0 warm save
+    bool excl_save_warm_b0_ = false;     // broadcast to all ranks via BEGIN tokens[11]
+
     // ------------------------------------------------------------------
     // Wave 30: B = 1..8 continuous batching state (DSV41_MAX_BATCH)
     // ------------------------------------------------------------------
@@ -768,6 +774,9 @@ struct AldriseDsv41Engine::Impl {
         uint64_t req_id = 0;
         int rounds = 0;
         int64_t last_round_ms = 0;
+        bool starts_in_think = false;
+        int  max_think_tokens = 0;
+        ThinkGuardState think_st;
         batch::RequestPtr request; // rank 0 only
         batch::BatchMetrics metrics;
     };
@@ -1189,6 +1198,11 @@ struct AldriseDsv41Engine::Impl {
             bc.temperature = temperature;
             bc.seed = seed;
             bc.active = true;
+            bc.starts_in_think = (cmd.tokens[8] != 0);
+            bc.max_think_tokens = cmd.tokens[9];
+            bc.think_st.reset(bc.starts_in_think);
+            chat_top_lp_k_ = -1;
+            first_lp_host_ = FirstTokenLogprobs{};
             // FIX C: resetting a bank destroys any warm prompt replay state.
             batch_warm_valid_[bank] = false;
             batch_warm_tokens_[bank].clear();
@@ -1233,6 +1247,9 @@ struct AldriseDsv41Engine::Impl {
             keep > cmd.rows || slot < 0 || slot >= int(slots_.size())) return false;
         std::memcpy(&seed, cmd.tokens, sizeof(seed));
         std::memcpy(&temperature, cmd.tokens+2, sizeof(temperature));
+        chat_top_lp_k_ = (cmd.tokens[7] > 0) ? std::min(20, cmd.tokens[7] - 1) : -1;
+        first_lp_host_ = FirstTokenLogprobs{};
+        excl_save_warm_b0_ = (batch_mode_ && cmd.tokens[11] != 0);
         const bool from_other = (slot != active_slot_);
 
         // 1. When leaving a persistent conversation, snapshot its live rings,
@@ -1445,6 +1462,15 @@ struct AldriseDsv41Engine::Impl {
             auto& snap = (cmd.flags & prefix::save_prompt) ? ts.prompt_snapshot : ts.earlier_snapshot;
             if (!save_prefix(snap, at + rows)) return false;
         }
+        if (batch_mode_ && last && excl_save_warm_b0_ && at + rows >= prefix::minimum) {
+            if (save_prefix(batch_warm_snap_[0], at + rows)) {
+                batch_warm_tokens_[0] = host_seq;
+                batch_warm_valid_[0] = true;
+            } else {
+                batch_warm_valid_[0] = false;
+            }
+            excl_save_warm_b0_ = false;
+        }
         if (last) live_length = at + rows;
         const bool ok = (cmd.flags & prefix::sample)
             ? evaluate_anchor(at + rows)
@@ -1472,6 +1498,10 @@ struct AldriseDsv41Engine::Impl {
             const bool live_ok = int(host_seq.size()) == live_length;
             begin.tokens[6] = live_ok ? 1 : 0;
         }
+        const int chat_lp_k = (!preparing_reply && params.chat_top_logprobs >= 0)
+            ? std::min(20, params.chat_top_logprobs) : -1;
+        begin.tokens[7] = chat_lp_k + 1; // 0 = off, 1..21 = top_k 0..20
+        begin.tokens[11] = (batch_mode_ && !preparing_reply && excl_save_warm_b0_req_) ? 1 : 0;
         if (cancelled() || !comm.broadcast_cmd(&begin) || !begin_request(begin)) return false;
         int start = hit.keep;
         for (size_t i = 0; i < ends.size(); ++i) {
@@ -1533,6 +1563,8 @@ struct AldriseDsv41Engine::Impl {
             batch_warm_valid_[0] = false;
             batch_warm_tokens_[0].clear();
             batch_warm_salt_[0].clear();
+            nsa_state.select_slot(0);
+            engram.select_slot(0);
             if (!cuda_ok(nsa_state.reset_slot(0, stream), "nsa_state.reset_slot")) return false;
         } else if (!cuda_ok(nsa_state.reset(stream), "nsa_state.reset")) {
             return false;
@@ -1822,6 +1854,88 @@ struct AldriseDsv41Engine::Impl {
         return cudaGetLastError();
     }
 
+    // Wave 61-B: opt-in exact first-token logprob + top-K (0..20) across all TP shards.
+    // Reuses logits_scratch (zero extra persistent VRAM); never runs when chat_top_lp_k_ < 0.
+    bool compute_first_token_logprobs(int32_t chosen_id, int top_k) {
+        if (top_k < 0) return true;
+        if (top_k > 20) top_k = 20;
+        if (!final_normed || !logits_scratch) return false;
+        const int vocab_shard = tp_vocab_shard(cfg.tp_size);
+        cudaError_t e = cudaSuccess;
+        if (weights.lm_head_bf16_tp) {
+            e = head_gemm_bf16_f32(final_normed, weights.lm_head_bf16_tp,
+                                   vocab_shard, logits_scratch, 1, stream);
+        } else if (weights.lm_head_tp.weight) {
+            e = fp8_ws.gemm_f32_out(final_normed, weights.lm_head_tp,
+                                    logits_scratch, 1, stream);
+        } else {
+            return false;
+        }
+        if (!cuda_ok(e, "first_tok_lp gemm")) return false;
+
+        auto* d_local = reinterpret_cast<w31::FirstTokShardLocal*>(logits_scratch + vocab_shard);
+        e = w31::first_token_top21_from_logits(
+            logits_scratch, valid_rows_shard, vocab_offset, chosen_id, d_local, stream);
+        if (!cuda_ok(e, "first_tok_lp top21_local")) return false;
+
+        w31::FirstTokShardLocal h_shards[MAX_TP_WORLD]{};
+        int n_shards = 1;
+        if (v2_enabled && v2.ring) {
+            auto* d_gathered = reinterpret_cast<w31::FirstTokShardLocal*>(
+                logits_scratch + vocab_shard + 256);
+            try {
+                v2.ring->allgather(d_local, d_gathered, 4, sizeof(w31::FirstTokShardLocal), stream);
+                e = cudaGetLastError();
+            } catch (const std::exception& ex) {
+                fprintf(stderr, "[dsv41-v2] first_tok_lp allgather: %s\n", ex.what());
+                return false;
+            }
+            if (!cuda_ok(e, "first_tok_lp ring allgather")) return false;
+            n_shards = 4;
+            if (cfg.tp_rank == 0) {
+                if (!cuda_ok(cudaMemcpyAsync(h_shards, d_gathered,
+                                             (size_t)n_shards * sizeof(w31::FirstTokShardLocal),
+                                             cudaMemcpyDeviceToHost, stream),
+                             "first_tok_lp D2H")) return false;
+            }
+            const auto st = cudaStreamSynchronize(stream);
+            if (!comm.check_health() || !cuda_ok(st, "first_tok_lp sync")) return false;
+        } else if (cfg.sim_loopback) {
+            n_shards = 1;
+            if (!cuda_ok(cudaMemcpyAsync(&h_shards[0], d_local,
+                                         sizeof(w31::FirstTokShardLocal),
+                                         cudaMemcpyDeviceToHost, stream),
+                         "first_tok_lp D2H(sim)")) return false;
+            const auto st = cudaStreamSynchronize(stream);
+            if (!comm.check_health() || !cuda_ok(st, "first_tok_lp sync(sim)")) return false;
+        } else {
+            n_shards = cfg.tp_size;
+            const int total_f = n_shards * w31::kFirstTokBallotFloatsPerRank;
+            float* d_ballot = logits_scratch + vocab_shard + 256;
+            w31::k_first_tok_pack_ballot<<<1, 128, 0, stream>>>(
+                d_local, d_ballot, cfg.tp_rank, n_shards);
+            if (!cuda_ok(cudaGetLastError(), "first_tok_lp pack_ballot")) return false;
+            if (!cuda_ok(comm.allreduce_f32_inplace(d_ballot, total_f, stream),
+                         "first_tok_lp allreduce_f32_inplace")) return false;
+            float h_ballot[MAX_TP_WORLD * w31::kFirstTokBallotFloatsPerRank]{};
+            if (cfg.tp_rank == 0) {
+                if (!cuda_ok(cudaMemcpyAsync(h_ballot, d_ballot,
+                                             (size_t)total_f * sizeof(float),
+                                             cudaMemcpyDeviceToHost, stream),
+                             "first_tok_lp ballot D2H")) return false;
+            }
+            const auto st = cudaStreamSynchronize(stream);
+            if (!comm.check_health() || !cuda_ok(st, "first_tok_lp ballot sync")) return false;
+            if (cfg.tp_rank == 0) {
+                w31::unpack_first_tok_ballot(h_ballot, n_shards, h_shards);
+            }
+        }
+        if (cfg.tp_rank == 0) {
+            first_lp_host_ = w31::merge_first_token_logprobs(h_shards, n_shards, chosen_id, top_k);
+        }
+        return true;
+    }
+
     // Re-run the head on a complete hit. A different temperature or seed
     // must use the saved normalized row, never a previous sampled token.
     bool evaluate_anchor(int length) {
@@ -1866,6 +1980,11 @@ struct AldriseDsv41Engine::Impl {
         const auto status = cudaStreamSynchronize(stream);
         if (!comm.check_health() || !cuda_ok(status, "anchor sync")) return false;
         anchor_token = h_anchor_pair.token_id;
+        if (chat_top_lp_k_ >= 0) {
+            const int k = chat_top_lp_k_;
+            chat_top_lp_k_ = -1;
+            if (!compute_first_token_logprobs(anchor_token, k)) return false;
+        }
         return true;
     }
 
@@ -2684,6 +2803,28 @@ struct AldriseDsv41Engine::Impl {
         const int min_draft = std::max(0, std::min(params.min_draft, max_draft));
         const int B = dspark_active ? dspark.block_size() : DSPARK_BLOCK_SIZE;
 
+        // Wave 61-B: opt-in thinking token budget & loop guard (zero overhead when off).
+        const auto& think_env_cfg = dsv41_think_guard_env_cfg();
+        int think_eff_cap = think_env_cfg.max_think_toks;
+        if (params.max_think_tokens > 0) {
+            think_eff_cap = (think_eff_cap > 0)
+                ? std::min(think_eff_cap, params.max_think_tokens)
+                : params.max_think_tokens;
+        }
+        const bool think_guard_active = (think_eff_cap > 0) || think_env_cfg.loop_break;
+        const bool use_bank_think_st = batch_mode_ && batch_bound_bank_ >= 0 &&
+                                       batch_bound_bank_ < batch::kMaxBatch;
+        ThinkGuardState local_think_st{};
+        if (think_guard_active && !use_bank_think_st) {
+            local_think_st.reset(params.starts_in_think);
+        }
+        ThinkGuardState& think_st = use_bank_think_st
+            ? batch_ctx_[size_t(active_bank)].think_st
+            : local_think_st;
+        const int think_gen_start = use_bank_think_st
+            ? std::max(0, std::min(batch_ctx_[size_t(active_bank)].prompt_len, int(host_seq.size())))
+            : int(host_seq.size());
+
         dual_sam.sync_history(host_seq.data(), (int)host_seq.size());
 
         std::vector<int32_t> sam_hist(host_seq.begin(), host_seq.end());
@@ -2925,25 +3066,36 @@ struct AldriseDsv41Engine::Impl {
             // The final anchor still goes through the existing verifier. No suffix
             // or draft row needs to extend beyond the remaining output budget.
             const bool adaptive = params.adaptive_draft;
-            const int limit = adaptive
+            int think_draft_cap = MAX_VERIFY_ROWS - 1;
+            const bool clamp_think_draft = (think_eff_cap > 0 && think_st.in_think &&
+                                            anchor != THINK_CLOSE_TOKEN_ID);
+            if (clamp_think_draft) {
+                const int rem_cur = std::max(0, think_eff_cap - think_st.toks_cur);
+                const int rem_tot = std::max(0, think_eff_cap - think_st.toks_total);
+                think_draft_cap = std::max(0, std::min(rem_cur, rem_tot) - 1);
+            }
+            const int limit_base = adaptive
                 ? std::max(0, std::min({max_draft, params.max_tokens - output_count - 1,
                                         cfg.max_seq_len - pos - 1}))
                 : max_draft;
+            const int limit = clamp_think_draft ? std::min(limit_base, think_draft_cap) : limit_base;
             // Both direct and neural-prefix copies must fit the output,
             // context, workspace and the 64-bit ancestry mask.
-            const int wide_cap = adaptive && max_rows >= MAX_VERIFY_ROWS * 16
+            const int wide_cap_base = adaptive && max_rows >= MAX_VERIFY_ROWS * 16
                 ? std::min({params.max_draft, verify_limit - 1, MAX_VERIFY_ROWS - 1,
                             params.max_tokens - output_count - 1, cfg.max_seq_len - pos - 1})
                 : 0;
+            const int wide_cap = clamp_think_draft ? std::min(wide_cap_base, think_draft_cap) : wide_cap_base;
             const int room_out = params.max_tokens - output_count - 1;
             const int room_seq = cfg.max_seq_len - pos - 1;
             // Wave 44: hybrid MTP + lexical Slot-SAM lossless verify tree.
             const bool w44_tree_step = tree_spec_enabled() && temperature == 0.0f &&
                 params.use_dspark && dspark_active && !use_dspark16_engine &&
                 anchor_pos >= 1 && limit > 0 && room_out > 0;
-            const int prefill_cap = (prefill_wide_ok && room_out > 0 && room_seq > 0)
+            const int prefill_cap_base = (prefill_wide_ok && room_out > 0 && room_seq > 0)
                 ? std::min({copy_knobs.wide_max, verify_limit - 1, WIDE_K_MAX, room_out, room_seq, max_rows - 1})
                 : 0;
+            const int prefill_cap = clamp_think_draft ? std::min(prefill_cap_base, think_draft_cap) : prefill_cap_base;
             bool sam_used = false;
             bool wide_step = false;
             int wide_M = 0;
@@ -3794,9 +3946,10 @@ struct AldriseDsv41Engine::Impl {
                     }
                 } else {
                     int k_dsp = 0;
-                    int maxk1 = std::min(max_draft, slots_n);
+                    int maxk1 = std::min(limit, slots_n);
+                    const int step_min_draft = std::min(min_draft, maxk1);
                     if (cf_gate_k >= 0) {
-                        const int cap = std::min({maxk1, slots_n, max_draft, draft_width::max_slots});
+                        const int cap = std::min({maxk1, slots_n, limit, draft_width::max_slots});
                         k_dsp = std::clamp(cf_gate_k, 0, cap);
                     } else {
                         // GB10 f(M) hardware-optimal marginal throughput break-even ramp:
@@ -3810,7 +3963,7 @@ struct AldriseDsv41Engine::Impl {
                             cum_surv *= cf[i];
                             const float ramp_i = i < 8 ? kSlotRamp[i] : (kSlotRamp[7] + 0.04f * float(i - 7));
                             const float th_i = params.confidence_threshold + ramp_i;
-                            if (i < min_draft || (cf[i] >= th_i && (i < 2 || cum_surv >= min_cum))) {
+                            if (i < step_min_draft || (cf[i] >= th_i && (i < 2 || cum_surv >= min_cum))) {
                                 k_dsp = i + 1;
                             } else {
                                 break;
@@ -3842,7 +3995,7 @@ struct AldriseDsv41Engine::Impl {
                         for (int i = 0; i <= k_primary; ++i) sam_hist.push_back(hs.tokens[i]);
                         if (b1_server_trace) b1_r_sam += now_ms() - b1_sam_t0;
                         int32_t sam_ext[24];
-                        int room_ext = std::min(max_draft - k_primary, tree_cap - M);
+                        int room_ext = std::min(limit - k_primary, tree_cap - M);
                         if (room_ext > 0) {
                             int k_ext = dual_sam.propose(sam_hist.data(), (int)sam_hist.size(),
                                                          sam_ext, room_ext);
@@ -4376,6 +4529,26 @@ struct AldriseDsv41Engine::Impl {
 
             if (!params.ignore_eos && new_anchor == params.eos_token_id) break;
 
+            // Wave 61-B: deterministic opt-in thinking budget & loop guard (identical across all TP ranks).
+            int32_t next_anchor = new_anchor;
+            if (think_guard_active) {
+                for (int i = 0; i < accepted_rows; ++i) think_st.observe(accepted_toks[i]);
+                const int gn = int(host_seq.size()) - think_gen_start;
+                const char* brk_why = (gn > 0)
+                    ? detect_dsv41_think_guard(
+                          host_seq.data() + think_gen_start, gn,
+                          think_st.in_think, think_st.toks_cur, think_st.toks_total,
+                          think_st.breaks_cnt, params.max_think_tokens)
+                    : nullptr;
+                if (brk_why && next_anchor != THINK_CLOSE_TOKEN_ID) {
+                    next_anchor = THINK_CLOSE_TOKEN_ID;
+                    carry_valid = false;
+                    carry_n = 0;
+                    carry_cf_surv = false;
+                    think_st.breaks_cnt++;
+                }
+            }
+
             // No rank can leave an in-flight verifier. After a completed
             // round all ranks either stop naturally above or consume exactly
             // one continue/cancel decision before entering the next graph.
@@ -4412,7 +4585,7 @@ struct AldriseDsv41Engine::Impl {
                     // Wave 30: preserve the paused anchor for a later B=1
                     // fast-path resume.
                     batch_resume_valid_ = true;
-                    batch_resume_anchor_ = new_anchor;
+                    batch_resume_anchor_ = next_anchor;
                     batch_resume_pos_ = pos + accepted_rows;
                     break;
                 }
@@ -4442,7 +4615,7 @@ struct AldriseDsv41Engine::Impl {
                 }
             }
 
-            anchor = new_anchor;
+            anchor = next_anchor;
             pos += accepted_rows;
             anchor_pos = pos - 1;
         }
@@ -5541,6 +5714,8 @@ void AldriseDsv41Engine::run_worker_loop() {
             p.fork_depth=cmd.tokens[6];p.verify_cut=cmd.tokens[7]!=0;
             p.draft_svd=cmd.tokens[8]!=0;
             p.anchor_already_emitted = (cmd.flags & 64) != 0;
+            p.starts_in_think = (cmd.flags & 128) != 0;
+            p.max_think_tokens = cmd.tokens[10];
             int32_t anchor = cmd.tokens[0];
             int32_t anchor_pos = cmd.tokens[1];
             const int bank = (im.batch_mode_ && cmd.tokens[9] > 0) ? cmd.tokens[9] - 1 : -1;
@@ -5611,6 +5786,16 @@ bool AldriseDsv41Engine::generate(const std::vector<int32_t>& prompt_ids,
                     !im.weights.lm_head_bf16_tp || !im.wide_normed || !im.wide_logits ||
                     !im.v2.rank_map.balanced || !im.v2.ring)) {
         fprintf(stderr, "[dsv41-engine] echo_logprobs requires TP4 V2 balanced wide buffers\n");
+        return false;
+    }
+
+    if (params.chat_top_logprobs > 20) {
+        fprintf(stderr, "[dsv41-engine] chat_top_logprobs=%d exceeds max 20\n",
+                params.chat_top_logprobs);
+        return false;
+    }
+    if (params.chat_top_logprobs >= 0 && !im.weights.lm_head_bf16_tp && !im.weights.lm_head_tp.weight) {
+        fprintf(stderr, "[dsv41-engine] chat_top_logprobs requires LM head weights\n");
         return false;
     }
 
@@ -5696,6 +5881,8 @@ bool AldriseDsv41Engine::generate(const std::vector<int32_t>& prompt_ids,
     }
     if (echo_lp && params.out_logprobs && im.cfg.tp_rank == 0)
         *params.out_logprobs = im.prompt_lp_host;
+    if (params.chat_top_logprobs >= 0 && params.out_first_logprobs && im.cfg.tp_rank == 0)
+        *params.out_first_logprobs = im.first_lp_host_;
     if (out_metrics) out_metrics->prefix_cached_tokens = hit.keep;
     if (im.trace_last_row) {
         fprintf(stderr, "[reference next] %d\n", im.anchor_token);
@@ -5736,6 +5923,7 @@ bool AldriseDsv41Engine::generate(const std::vector<int32_t>& prompt_ids,
     gcmd.flags = (eff.use_dspark ? 1 : 0) | (eff.use_dual_sam ? 2 : 0) |
                  (eff.ignore_eos ? 4 : 0) | (eff.adaptive_draft ? 8 : 0) |
                  (eff.anchor_already_emitted ? 64 : 0) |
+                 (eff.starts_in_think ? 128 : 0) |
                  (eff.cancelled ? prefix::interruptible : 0);
     gcmd.tokens[0] = im.anchor_token;
     gcmd.tokens[1] = P - 1;
@@ -5745,6 +5933,7 @@ bool AldriseDsv41Engine::generate(const std::vector<int32_t>& prompt_ids,
     std::memcpy(&gcmd.tokens[4], &th, sizeof(float));
     gcmd.tokens[5] = eff.eos_token_id;
     gcmd.tokens[6]=eff.fork_depth;gcmd.tokens[7]=eff.verify_cut;gcmd.tokens[8]=eff.draft_svd;
+    gcmd.tokens[10] = eff.max_think_tokens;
     if (!im.comm.broadcast_cmd(&gcmd)) return false;
 
     GenerationMetrics local;
@@ -5811,6 +6000,7 @@ int AldriseDsv41Engine::batch_max_slots() const {
 
 bool AldriseDsv41Engine::batch_submit(batch::RequestPtr req) {
     if (!impl_ || !impl_->batch_mode_ || !impl_->batch_queue_ || !req) return false;
+    if (req->cfg.chat_top_logprobs >= 0 || req->cfg.echo_logprobs) req->exclusive = true;
     req->state.store(int(batch::kReqQueued), std::memory_order_release);
     impl_->batch_queue_->push(req);
     return true;

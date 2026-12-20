@@ -12,6 +12,7 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
@@ -133,6 +134,179 @@ static constexpr int ENGRAM_COMPRESSED_V   = 99092;
 static constexpr int BOS_TOKEN_ID          = 0;
 static constexpr int EOS_TOKEN_ID          = 1;
 static constexpr int PAD_TOKEN_ID          = 2;
+static constexpr int THINK_OPEN_TOKEN_ID   = 128821; // <think>
+static constexpr int THINK_CLOSE_TOKEN_ID  = 128822; // </think>
+static constexpr int CODE_FENCE_TOKEN_ID   = 9854;   // ```
+
+// ----------------------------------------------------------------------------
+// Wave 61-B: Opt-in Thinking Token Budget & Loop Guard (Qwen4 V8.2 parity)
+// All env flags default OFF (0) so T=0.0 benchmarks remain 100% bit-exact.
+// ----------------------------------------------------------------------------
+struct ThinkGuardConfig {
+    int  max_think_toks  = 0;     // DSV41_MAX_THINK_TOKS (default 0 = disabled)
+    bool loop_break      = false; // DSV41_THINK_LOOP_BREAK (default 0 = disabled)
+    int  min_think_break = 640;   // DSV41_MIN_THINK_BREAK (default 640, min 128)
+};
+
+inline const ThinkGuardConfig& dsv41_think_guard_env_cfg() {
+    static const ThinkGuardConfig cfg = []() {
+        ThinkGuardConfig c;
+        if (const char* e = std::getenv("DSV41_MAX_THINK_TOKS"); e && *e) {
+            c.max_think_toks = std::max(0, std::atoi(e));
+        }
+        if (const char* e = std::getenv("DSV41_THINK_LOOP_BREAK"); e && *e) {
+            c.loop_break = (std::strcmp(e, "0") != 0 && std::atoi(e) != 0);
+        }
+        if (const char* e = std::getenv("DSV41_MIN_THINK_BREAK"); e && *e) {
+            c.min_think_break = std::max(128, std::atoi(e));
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+// Verified triple-backtick BPE token IDs from DeepSeek-V4.1-Flash-1214 tokenizer.json:
+// 9854="```", 20759="```\n\n", 28986="```\n", 35739=" ```", 84154=" ```\n\n", 106931=" ```\n".
+inline bool is_dsv41_code_fence_token(int32_t tok) {
+    return tok == 9854 || tok == 20759 || tok == 28986 ||
+           tok == 35739 || tok == 84154 || tok == 106931;
+}
+
+struct ThinkGuardState {
+    bool in_think   = false;
+    int  toks_cur   = 0;
+    int  toks_total = 0;
+    int  breaks_cnt = 0;
+
+    void reset(bool starts_in_think = false) {
+        in_think   = starts_in_think;
+        toks_cur   = 0;
+        toks_total = 0;
+        breaks_cnt = 0;
+    }
+
+    void observe(int32_t tok) {
+        if (tok == THINK_OPEN_TOKEN_ID) {
+            in_think = true;
+            toks_cur = 0;
+        } else if (tok == THINK_CLOSE_TOKEN_ID) {
+            in_think = false;
+            toks_cur = 0;
+        } else if (in_think) {
+            ++toks_cur;
+            ++toks_total;
+        }
+    }
+};
+
+// Pure deterministic thinking budget & repetition detector (identical across all TP ranks).
+// Early-returns nullptr in ~2ns with zero allocations when disabled.
+inline const char* detect_dsv41_think_guard(
+    const int32_t* gen_ids, int gn,
+    bool in_think, int think_toks_cur, int think_toks_total, int think_breaks_cnt,
+    int req_max_think_tokens = 0,
+    const ThinkGuardConfig* cfg_override = nullptr) {
+    if (!in_think) return nullptr;
+    const ThinkGuardConfig& cfg = cfg_override ? *cfg_override : dsv41_think_guard_env_cfg();
+    int eff_cap = cfg.max_think_toks;
+    if (req_max_think_tokens > 0) {
+        eff_cap = (eff_cap > 0) ? std::min(eff_cap, req_max_think_tokens) : req_max_think_tokens;
+    }
+    if (eff_cap <= 0 && !cfg.loop_break) return nullptr;
+    if (eff_cap > 0 && (think_toks_cur >= eff_cap || think_toks_total >= eff_cap)) {
+        return "max_think_cap";
+    }
+    if (!cfg.loop_break || think_breaks_cnt >= 2) return nullptr;
+    if (!gen_ids || gn <= 0) return nullptr;
+
+    const int t_span = std::min(think_toks_cur, gn);
+    constexpr int block = 24;
+    if (t_span < block + 3) return nullptr;
+
+    bool fence_open = false;
+    int fence_open_pos = 0;
+    for (int i = gn - t_span; i < gn; ++i) {
+        if (is_dsv41_code_fence_token(gen_ids[i])) {
+            fence_open = !fence_open;
+            if (fence_open) fence_open_pos = i;
+        }
+    }
+    if (!fence_open) {
+        const int W_long = std::min({think_toks_cur, gn, 2048});
+        const int32_t* tail = gen_ids + (gn - block);
+        int copies = 1; // the trailing 24-token block itself
+        for (int i = gn - W_long; i < gn - block; ++i) {
+            if (gen_ids[i] == tail[0] &&
+                std::equal(tail, tail + block, gen_ids + i) &&
+                ++copies >= 4) {
+                return "exact_24g_think";
+            }
+        }
+    }
+
+    const int min_break = std::max(128, cfg.min_think_break);
+    if (think_toks_cur < min_break || (fence_open && (gn - fence_open_pos) < 1536)) {
+        return nullptr;
+    }
+
+    const int W = std::min({think_toks_cur, gn, 512});
+    if (W < 384) return nullptr;
+    auto h4_fn = [](int32_t a, int32_t b, int32_t c, int32_t d) -> uint64_t {
+        uint64_t h = 0x9e3779b97f4a7c15ull;
+        auto mix = [&](int32_t v) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(v)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= (h >> 30); h *= 0xbf58476d1ce4e5b9ull;
+            h ^= (h >> 27); h *= 0x94d049bb133111ebull;
+            h ^= (h >> 31);
+        };
+        mix(a); mix(b); mix(c); mix(d);
+        return h;
+    };
+    const int32_t* w = gen_ids + (gn - W);
+    uint64_t h4[512];
+    int n_g = 0;
+    for (int i = 0; i <= W - 4; ++i) {
+        const int32_t a = w[i], b = w[i + 1], c = w[i + 2], d = w[i + 3];
+        if (a == b && b == c && c == d) continue;
+        h4[n_g++] = h4_fn(a, b, c, d);
+    }
+    if (n_g < 128) return nullptr;
+    std::sort(h4, h4 + n_g);
+    int max4 = 1, rep_pos = 0, uniq4 = 0;
+    for (int i = 0; i < n_g; ) {
+        int j = i + 1;
+        while (j < n_g && h4[j] == h4[i]) ++j;
+        ++uniq4;
+        const int cnt = j - i;
+        if (cnt > max4) max4 = cnt;
+        if (cnt >= 3) rep_pos += cnt;
+        i = j;
+    }
+    if (max4 >= 24 && uniq4 * 100 < n_g * 38) return "tight_4g";
+    if (max4 >= 12 && rep_pos * 100 >= W * 62) return "cycle_4g";
+    if (W >= 256) {
+        uint64_t h2[256];
+        const int32_t* w2 = gen_ids + (gn - 256);
+        for (int i = 0; i <= 256 - 4; ++i) {
+            h2[i] = h4_fn(w2[i], w2[i + 1], w2[i + 2], w2[i + 3]);
+        }
+        std::sort(h2, h2 + 253);
+        const int uniq256 = static_cast<int>(std::unique(h2, h2 + 253) - h2);
+        if (uniq256 < 64) return "low_uniq";
+    }
+    return nullptr;
+}
+
+inline const char* detect_dsv41_think_guard(
+    const std::vector<int32_t>& gen_ids,
+    bool in_think, int think_toks_cur, int think_toks_total, int think_breaks_cnt,
+    int req_max_think_tokens = 0,
+    const ThinkGuardConfig* cfg_override = nullptr) {
+    return detect_dsv41_think_guard(
+        gen_ids.data(), static_cast<int>(gen_ids.size()),
+        in_think, think_toks_cur, think_toks_total, think_breaks_cnt,
+        req_max_think_tokens, cfg_override);
+}
 
 // TP=3 / TP=4 Sharding Helpers:
 //   TP=3: [3, 3, 2] o_groups -> [24, 24, 16] heads, vocab_shard=43104, moe_inter=768
@@ -1334,6 +1508,18 @@ private:
 // ----------------------------------------------------------------------------
 // 12. Module 8: Persistent CUDA-Graph Engine & C++17 OpenAI Server (`src/engine_tp3.cu`, `src/http_server.cpp`)
 // ----------------------------------------------------------------------------
+#ifndef ALDRISE_FIRST_TOKEN_LOGPROBS_DEFINED
+#define ALDRISE_FIRST_TOKEN_LOGPROBS_DEFINED
+struct FirstTokenLogprobs {
+    int32_t chosen_id = -1;
+    float chosen_logprob = 0.0f;
+    int num_top = 0; // 0..20
+    int32_t top_ids[20]{};
+    float top_logprobs[20]{};
+    bool valid = false;
+};
+#endif
+
 struct GenerationParams {
     int   max_tokens           = 256;
     float temperature          = 0.0f; // unrestricted Gumbel-Max for T>0
@@ -1354,6 +1540,10 @@ struct GenerationParams {
     bool  echo_logprobs        = false; // exact prompt token logprobs (TP4 V2, echo=true)
     bool  anchor_already_emitted = false; // internal: first anchor streamed before decode_loop
     std::vector<float>* out_logprobs = nullptr; // [prompt_tokens], index 0 unused
+    int   chat_top_logprobs    = -1;    // -1 = off, 0..20 = exact first-token logprob + top-K
+    FirstTokenLogprobs* out_first_logprobs = nullptr;
+    bool  starts_in_think      = false; // true when prompt ends inside open <think>
+    int   max_think_tokens     = 0;     // > 0 = per-request reasoning token cap
     bool (*cancelled)(void*)   = nullptr; // checked on rank zero with generate's user_ctx
 };
 

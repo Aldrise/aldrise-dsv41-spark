@@ -1,8 +1,8 @@
-# ALDRISE Engine DSV41 V2 (`v2.0.0-w60-checkpoint`)
+# ALDRISE Engine DSV41 V2 (`v2.0.0-w61-serving`)
 
-Pure C++17 / CUDA 13 inference engine and OpenAI-compatible HTTP/SSE server for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** across **`4×` (`--tp-size 4`) NVIDIA DGX Spark (`GB10 sm_121a`)** nodes connected over switchless Dual-Rail `400G` ConnectX-7 RoCE v2.
+Pure C++17 / CUDA 13 inference engine and zero-Python OpenAI + Anthropic HTTP/SSE server for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** across **`4×` (`--tp-size 4`) NVIDIA DGX Spark (`GB10 sm_121a`)** nodes connected over switchless Dual-Rail `400G` ConnectX-7 RoCE v2.
 
-> **Private Checkpoint (`v2.0.0-w60-checkpoint`):** Verified strictly offline against 100% unmodified stock `DeepSeek-V4.1-Flash-1214` target weights — Pure-FP8 dense prefill & decode (`DEC_FP4=0`, `W50_PF_DENSE_FP4=0`, `W50_PF_SHARED_FP4=0`), native routed MXFP4, native BF16 `lm_head`, exact NSA KV cache, and full `1M` (`1,048,576`) context & output support.
+> **Private Checkpoint (`v2.0.0-w61-serving`):** Verified strictly offline against 100% unmodified stock `DeepSeek-V4.1-Flash-1214` target weights — Pure-FP8 dense prefill & decode (`DEC_FP4=0`, `W50_PF_DENSE_FP4=0`, `W50_PF_SHARED_FP4=0`), native routed MXFP4, native BF16 `lm_head`, exact NSA KV cache, full `1M` (`1,048,576`) context & output support, and a standalone pure-C++17 OpenAI + Anthropic serving frontend requiring **zero Python proxy**.
 
 ---
 
@@ -38,8 +38,14 @@ All numbers below were measured strictly offline on `4×` headless NVIDIA DGX Sp
 
 ---
 
-## Architecture Highlights (V2 Waves 55–60)
+## Architecture Highlights (V2 Waves 55–61)
 
+- **Standalone Zero-Python C++17 Serving Stack (`include/v2_chat_template.h`, `src/http_server.cpp`, `include/v2_prompt_logprobs.cuh`):**
+  - **Exact DeepSeek-V4.1 Chat Template (`52/52` Jinja2 differential parity):** Native C++17 renderer handling `reasoning_effort`, `enable_thinking` / `thinking` / `thinking_mode`, `drop_thinking`, `tools`, multi-turn `tool_calls` with out-of-order `tool` result reordering, `developer` → `system` folding, `response_format`, and title-generation detection — with zero Python runtime or proxy.
+  - **Streaming `<think>` Split & Native DSML Tool-Call Parsing:** Incremental `ThinkStreamSplitter` (`reasoning_content` vs `content`) and `DsmlToolStreamFilter` parsing native DeepSeek DSML tool invocations cleanly into OpenAI `tool_calls` (`finish_reason: "tool_calls"`) and Anthropic `tool_use` blocks (`stop_reason: "tool_use"`) in both JSON and SSE streaming modes.
+  - **Native Anthropic Messages API (`POST /v1/messages`, `POST /v1/messages/count_tokens`):** Full JSON and Anthropic SSE lifecycle (`message_start` → `content_block_start`/`delta`/`stop` for `thinking`, `text`, and `tool_use` → `message_delta` → `message_stop`) with Anthropic CORS headers (`x-api-key`, `anthropic-version`, `anthropic-beta`), `thinking.budget_tokens`, `stop_sequences`, and prefix-cache `cache_read_input_tokens`.
+  - **Exact First-Token `top_logprobs` (`0..20`) & `stop` Sequences:** Opt-in cross-TP exact first-token `logprobs` / `top_logprobs` (`0..20`, FP64 softmax `sum_exp`, zero extra VRAM, zero overhead when off, identical across cold, warm-replay, and SSE paths) + incremental `StopSequenceFilter` across `/v1/completions`, `/v1/chat/completions`, and `/v1/messages` + `stream_options.include_usage` + `POST /tokenize` (`prompt` or `messages`).
+  - **Prometheus `/metrics` & Opt-In Think Guard (default OFF):** vLLM-compatible `GET /metrics` exposition (`vllm:prompt_tokens_total`, `vllm:generation_tokens_total`, `vllm:prefix_cache_hits_total`, `vllm:spec_decode_num_accepted_tokens_total`, `dsv41_batch:*`), native `cache_salt` isolation, `64 MiB` HTTP request cap for full `1M` context, and lockstep opt-in thinking caps/loop-break (`max_think_tokens` / `thinking.budget_tokens`, `DSV41_MAX_THINK_TOKS=0`, `DSV41_THINK_LOOP_BREAK=0`, `DSV41_MIN_THINK_BREAK=640`).
 - **`0-ULP` 4-Bit Empirical-Cubic `g16` HeadScreen (`DSV41_W60_HEAD_PCA=1`, `src/head_screen.cu`):**
   - Replaces the `170.9 MiB` INT8 screen with a `95.3 MiB` (`-75.6 MiB` VRAM) 4-bit Empirical-Cubic `g16` FP16-MMA screen + 16-segment outward-rounded Cauchy-Schwarz bounds + cross-rank global lower bound (`v2_allmax_top1`) + warp-granular `0-ULP` BF16 refiner (`12.7 ms` GPU init, zero `.pack` rebuild).
   - Cuts live decode head latency from `0.87 ms → 0.51 ms` (`-360` to `-382 µs/step`) with verified `0` token / `0` ULP diffs across `18,304` single-rank + `4,576` full-vocab checks and `15/15` bit-exact RigMark outputs.
@@ -57,13 +63,15 @@ All numbers below were measured strictly offline on `4×` headless NVIDIA DGX Sp
 Requires Ubuntu 24.04 ARM64 (`aarch64`), CUDA 13.0+ (`/usr/local/cuda`), `g++` (C++17), `make`, and `libibverbs-dev`:
 
 ```bash
-make -j$(nproc) all bin/w2b_ring_test
+make -j$(nproc) all bin/w2b_ring_test bin/test_v2_chat_template bin/test_w61_serving_hooks
 ```
 
-Verify RDMA ring collectives locally in loopback mode (no cluster required):
+Verify RDMA ring collectives and Wave 61 serving unit suites locally (no cluster required):
 
 ```bash
 DSV41_V2_RING_LOOPBACK=1 ./bin/w2b_ring_test
+./bin/test_v2_chat_template
+./bin/test_w61_serving_hooks
 ```
 
 ---

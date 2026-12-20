@@ -67,7 +67,7 @@ $(BUILD_DIR) $(BIN_DIR):
 	mkdir -p $@
 
 $(BUILD_DIR)/http_server.o: CXXFLAGS += -march=native
-$(BUILD_DIR)/http_server.o: include/neon_bpe_dsv41.hpp
+$(BUILD_DIR)/http_server.o: include/neon_bpe_dsv41.hpp include/v2_chat_template.h
 $(BUILD_DIR)/kernels_fp8_sm12x.o: src/tp4_fast_dense.cuh
 $(BUILD_DIR)/kernels_mxfp4_moe.o: src/tp4_fast_moe.cuh
 # Compile the host view where NsaMhcState::Impl is complete. The original
@@ -195,3 +195,9 @@ $(BIN_DIR)/test_dspark16_pool: tests/test_dspark16_pool.cu $(BUILD_DIR)/dspark16
 
 $(BIN_DIR)/test_w38_integration: tests/test_w38_integration.cu $(BUILD_DIR)/dspark16_pool.o $(HEADERS) | $(BIN_DIR)
 	$(NVCC) $(NVCCFLAGS) $< $(BUILD_DIR)/dspark16_pool.o -o $@ $(LDFLAGS)
+
+$(BIN_DIR)/test_v2_chat_template: tests/test_v2_chat_template.cpp include/v2_chat_template.h include/v2_json_utf8.h | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BIN_DIR)/test_w61_serving_hooks: tests/test_w61_serving_hooks.cu $(BUILD_DIR)/kernels_fp8_sm12x.o include/v2_prompt_logprobs.cuh include/dsv41_aldrise.cuh include/v2_batch_scheduler.h include/v2_lean_rdma.cuh | $(BIN_DIR)
+	$(NVCC) $(NVCCFLAGS) $< $(BUILD_DIR)/kernels_fp8_sm12x.o -o $@ $(LDFLAGS)
