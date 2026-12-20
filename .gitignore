@@ -1,6 +1,7 @@
 # Build outputs
 build/
 bin/
+bins/
 *.o
 *.so
 *.a
@@ -11,11 +12,14 @@ logs/
 *.nsys-rep
 *.sqlite
 *.qdstrm
+*.orig
+*.bak
 
-# Local model checkpoints & packed Engram shards
+# Local model checkpoints, packed caches & Engram shards
 models/
 engram/
 *.safetensors
+*.pack
 engram-l*.bin
 *.tmp
 

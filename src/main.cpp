@@ -16,6 +16,7 @@ static inline uint32_t __byte_perm(uint32_t a, uint32_t b, uint32_t s) {
 
 #include "dsv41_aldrise.cuh"
 
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -35,14 +36,31 @@ static void print_usage(const char* argv0) {
         "  --rank 0..TP-1           TP rank (default 0)\n"
         "  --head-ip IP             Rank 0 control IP (default 127.0.0.1 or $ALDRISE_HEAD_IP)\n"
         "  --rdma-port PORT         Control/verbs port (default 29540)\n"
+        "  --spark-fast             Use bounded rows, packing, head screen and topology-specific Spark settings\n"
+        "  --bounded-prefill        Skip unreachable late layers in earlier prompt chunks (experimental)\n"
+        "  --bounded-rows           Also skip unreachable rows in late layers, implies --bounded-prefill (experimental)\n"
+        "  --pack-routed            Reorder stock TP3 or TP4 experts and pack compatible scales at load\n"
+        "  --head-screen            Screen vocabulary with INT8 and rescore in BF16 (opt-in)\n"
         "  --model-dir DIR          Model safetensors directory (default ./models/DeepSeek-V4.1-Flash-1214 or $ALDRISE_MODEL_DIR)\n"
         "  --tokenizer PATH         tokenizer.json path (default <model-dir>/tokenizer.json)\n"
         "  --engram-dir DIR         Packed engram directory (default ./engram or $ALDRISE_ENGRAM_DIR)\n"
+        "  --packed-cache-dir DIR   Local pre-packed rank cache (implies DSV41_PACKED_CACHE=1)\n"
+        "  --mtp-overlay PATH       Override only mtp.* tensors from a safetensors overlay (implies B=15 default)\n"
+        "  --specialist-pool DIR    Opt-in DSpark16 MXFP4 specialist pool + online router ($DSV41_SPECIALIST_POOL)\n"
+        "  --dspark-block-size N    Active DSpark draft block size 1..15 (default 7 stock, or 15 with overlay)\n"
         "  --tokmap PATH            Engram token map (default assets/engram_tokmap.bin)\n"
         "  --port PORT              HTTP port (default 21888)\n"
         "  --host ADDR              HTTP bind address (default 0.0.0.0)\n"
-        "  --max-seq-len N          Max sequence length (default 33792)\n"
-        "  --prefill-chunk N        Prefill chunk size (default 4096)\n"
+        "  --max-seq-len N          Max sequence length (33792; TP4 --spark-fast default 270336, max 1048576)\n"
+        "  --prefill-chunk N        Prefill cap (default 4096, TP4 opt-in up to 16384)\n"
+        "  --prefill-slice N        Check cancellation every N prefill rows at most (0 = chunk cap, $DSV41_PREFILL_SLICE)\n"
+        "  DSV41_PREFIX_CACHE=0|1   Reuse the last conversation (default on with --spark-fast)\n"
+        "  DSV41_PREFIX_SLOTS=1..16 Multi-slot LRU prefix cache (default 4 on --spark-fast)\n"
+        "  DSV41_PREFIX_POOL_MIB=N  Cap total prefix slot storage (MiB, optional)\n"
+        "  DSV41_PACKED_CACHE=1     Enable --packed-cache-dir read/write (cache miss writes)\n"
+        "  DSV41_MTP_OVERLAY=PATH   Same as --mtp-overlay (env form)\n"
+        "  DSV41_DSPARK_BLOCK_SIZE=N Same as --dspark-block-size (env form)\n"
+        "  DSV41_V2=0|1             TP=4 V2 token-owner SP-64 prefill (default 1)\n"
         "  --engram-hot-mib N       Engram GPU hot cache MiB (default 1536)\n"
         "  --layers N               Backbone layers to load (default 40)\n"
         "  --no-dspark              Disable DSpark MTP drafter\n"
@@ -79,6 +97,8 @@ int main(int argc, char** argv) {
     bool use_sam = true;
     bool prompt_ignore_eos = false;
 
+    bool spark_fast = false, explicit_chunk = false, explicit_seq = false;
+    const char* slice = std::getenv("DSV41_PREFILL_SLICE");
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto need_val = [&](const char* name) -> const char* {
@@ -99,12 +119,39 @@ int main(int argc, char** argv) {
             cfg.head_ip = need_val("--head-ip");
         } else if (a == "--rdma-port") {
             cfg.rdma_tcp_port = std::atoi(need_val("--rdma-port"));
+        } else if (a == "--spark-fast") {
+            spark_fast = true;
+        } else if (a == "--bounded-prefill") {
+            cfg.bounded_prefill = true;
+        } else if (a == "--bounded-rows") {
+            cfg.bounded_prefill = true;
+            cfg.bounded_rows = true;
+        } else if (a == "--pack-routed") {
+            cfg.pack_routed = true;
+        } else if (a == "--head-screen") {
+            cfg.head_screen = true;
         } else if (a == "--model-dir") {
             cfg.model_dir = need_val("--model-dir");
         } else if (a == "--tokenizer") {
             tokenizer_path = need_val("--tokenizer");
         } else if (a == "--engram-dir") {
             cfg.packed_engram_dir = need_val("--engram-dir");
+        } else if (a == "--packed-cache-dir") {
+            const char* dir = need_val("--packed-cache-dir");
+            setenv("DSV41_PACKED_CACHE_DIR", dir, 1);
+            setenv("DSV41_PACKED_CACHE", "1", 0);
+        } else if (a == "--mtp-overlay") {
+            const char* ov = need_val("--mtp-overlay");
+            cfg.mtp_overlay = ov;
+            setenv("DSV41_MTP_OVERLAY", ov, 1);
+        } else if (a == "--specialist-pool") {
+            cfg.specialist_pool_dir = need_val("--specialist-pool");
+        } else if (a == "--dspark-block-size") {
+            cfg.dspark_block_size = std::atoi(need_val("--dspark-block-size"));
+            if (cfg.dspark_block_size < 1 || cfg.dspark_block_size > DSPARK_MAX_DRAFT) {
+                std::fprintf(stderr, "Error: --dspark-block-size must be 1..%d\n", DSPARK_MAX_DRAFT);
+                return 2;
+            }
         } else if (a == "--tokmap") {
             cfg.tokmap_path = need_val("--tokmap");
         } else if (a == "--port") {
@@ -112,9 +159,13 @@ int main(int argc, char** argv) {
         } else if (a == "--host") {
             host = need_val("--host");
         } else if (a == "--max-seq-len") {
+            explicit_seq = true;
             cfg.max_seq_len = std::atoi(need_val("--max-seq-len"));
         } else if (a == "--prefill-chunk") {
+            explicit_chunk = true;
             cfg.prefill_chunk = std::atoi(need_val("--prefill-chunk"));
+        } else if (a == "--prefill-slice") {
+            slice = need_val("--prefill-slice");
         } else if (a == "--engram-hot-mib") {
             cfg.engram_hot_mib = std::atoi(need_val("--engram-hot-mib"));
         } else if (a == "--layers") {
@@ -140,6 +191,68 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (cfg.mtp_overlay.empty()) {
+        const char* ov = std::getenv("DSV41_MTP_OVERLAY");
+        if (ov && *ov) cfg.mtp_overlay = ov;
+    }
+    if (cfg.specialist_pool_dir.empty()) {
+        const char* sp = std::getenv("DSV41_SPECIALIST_POOL");
+        if (sp && *sp) cfg.specialist_pool_dir = sp;
+    }
+    if (cfg.dspark_block_size <= 0) {
+        const char* bs = std::getenv("DSV41_DSPARK_BLOCK_SIZE");
+        if (bs && *bs) cfg.dspark_block_size = std::atoi(bs);
+    }
+    if (cfg.dspark_block_size < 0 || cfg.dspark_block_size > DSPARK_MAX_DRAFT) {
+        std::fprintf(stderr, "Error: dspark block size must be 1..%d\n", DSPARK_MAX_DRAFT);
+        return 2;
+    }
+    if (slice) {
+        const char* end = slice + std::strlen(slice);
+        const auto result = std::from_chars(slice, end, cfg.prefill_slice);
+        if (result.ec != std::errc{} || result.ptr != end || cfg.prefill_slice < 0) {
+            std::fprintf(stderr, "Expected a nonnegative integer for --prefill-slice or DSV41_PREFILL_SLICE\n");
+            return 2;
+        }
+    }
+    if (spark_fast) {
+        cfg.spark_fast = true;
+        cfg.bounded_prefill = cfg.bounded_rows = true;
+        setenv("DSV41_MTP_SHARED_ROUTE", "0", 0);
+        setenv("DSV41_ENGRAM_DRAFT", "1", 0);
+        setenv("DSV41_ENGRAM_KEEPALIVE", "1", 0);
+        cfg.head_screen = cfg.pack_routed = true;
+        setenv("DSV41_ENGRAM_PAIR", "1", 0);
+        setenv("DSV41_INVARIANT_FP8", "1", 0);
+        setenv("DSV41_SCALE3", "1", 0);
+        if (cfg.tp_size == 4) {
+            if (!explicit_chunk) cfg.prefill_chunk = 16384;
+            if (!explicit_seq) cfg.max_seq_len = 270336;
+            cfg.tune_prefill = true;
+            setenv("DSV41_INDEX_PAGE_BOUND", "1", 0);
+            // Explicit launch overrides take precedence. The communication
+            // handshake intersects supported paths across the four peers.
+            setenv("DSV41_RING_W2", "1", 0);
+            setenv("DSV41_RING_WO", "1", 0);
+            setenv("DSV41_RING_VERIFY", "1", 0);
+            setenv("DSV41_RING_OVERLAP", "1", 0);
+            setenv("DSV41_W13_TP4", "1", 0);
+            // Shard every expert across TP4. Whole-expert EP is diagnostic only.
+            setenv("DSV41_SP4", "1", 0);
+            setenv("DSV41_EP", "0", 0);
+            setenv("DSV41_CHECKPOINT_MATH", "1", 0);
+            setenv("DSV41_SP_PROJECT", "1", 0);
+            setenv("DSV41_SP_MOE_SPLIT", "1", 0);
+            setenv("DSV41_FULL_WO", "1", 0);
+            setenv("DSV41_FUSED_ATTN_FP8", "1", 0);
+            setenv("DSV41_V2", "1", 0);
+        }
+    }
+
+    if (cfg.max_seq_len <= 0 || cfg.max_seq_len > 1048576) {
+        std::fprintf(stderr, "Error: --max-seq-len must be 1..1048576\n");
+        return 2;
+    }
     if (cfg.model_dir.empty()) {
         std::fprintf(stderr, "Error: --model-dir is required\n");
         print_usage(argv[0]);
@@ -154,6 +267,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (tokenizer_path.empty()) tokenizer_path = cfg.model_dir + "/tokenizer.json";
+    cfg.tokenizer_path = tokenizer_path;
+    if (!cfg.specialist_pool_dir.empty()) {
+        std::fprintf(stderr, "[dsv41-engine] specialist-pool=%s (DSpark16 MXFP4 drafter pool + online router)\n",
+                     cfg.specialist_pool_dir.c_str());
+    }
 
     BpeTokenizer tokenizer;
     if (!tokenizer.load(tokenizer_path.c_str())) {
@@ -162,6 +280,7 @@ int main(int argc, char** argv) {
     }
 
     AldriseDsv41Engine engine;
+    engine.init_slot_sam_vocab([&](int id) { return tokenizer.decode_token(id); });
     if (!engine.init(cfg)) {
         std::fprintf(stderr, "Error: AldriseDsv41Engine::init failed\n");
         return 1;
@@ -177,7 +296,7 @@ int main(int argc, char** argv) {
             engine.shutdown();
             return 1;
         }
-        GenerationParams gp;
+        auto gp = engine.request_defaults();
         gp.max_tokens = max_tokens;
         gp.use_dspark = enable_dspark;
         gp.use_dual_sam = use_sam;

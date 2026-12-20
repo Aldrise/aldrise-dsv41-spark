@@ -1,0 +1,26 @@
+#pragma once
+#include <cuda_runtime.h>
+#include <stdint.h>
+namespace aldrise_dsv41 {
+namespace coupled {
+// Philox4x32-10. Each generated position has a fresh noise vector, shared
+// by all candidates at that depth, independent of batch width and TP layout.
+__device__ __forceinline__ uint4 philox(uint64_t key,unsigned pos,unsigned id) {
+    uint4 c=make_uint4(id,pos,0,0);
+    unsigned x=unsigned(key),y=unsigned(key>>32);
+    #pragma unroll
+    for(int i=0;i<10;i++) {
+        constexpr unsigned a=0xD2511F53u,b=0xCD9E8D57u;
+        c=make_uint4(__umulhi(b,c.z)^c.y^x,b*c.z,__umulhi(a,c.x)^c.w^y,a*c.x);
+        x+=0x9E3779B9u;y+=0xBB67AE85u;
+    }
+    return c;
+}
+__device__ __forceinline__ double noise(uint64_t key,unsigned pos,unsigned id) {
+    uint4 r=philox(key,pos,id);
+    auto word=(uint64_t(r.x)<<21)|(r.y>>11);
+    const double u=double(word ? word : 1ull)*0x1p-53;
+    return -log(-log(u));
+}
+}
+}

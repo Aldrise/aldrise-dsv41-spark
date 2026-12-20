@@ -7,7 +7,7 @@
 //      - Large/Prefill (>256 KiB): 1-Hop 3-Shard Owner Scatter + 3x parallel 14-core ARM reduction + 1-Hop Broadcast.
 //   2. TOPO_HUB_3  (TP=3 3-of-4 line chain A<->Hub<->B with ANY rank {0,1,2} as Hub):
 //      - Auto-detects degree-2 rank as Hub (no requirement for Rank 1 to be the center box).
-//      - Includes 4-slice pipelined ring collectives on >=2 MiB non-capturing prefill AllReduces
+//      - Includes 4- or 8-slice pipelined ring collectives on >=2 MiB non-capturing prefill AllReduces
 //        overlapping GPU staging, Dual-Rail 200G RoCE TX/RX, and lock-free 14-core ARM reduction.
 //   3. TOPO_RING_4 (TP=4 4-Spark square ring c0<->c1<->c2<->c3<->c0 in ANY rank permutation):
 //      - Small/Decode (<=256 KiB or Top1): 2-Hop Bidirectional AllGather + local canonical (((r0+r1)+r2)+r3).
@@ -19,6 +19,8 @@
 // 100% CUDA-Graph capturable with zero host CUDA API calls inside graph replay.
 
 #include "dsv41_aldrise.cuh"
+#include <poll.h>
+#include "prefill_plan.h"
 
 #include <infiniband/verbs.h>
 #include <arpa/inet.h>
@@ -36,12 +38,14 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace aldrise_dsv41 {
@@ -63,7 +67,10 @@ enum OpKind : uint32_t {
     OP_BF16_AR     = 0, // tx BF16, rx BF16
     OP_F32_TO_BF16 = 1, // tx FP32, rx BF16
     OP_F32_INPLACE = 2, // tx FP32, rx FP32
-    OP_TOPK1_MAX   = 3  // tx Top1Pair[rows], rx Top1Pair[rows]
+    OP_TOPK1_MAX   = 3, // tx Top1Pair[rows], rx Top1Pair[rows]
+    OP_DIRECT_TX     = 4, // HUB_3 or RING_4 local descriptor. BF16 payload at tx_base + slice_off.
+    // count = 128-byte-aligned bytes per cyclic row shard. TP4 ring only.
+    OP_SP_RS_BF16 = 5, OP_SP_RS_F32 = 6, OP_SP_AG_ROWS = 7, OP_SP_AG_FP8 = 8
 };
 
 enum TopoMode : int {
@@ -73,13 +80,37 @@ enum TopoMode : int {
     TOPO_MESH_4 = 3
 };
 
+// TP4 only. Startup intersects the settings across all four ranks.
+// A legacy peer advertises zero through the former handshake padding.
+static constexpr uint32_t RING_W2 = 1u, RING_WO = 2u, RING_VERIFY = 4u;
+// Separate from ring features. This handshake field is exchanged even
+// on the hub and mesh. Legacy builds advertise zero in the unused bits.
+static constexpr uint32_t MODEL_READY = 1u << 8;
+static constexpr uint32_t RING_OVERLAP = 32u;
+static constexpr uint32_t RING_SP4 = 64u;
+// EP changes the weight layout. Unlike performance preferences, every
+// rank must agree on this flag and have negotiated SP4 before loading.
+static constexpr uint32_t RING_EP = 128u;
+// Short reductions use a different exchange order and shard layout.
+// A mixed-version ring keeps the original dispatch on every rank.
+static constexpr uint32_t RING_SP4_SHORT = 512u;
+// These settings alter the packet shape and number of ordered collectives.
+static constexpr uint32_t SP_PROJECT = 1024u, SP_PIPELINE = 2048u, SP_REFERENCE = 4096u;
+// Older SP4 TP binaries send FP32 FFN shards and skip direct FFN verify.
+static constexpr uint32_t SP_TP_BF16 = 8192u;
+// Query sharding adds ordered top-k and L20 mask collectives.
+static constexpr uint32_t SP_INDEX = 16384u, SP_MOE_SPLIT = 32768u;
+// A mixed ring must keep the original panel-wise FFN message order.
+static constexpr uint32_t SP_QUARTERS = 1u << 16;
+static_assert(DSV41_SLOTS >= 8 && (DSV41_SLOTS & (DSV41_SLOTS - 1)) == 0);
+
 struct alignas(64) SlotCtrl {
     volatile uint64_t tx_ready_seq; // GPU writes seq after payload + metadata are globally visible
     volatile uint32_t op_kind;
     volatile uint32_t count;        // element count (or rows for OP_TOPK1_MAX)
     volatile uint32_t nbytes;       // TX wire bytes
     volatile uint32_t out_nbytes;   // RX wire bytes
-    volatile uint32_t slice_off;    // byte offset in hub staging buffer for pipelined slices
+    volatile uint32_t slice_off;    // byte offset of a direct band or a hub staging slice
     volatile uint32_t pad0;
     uint64_t pad[4];
 };
@@ -489,7 +520,8 @@ static int tcp_send_all(int fd, const void* buf, size_t len) {
     const char* p = reinterpret_cast<const char*>(buf);
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = ::send(fd, p + sent, len - sent, 0);
+        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
         sent += static_cast<size_t>(n);
     }
@@ -501,6 +533,7 @@ static int tcp_recv_all(int fd, void* buf, size_t len) {
     size_t got = 0;
     while (got < len) {
         ssize_t n = ::recv(fd, p + got, len - got, 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
         got += static_cast<size_t>(n);
     }
@@ -733,7 +766,7 @@ struct NodeNicCatalog {
     uint32_t rank;
     uint32_t world_size;
     uint32_t num_nics;
-    uint32_t pad;
+    uint32_t startup_flags;  // Previously padding, zero on legacy ranks.
     DiscoveredNic nics[DSV41_MAX_NICS];
 };
 
@@ -766,13 +799,13 @@ struct PeerConnBundle {
     uint32_t src_rank;
     uint32_t dst_rank;
     uint32_t num_rails;
-    uint32_t pad;
+    uint32_t ring_dual_min;  // formerly zero padding
     RailConnInfo rail[DSV41_MAX_RAILS];
 };
 
 struct NodeHandshake {
     uint32_t rank;
-    uint32_t pad;
+    uint32_t ring_bands;     // formerly zero padding
     PeerConnBundle to_peer[DSV41_MAX_WORLD];
 };
 
@@ -949,12 +982,16 @@ struct RdmaCore {
     bool sim = false;
     int rank = 0;
     int world_size = 3;
+    int prefill_cap = MAX_PREFILL_CHUNK;
     TopoMode topo_mode = TOPO_HUB_3;
     int hub_rank = 1;               // for TOPO_HUB_3: auto-detected hub rank (0, 1, or 2)
     int cyc[DSV41_MAX_WORLD] = {0, 1, 2, 3}; // for TOPO_RING_4: discovered 4-cycle
     int my_cyc_pos = 0;
 
     uint32_t slot_bytes = 0;
+    uint32_t ring_bands = 0;
+    bool model_barrier = false;
+    std::atomic<bool> overlap_chunk{false};
     uint32_t peer_phase_bytes = 0;  // per-(peer, phase, parity_bank) staging size
     uint32_t peer_bank_bytes = 0;   // 3 * peer_phase_bytes (phases 0, 1, 2)
     uint32_t peer_stride_bytes = 0; // 2 * peer_bank_bytes (parity 0, 1) or slot_bytes on HUB_3
@@ -972,6 +1009,7 @@ struct RdmaCore {
     uint8_t* rx_dev = nullptr;
     uint8_t* peer_in_host = nullptr;
     size_t total_bytes = 0;
+    size_t saved_bytes = 0;
 
     // network state
     int num_nics = 0;
@@ -1086,7 +1124,7 @@ static bool post_rdma_write_imm(
         struct ibv_wc wc[16];
         while (r->outstanding_sends >= 32) {
             int n = ibv_poll_cq(r->send_cq, 16, wc);
-            if (n < 0) return false;
+            if (n < 0 || (n == 0 && im->stop.load(std::memory_order_relaxed))) return false;
             for (int i = 0; i < n; ++i) {
                 if (wc[i].status != IBV_WC_SUCCESS) return false;
                 r->outstanding_sends--;
@@ -1137,6 +1175,8 @@ static bool drain_all_send_cqs(RdmaCore* im) {
             }
         }
     }
+    // Preserve asynchronous CQ draining but never discard a send fault.
+    if (!ok) __atomic_store_n(&im->meta_host->error_flag, 1u, __ATOMIC_RELEASE);
     return ok;
 }
 
@@ -1180,13 +1220,34 @@ static bool send_peer_striped(
                                remote_addr0, pl.rails[0].remote_rkey, nbytes, seq, phase);
 }
 
+struct NoTxProgress {
+    bool operator()() const { return true; }
+};
+
+// The traced specialization samples the last completion on EACH side
+// of a simultaneous receive. These intervals overlap and are not additive.
+struct RingCqSample {
+    int pi_left;
+    uint64_t* seen;
+    uint64_t* bytes;
+    bool operator()() const { return true; }
+    void hit(int pi, uint32_t n) const {
+        const int side = pi == pi_left ? 0 : 1;
+        seen[side] = mono_ns();
+        bytes[side] += n;
+    }
+};
+
+template <class TxProgress = NoTxProgress>
 static bool wait_recvs(
     RdmaCore* im,
     uint64_t exp_seq,
     uint32_t exp_phase,
     const int expected[DSV41_MAX_PEERS],
     int num_peers,
-    uint64_t deadline
+    uint64_t deadline,
+    TxProgress progress = {},
+    uint32_t expected_bytes = 0u
 ) {
     bool done[DSV41_MAX_PEERS][DSV41_MAX_RAILS] = {};
     int pending = 0;
@@ -1217,12 +1278,23 @@ static bool wait_recvs(
                                 static_cast<unsigned long long>(exp_seq), exp_phase);
                         return false;
                     }
+                    if (expected_bytes) {
+                        uint32_t first = expected_bytes, last = 0u;
+                        if (nr == 2) split_dual(expected_bytes, &first, &last);
+                        if (!(wc.wc_flags & IBV_WC_WITH_IMM) || wc.byte_len != (w ? last : first)) {
+                            fprintf(stderr,"[DSV41_RDMA] SP4 length mismatch rank=%d peer=%d rail=%d got=%u expected=%u\n",
+                                    im->rank, pl.peer_rank, w, wc.byte_len, w ? last : first);
+                            return false;
+                        }
+                    }
                     if (ntohl(wc.imm_data) != exp_imm) {
                         fprintf(stderr, "[DSV41_RDMA] TAG MISMATCH rank=%d peer=%d rail=%d got=0x%x exp=0x%x (seq=%llu phase=%u)\n",
                                 im->rank, pl.peer_rank, w, ntohl(wc.imm_data), exp_imm,
                                 static_cast<unsigned long long>(exp_seq), exp_phase);
                         return false;
                     }
+                    if constexpr (std::is_same_v<TxProgress, RingCqSample>)
+                        progress.hit(pi, wc.byte_len);
                     if (!post_one_recv(&pl.rails[w])) return false;
                     done[pi][w] = true;
                     pending--;
@@ -1231,7 +1303,9 @@ static bool wait_recvs(
             }
         }
         if (!progressed) {
-            if ((++spins & 1023u) == 0u && deadline > 0ull && mono_ns() > deadline) {
+            ++spins;
+            if ((spins & 31u) == 0u && !progress()) return false;
+            if ((spins & 1023u) == 0u && deadline > 0ull && mono_ns() > deadline) {
                 fprintf(stderr, "[DSV41_RDMA] WATCHDOG TIMEOUT rank=%d seq=%llu phase=%u pending=%d\n",
                         im->rank, static_cast<unsigned long long>(exp_seq), exp_phase, pending);
                 return false;
@@ -1265,7 +1339,8 @@ static inline uint32_t elem_rx_bytes(uint32_t op) {
 static bool validate_ctrl(const SlotCtrl* sc, uint32_t* out_op, uint32_t* out_count,
                           uint32_t* out_tx, uint32_t* out_rx, uint32_t* out_slice_off,
                           uint32_t slot_bytes) {
-    const uint32_t op = sc->op_kind;
+    const uint32_t kind = sc->op_kind;
+    const uint32_t op = kind == OP_DIRECT_TX ? uint32_t(OP_BF16_AR) : kind;
     const uint32_t count = sc->count;
     const uint32_t tx = sc->nbytes;
     const uint32_t rx = sc->out_nbytes;
@@ -1287,6 +1362,11 @@ static inline void run_local_reduction(RdmaCore* im, ReduceCtx& ctx, uint32_t ou
     if (ctx.count <= 0) return;
     if (ctx.op == OP_TOPK1_MAX) {
         reduce_top1_all(&ctx);
+    } else if (im->topo_mode == TOPO_HUB_3 && ctx.op == OP_BF16_AR &&
+               out_bytes <= MAX_VERIFY_ROWS * HIDDEN_DIM * 2u) {
+        // A wide verification step exceeds 192 KiB at 20 rows. A single
+        // hub core is faster here than waking and joining the worker pool.
+        reduce_slice_n(&ctx, 0, 1);
     } else if (out_bytes > 192u * 1024u && im->pool.nworkers > 0) {
         im->pool.run(reduce_slice_n, &ctx);
     } else {
@@ -1310,7 +1390,7 @@ static inline void partition_shards(uint32_t count, int nshards,
 }
 
 // ----------------------------------------------------------------------------
-// Poller 1A & 1B: TOPO_HUB_3 (Any Rank {0,1,2} as Hub + 4-Deep TX Lookahead Pipeline)
+// Poller 1A & 1B: TOPO_HUB_3 (Any Rank {0,1,2} as Hub + 8-Deep TX Lookahead Pipeline)
 // ----------------------------------------------------------------------------
 static void* hub3_leaf_poller_main(void* arg) {
     RdmaCore* im = reinterpret_cast<RdmaCore*>(arg);
@@ -1321,37 +1401,43 @@ static void* hub3_leaf_poller_main(void* arg) {
     uint64_t rx_seq = 1;
     uint32_t inflight_out_bytes[DSV41_SLOTS] = {};
 
-    while (!im->stop.load(std::memory_order_relaxed)) {
-        // Post up to 4 ready TX slices ahead into ConnectX-7 SQ so Dual-Rail RoCE streams back-to-back!
-        bool posted_any = false;
-        while (tx_seq < rx_seq + 4ull) {
+    // Later slices become visible while the first result is still in flight.
+    // Continue servicing TX in the CQ wait. A new independent collective
+    // starts at offset zero and must not reuse a pending input buffer here.
+    auto post_ready = [&](bool continuation_only) -> bool {
+        while (tx_seq < rx_seq + 8ull) {
             const int tslot = static_cast<int>(tx_seq & static_cast<uint64_t>(DSV41_SLOTS - 1));
             SlotCtrl* tsc = &meta->ctrl[tslot];
             if (__atomic_load_n(&tsc->tx_ready_seq, __ATOMIC_ACQUIRE) != tx_seq) break;
 
+            if (continuation_only && tsc->slice_off == 0u) break;
             uint32_t op = 0, count = 0, tx_nbytes = 0, out_nbytes = 0, soff = 0;
             bool ok = validate_ctrl(tsc, &op, &count, &tx_nbytes, &out_nbytes, &soff, im->slot_bytes);
             if (!ok) {
                 __atomic_store_n(&meta->error_flag, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&meta->rx_done_seq, tx_seq, __ATOMIC_RELEASE);
-                return nullptr;
+                return false;
             }
-            uint8_t* tx_slot = im->tx_host + static_cast<size_t>(tslot) * im->slot_bytes;
+            uint8_t* tx_slot = im->tx_host + (tsc->op_kind == OP_DIRECT_TX
+                ? size_t(soff) : size_t(tslot) * im->slot_bytes);
             if (!send_peer_striped(im, pl, tx_slot,
                                    pl.rails[0].remote_p0_sink + soff,
                                    pl.rails[1].remote_p0_sink + soff,
                                    tx_nbytes, tx_seq, 0u)) {
                 __atomic_store_n(&meta->error_flag, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&meta->rx_done_seq, tx_seq, __ATOMIC_RELEASE);
-                return nullptr;
+                return false;
             }
             inflight_out_bytes[tslot] = out_nbytes;
             tx_seq++;
-            posted_any = true;
         }
+        return true;
+    };
 
+    while (!im->stop.load(std::memory_order_relaxed)) {
+        if (!post_ready(false)) return nullptr;
         if (rx_seq >= tx_seq) {
-            if (!posted_any) cpu_relax();
+            cpu_relax();
             continue;
         }
 
@@ -1359,7 +1445,10 @@ static void* hub3_leaf_poller_main(void* arg) {
         const uint32_t out_nbytes = inflight_out_bytes[rslot];
         const uint64_t deadline = mono_ns() + im->timeout_ns;
         int expected[DSV41_MAX_PEERS] = {rails_for_bytes(pl, out_nbytes, im->dual_min), 0, 0};
-        bool ok = wait_recvs(im, rx_seq, 0u, expected, 1, deadline);
+        // Small decode messages cannot have a pending continuation.
+        const bool ok = out_nbytes < (256u << 10)
+            ? wait_recvs(im, rx_seq, 0u, expected, 1, deadline)
+            : wait_recvs(im, rx_seq, 0u, expected, 1, deadline, [&]() { return post_ready(true); });
 
         __sync_synchronize();
         if (ok) {
@@ -1401,7 +1490,8 @@ static void* hub3_hub_poller_main(void* arg) {
         }
 
         if (ok) {
-            uint8_t* local_tx = im->tx_host + static_cast<size_t>(slot) * im->slot_bytes;
+            uint8_t* local_tx = im->tx_host + (sc->op_kind == OP_DIRECT_TX
+                ? size_t(soff) : size_t(slot) * im->slot_bytes);
             uint8_t* local_rx = im->rx_host + static_cast<size_t>(slot) * im->slot_bytes;
             ReduceCtx ctx{};
             ctx.op = static_cast<int>(op);
@@ -1563,7 +1653,48 @@ static void* mesh_poller_main(void* arg) {
 //   * Small (<=256 KiB or Top1): 2-Hop Bidirectional AllGather + canonical (((r0+r1)+r2)+r3)
 //   * Large (>256 KiB): 4-Shard Owner Gather + 4x parallel 14-core ARM Reduce + Bidirectional Broadcast
 // ----------------------------------------------------------------------------
-static void* ring4_poller_main(void* arg) {
+// Private diagnostic. No per-message allocation, stream synchronization
+// or added network data. All buckets are local to one host poller thread.
+struct RingTrace {
+    struct Phase {
+        uint64_t post[2]{}, wait{}, cq[2]{}, tx[2]{}, rx[2]{}, peak{}, peak_seq{};
+    };
+    Phase p[5]{};
+    uint64_t start{}, last{}, first{}, count{}, small{}, gpu{}, sum{}, drain{}, payload{};
+    void ready(uint64_t now, uint64_t seq) {
+        if (!start) start = last = now;
+        if (!count) first = seq;
+        gpu += now - last;
+        ++count;
+    }
+    void flush(int rank, int left, int right, uint64_t now) {
+        if (!count) return;
+        timespec ts{};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        // Per phase, in ns/bytes: postL,postR,waitBoth,cqL,cqR,txL,txR,
+        // rxL,rxR,maxWait,maxSeq. Only waitBoth counts toward total time.
+        char body[5][288]{};
+        using U = unsigned long long;
+        for (int i = 0; i < 5; ++i) {
+            const Phase& b = p[i];
+            snprintf(body[i], sizeof(body[i]),
+                     "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+                     U(b.post[0]), U(b.post[1]), U(b.wait), U(b.cq[0]), U(b.cq[1]),
+                     U(b.tx[0]), U(b.tx[1]), U(b.rx[0]), U(b.rx[1]), U(b.peak), U(b.peak_seq));
+        }
+        fprintf(stderr, "RING_TRACE utc_ns=%llu rank=%d left=%d right=%d span_ns=%llu "
+                "seq=%llu n=%llu small=%llu payload_B=%llu ready_ns=%llu sum_ns=%llu drain_ns=%llu "
+                "p0=%s p1=%s p2=%s p3=%s p4=%s\n",
+                U(ts.tv_sec) * 1000000000ull + U(ts.tv_nsec), rank, left, right, U(now - start),
+                U(first), U(count), U(small), U(payload), U(gpu), U(sum), U(drain),
+                body[0], body[1], body[2], body[3], body[4]);
+        *this = RingTrace{};
+        start = last = mono_ns();
+    }
+};
+
+template <bool Trace>
+static void* ring4_poller_run(void* arg) {
     RdmaCore* im = reinterpret_cast<RdmaCore*>(arg);
     pin_current_thread_cpu(im->poller_cpu);
     RingMeta* meta = im->meta_host;
@@ -1583,6 +1714,45 @@ static void* ring4_poller_main(void* arg) {
     PeerLink& pl_right = im->peers[pi_right];
 
     uint64_t next_seq = 1;
+    RingTrace trace;
+    // SP4 has distinct wire tags (5..14), while the trace indexes the
+    // local exchange phases as 0..2. Normal collectives keep tags 0..4.
+    uint32_t phase_base = 0;
+    auto post = [&](PeerLink& peer, const void* src, uint64_t dst0, uint64_t dst1,
+                    uint32_t bytes, uint64_t seq, uint32_t phase) {
+        uint64_t t = 0;
+        if constexpr (Trace) t = mono_ns();
+        const bool ok = send_peer_striped(im, peer, src, dst0, dst1, bytes, seq, phase_base + phase);
+        if constexpr (Trace) {
+            const int d = &peer == &pl_left ? 0 : 1;
+            trace.p[phase].post[d] += mono_ns() - t;
+            trace.p[phase].tx[d] += bytes;
+        }
+        return ok;
+    };
+    auto receive = [&](uint32_t phase, const int* exp, uint64_t deadline, uint32_t bytes = 0u) {
+        if constexpr (!Trace) {
+            return wait_recvs(im, next_seq, phase_base + phase, exp, 2, deadline, NoTxProgress{}, bytes);
+        } else {
+            auto& b = trace.p[phase];
+            uint64_t seen[2]{};
+            const uint64_t t = mono_ns();
+            const bool ok = wait_recvs(im, next_seq, phase_base + phase, exp, 2, deadline,
+                                       RingCqSample{pi_left, seen, b.rx}, bytes);
+            const uint64_t delay = mono_ns() - t;
+            b.wait += delay;
+            for (int d = 0; d < 2; ++d)
+                if (seen[d]) b.cq[d] += seen[d] - t;
+            if (delay > b.peak) { b.peak = delay; b.peak_seq = next_seq; }
+            return ok;
+        }
+    };
+    auto reduce = [&](ReduceCtx& ctx, uint32_t bytes) {
+        uint64_t t = 0;
+        if constexpr (Trace) t = mono_ns();
+        run_local_reduction(im, ctx, bytes);
+        if constexpr (Trace) trace.sum += mono_ns() - t;
+    };
     while (!im->stop.load(std::memory_order_relaxed)) {
         const int slot = static_cast<int>(next_seq & static_cast<uint64_t>(DSV41_SLOTS - 1));
         SlotCtrl* sc = &meta->ctrl[slot];
@@ -1590,50 +1760,207 @@ static void* ring4_poller_main(void* arg) {
             cpu_relax();
             continue;
         }
+        if constexpr (Trace) trace.ready(mono_ns(), next_seq);
         uint32_t op = 0, count = 0, tx_nbytes = 0, out_nbytes = 0, soff = 0;
-        bool ok = validate_ctrl(sc, &op, &count, &tx_nbytes, &out_nbytes, &soff, im->slot_bytes);
+        const uint32_t kind = sc->op_kind;
+        const bool sp = (im->ring_bands & RING_SP4) && kind >= OP_SP_RS_BF16 && kind <= OP_SP_AG_FP8;
+        bool ok;
+        phase_base = 0;
+        if (sp) {
+            op = kind;
+            count = sc->count;
+            tx_nbytes = sc->nbytes;
+            out_nbytes = sc->out_nbytes;
+            ok = count && !(count & 127u) && count <= im->slot_bytes / 4u &&
+                 count <= im->peer_phase_bytes && !sc->slice_off &&
+                 tx_nbytes == (kind <= OP_SP_RS_F32 ? 4u * count : count) &&
+                 out_nbytes == 4u * count;
+            phase_base = kind == OP_SP_RS_BF16 ? 5 : kind == OP_SP_RS_F32 ? 8 :
+                         kind == OP_SP_AG_ROWS ? 11 : 13;
+        } else {
+            ok = validate_ctrl(sc, &op, &count, &tx_nbytes, &out_nbytes, &soff, im->slot_bytes);
+        }
+        if constexpr (Trace) trace.payload += tx_nbytes;
         const uint64_t deadline = mono_ns() + im->timeout_ns;
         uint8_t* local_tx = im->tx_host + static_cast<size_t>(slot) * im->slot_bytes;
+        // Direct bands share TX slot zero. validate_ctrl checked the entire
+        // [soff, soff + tx_nbytes) span and mapped OP_DIRECT_TX to BF16.
+        // RX, parity staging, remote addresses and rank-indexed reduction
+        // remain identical to one ordinary collective per band.
+        if (ok && sc->op_kind == OP_DIRECT_TX)
+            local_tx = im->tx_host + soff;
         uint8_t* local_rx = im->rx_host + static_cast<size_t>(slot) * im->slot_bytes;
         const size_t bank_off = static_cast<size_t>(next_seq & 1ull) * im->peer_bank_bytes;
 
-        if (ok && (op == OP_TOPK1_MAX || tx_nbytes <= DSV41_SMALL_DIRECT_MAX)) {
+        if (ok && sp) {
+            if (slot == 0) local_tx = im->tx_host + size_t(DSV41_SLOTS / 2) * im->slot_bytes;
+            // No CPU data reads, additions or copies. Address RX by *rank*,
+            // not by cycle position. Each sender owns a disjoint shard of
+            // the receiver's slot. The non-neighbor uses two disjoint halves.
+            const uint32_t shard = count, half = shard / 2u;
+            const uint64_t base = uint64_t(slot) * im->slot_bytes;
+            auto write = [&](PeerLink& p, const void* src, int sender,
+                             uint32_t off, uint32_t n, uint32_t phase) {
+                const uint64_t start = base + uint64_t(sender) * shard + off;
+                return post(p, src, p.rails[0].remote_result_base + start,
+                            p.rails[1].remote_result_base + start, n, next_seq, phase);
+            };
+            auto wait = [&](uint32_t phase, uint32_t n) {
+                int expected[DSV41_MAX_PEERS] = {};
+                expected[pi_left] = rails_for_bytes(pl_left, n, im->dual_min);
+                expected[pi_right] = rails_for_bytes(pl_right, n, im->dual_min);
+                return receive(phase, expected, deadline, n);
+            };
+            if (op <= OP_SP_RS_F32) {
+                // Queue both direct contributions behind the two relay inputs.
+                // Each P0 sink is private to the sending peer and parity.
+                auto via = [&](PeerLink& p, uint32_t offset) {
+                    return post(p, local_tx + opp_rank * shard + offset,
+                                p.rails[0].remote_p0_sink + bank_off,
+                                p.rails[1].remote_p0_sink + bank_off, half, next_seq, 0);
+                };
+                ok = via(pl_right, 0) && via(pl_left, half) &&
+                     write(pl_right, local_tx + right_rank * shard, im->rank, 0, shard, 1) &&
+                     write(pl_left, local_tx + left_rank * shard, im->rank, 0, shard, 1) &&
+                     wait(0, half) &&
+                     write(pl_right, im->peer_p_buf(pi_left, 0, next_seq), left_rank, 0, half, 2) &&
+                     write(pl_left, im->peer_p_buf(pi_right, 0, next_seq), right_rank, half, half, 2) &&
+                     wait(1, shard) && wait(2, half);
+            } else {
+                // Send only the owner payload. Forward the lower half of the
+                // left child and upper half of the right child to the opposite.
+                ok = write(pl_right, local_tx, im->rank, 0, shard, 0) &&
+                     write(pl_left, local_tx, im->rank, 0, shard, 0) &&
+                     wait(0, shard) &&
+                     write(pl_right, local_rx + left_rank * shard, left_rank, 0, half, 1) &&
+                     write(pl_left, local_rx + right_rank * shard + half, right_rank, half, half, 1) &&
+                     wait(1, half);
+            }
+            __sync_synchronize();
+        } else if (ok && (op == OP_TOPK1_MAX || tx_nbytes <= DSV41_SMALL_DIRECT_MAX)) {
+            if constexpr (Trace) ++trace.small;
             // Hop 1: Send local_tx simultaneously to Left and Right
             int exp0[DSV41_MAX_PEERS] = {};
             exp0[pi_left]  = rails_for_bytes(pl_left,  tx_nbytes, im->dual_min);
             exp0[pi_right] = rails_for_bytes(pl_right, tx_nbytes, im->dual_min);
-            if (!send_peer_striped(im, pl_left, local_tx,
+            if (!post(pl_left, local_tx,
                                    pl_left.rails[0].remote_p0_sink + bank_off,
                                    pl_left.rails[1].remote_p0_sink + bank_off,
                                    tx_nbytes, next_seq, 0u)) ok = false;
-            if (ok && !send_peer_striped(im, pl_right, local_tx,
+            if (ok && !post(pl_right, local_tx,
                                          pl_right.rails[0].remote_p0_sink + bank_off,
                                          pl_right.rails[1].remote_p0_sink + bank_off,
                                          tx_nbytes, next_seq, 0u)) ok = false;
-            if (ok) ok = wait_recvs(im, next_seq, 0u, exp0, 2, deadline);
+            if (ok) ok = receive(0u, exp0, deadline);
 
-            // Hop 2: Forward Left's payload to Right -> arrives from Left as Opposite rank's payload
+            // A direct verifier reuses TX at offset zero after each collective.
+            // Forward complementary halves through both neighbors, so BOTH
+            // neighbors must have received our Hop 1 before TX can be reused.
+            // Each phase-1 input lives in its own peer's staging bank.
+            const bool half = (im->ring_bands & RING_VERIFY) && op == OP_BF16_AR &&
+                              count >= 4u * HIDDEN_DIM && count % HIDDEN_DIM == 0u;
+            const uint32_t first = half ? tx_nbytes / 2u : tx_nbytes;
             int exp1[DSV41_MAX_PEERS] = {};
-            exp1[pi_left] = rails_for_bytes(pl_left, tx_nbytes, im->dual_min);
-            if (ok && !send_peer_striped(im, pl_right, im->peer_p_buf(pi_left, 0, next_seq),
+            exp1[pi_left] = rails_for_bytes(pl_left, first, im->dual_min);
+            if (ok && !post(pl_right, im->peer_p_buf(pi_left, 0, next_seq),
                                          pl_right.rails[0].remote_p1_sink + bank_off,
                                          pl_right.rails[1].remote_p1_sink + bank_off,
-                                         tx_nbytes, next_seq, 1u)) ok = false;
-            if (ok) ok = wait_recvs(im, next_seq, 1u, exp1, 2, deadline);
-
+                                         first, next_seq, 1u)) ok = false;
+            if (half) {
+                exp1[pi_right] = rails_for_bytes(pl_right, first, im->dual_min);
+                if (ok && !post(pl_left, im->peer_p_buf(pi_right, 0, next_seq) + first,
+                                             pl_left.rails[0].remote_p1_sink + bank_off + first,
+                                             pl_left.rails[1].remote_p1_sink + bank_off + first,
+                                             first, next_seq, 1u)) ok = false;
+            }
+            if (ok) ok = receive(1u, exp1, deadline);
             if (ok) {
-                ReduceCtx ctx{};
-                ctx.op = static_cast<int>(op);
-                ctx.world_size = 4;
-                ctx.count = static_cast<int>(count);
-                ctx.r[im->rank]   = local_tx;
-                ctx.r[left_rank]  = im->peer_p_buf(pi_left,  0, next_seq);
-                ctx.r[right_rank] = im->peer_p_buf(pi_right, 0, next_seq);
-                ctx.r[opp_rank]   = im->peer_p_buf(pi_left,  1, next_seq);
-                ctx.out = local_rx;
-                run_local_reduction(im, ctx, out_nbytes);
+                for (int h = 0; h < (half ? 2 : 1); ++h) {
+                    const uint32_t off = h * first;
+                    ReduceCtx ctx{};
+                    ctx.op = static_cast<int>(op);
+                    ctx.world_size = 4;
+                    ctx.count = static_cast<int>(half ? count / 2u : count);
+                    ctx.r[im->rank]   = local_tx + off;
+                    ctx.r[left_rank]  = im->peer_p_buf(pi_left,  0, next_seq) + off;
+                    ctx.r[right_rank] = im->peer_p_buf(pi_right, 0, next_seq) + off;
+                    ctx.r[opp_rank]   = im->peer_p_buf(h ? pi_right : pi_left, 1, next_seq) + off;
+                    ctx.out = local_rx + off;
+                    reduce(ctx, half ? first : out_nbytes);
+                }
                 __sync_synchronize();
             }
+        } else if (ok && op == OP_BF16_AR && im->overlap_chunk.load(std::memory_order_acquire) &&
+                   tx_nbytes >= (1u << 20) && !(count & 255u) &&
+                   tx_nbytes / 8u >= im->dual_min) {
+            // Four equal shards, each split on a 64-byte boundary. Each rank owns
+            // shard my_pos in cycle order. Sum inputs are indexed by rank below.
+            const uint32_t shard = tx_nbytes / 4, half = shard / 2;
+            const uint32_t mine = my_pos * shard;
+            const uint32_t left = left_pos * shard, right = right_pos * shard;
+            const uint32_t opp = opp_pos * shard;
+            int small[DSV41_MAX_PEERS] = {}, large[DSV41_MAX_PEERS] = {};
+            small[pi_left] = rails_for_bytes(pl_left, half, im->dual_min);
+            small[pi_right] = rails_for_bytes(pl_right, half, im->dual_min);
+            large[pi_left] = rails_for_bytes(pl_left, shard, im->dual_min);
+            large[pi_right] = rails_for_bytes(pl_right, shard, im->dual_min);
+
+            // First send the opposite owner's two halves through different
+            // neighbors. Immediately queue the adjacent owners' full shards.
+            // Each RC queue consumes phases 0,1,2 in order, with one receive
+            // per active rail. Only phase 0 data must be ready to relay.
+            auto gather = [&](PeerLink& pl, const void* src, uint32_t phase, uint32_t bytes) {
+                auto dest = [&](const auto& r) {
+                    return bank_off + (phase == 0 ? r.remote_p0_sink :
+                                       phase == 1 ? r.remote_p1_sink : r.remote_p2_sink);
+                };
+                return post(pl, src, dest(pl.rails[0]), dest(pl.rails[1]), bytes, next_seq, phase);
+            };
+            ok = gather(pl_right, local_tx + opp, 0, half) &&
+                 gather(pl_left, local_tx + opp + half, 0, half) &&
+                 gather(pl_right, local_tx + right, 1, shard) &&
+                 gather(pl_left, local_tx + left, 1, shard) &&
+                 receive(0, small, deadline) &&
+                 gather(pl_right, im->peer_p_buf(pi_left, 0, next_seq), 2, half) &&
+                 gather(pl_left, im->peer_p_buf(pi_right, 0, next_seq), 2, half) &&
+                 receive(1, large, deadline) && receive(2, small, deadline);
+            ReduceCtx pair[2]{};
+            for (int h = 0; h < 2; ++h) {
+                ReduceCtx& c = pair[h];
+                c.op = OP_BF16_AR;
+                c.world_size = 4;
+                c.count = int(half / 2);
+                c.r[im->rank]   = local_tx + mine + h * half;
+                c.r[left_rank]  = im->peer_p_buf(pi_left, 1, next_seq) + h * half;
+                c.r[right_rank] = im->peer_p_buf(pi_right, 1, next_seq) + h * half;
+                c.r[opp_rank]   = im->peer_p_buf(h ? pi_right : pi_left, 2, next_seq);
+                c.out = local_rx + mine + h * half;
+            }
+            auto publish = [&](PeerLink& pl, uint32_t off, uint32_t bytes, uint32_t phase) {
+                auto dest = [&](const auto& r) {
+                    return r.remote_result_base + uint64_t(slot) * r.remote_stride + off;
+                };
+                return post(pl, local_rx + off, dest(pl.rails[0]), dest(pl.rails[1]),
+                            bytes, next_seq, phase);
+            };
+            if (ok) {
+                // Each wave carries one half-shard per direction. Overlap
+                // reducing B with the direct sends of A. On each RC queue
+                // both phase-4 writes are ordered, disjoint and equally sized.
+                reduce(pair[0], half);
+                __sync_synchronize();
+                ok = publish(pl_right, mine, half, 3) && publish(pl_left, mine, half, 3);
+                if (ok) {
+                    reduce(pair[1], half);
+                    __sync_synchronize();
+                    ok = receive(3, small, deadline) &&
+                         publish(pl_right, left, half, 4) && publish(pl_left, mine + half, half, 4) &&
+                         receive(4, small, deadline) &&
+                         publish(pl_right, mine + half, half, 4) && publish(pl_left, right + half, half, 4) &&
+                         receive(4, small, deadline);
+                }
+            }
+            __sync_synchronize();
         } else if (ok) {
             // Large Prefill: 4-Shard Owner Gather + 4x Parallel ARM Reduce + Bidirectional Owner Broadcast
             uint32_t e_off[DSV41_MAX_WORLD] = {}, e_cnt[DSV41_MAX_WORLD] = {};
@@ -1645,37 +1972,37 @@ static void* ring4_poller_main(void* arg) {
             int exp0[DSV41_MAX_PEERS] = {};
             exp0[pi_left]  = rails_for_bytes(pl_left,  e_cnt[right_pos] * txb, im->dual_min);
             exp0[pi_right] = rails_for_bytes(pl_right, e_cnt[my_pos]    * txb, im->dual_min);
-            if (!send_peer_striped(im, pl_right,
+            if (!post(pl_right,
                                    local_tx + static_cast<size_t>(e_off[opp_pos]) * txb,
                                    pl_right.rails[0].remote_p0_sink + bank_off,
                                    pl_right.rails[1].remote_p0_sink + bank_off,
                                    e_cnt[opp_pos] * txb, next_seq, 0u)) ok = false;
-            if (ok && !send_peer_striped(im, pl_left,
+            if (ok && !post(pl_left,
                                          local_tx + static_cast<size_t>(e_off[left_pos]) * txb,
                                          pl_left.rails[0].remote_p0_sink + bank_off,
                                          pl_left.rails[1].remote_p0_sink + bank_off,
                                          e_cnt[left_pos] * txb, next_seq, 0u)) ok = false;
-            if (ok) ok = wait_recvs(im, next_seq, 0u, exp0, 2, deadline);
+            if (ok) ok = receive(0u, exp0, deadline);
 
             // Phase 1: Right <- S_right (direct to owner)
             int exp1[DSV41_MAX_PEERS] = {};
             exp1[pi_left] = rails_for_bytes(pl_left, e_cnt[my_pos] * txb, im->dual_min);
-            if (ok && !send_peer_striped(im, pl_right,
+            if (ok && !post(pl_right,
                                          local_tx + static_cast<size_t>(e_off[right_pos]) * txb,
                                          pl_right.rails[0].remote_p1_sink + bank_off,
                                          pl_right.rails[1].remote_p1_sink + bank_off,
                                          e_cnt[right_pos] * txb, next_seq, 1u)) ok = false;
-            if (ok) ok = wait_recvs(im, next_seq, 1u, exp1, 2, deadline);
+            if (ok) ok = receive(1u, exp1, deadline);
 
             // Phase 2: Relay Left's S_right (in p0[pi_left]) -> Right (arrives at owner as opp's shard)
             int exp2[DSV41_MAX_PEERS] = {};
             exp2[pi_left] = rails_for_bytes(pl_left, e_cnt[my_pos] * txb, im->dual_min);
-            if (ok && !send_peer_striped(im, pl_right,
+            if (ok && !post(pl_right,
                                          im->peer_p_buf(pi_left, 0, next_seq),
                                          pl_right.rails[0].remote_p2_sink + bank_off,
                                          pl_right.rails[1].remote_p2_sink + bank_off,
                                          e_cnt[right_pos] * txb, next_seq, 2u)) ok = false;
-            if (ok) ok = wait_recvs(im, next_seq, 2u, exp2, 2, deadline);
+            if (ok) ok = receive(2u, exp2, deadline);
 
             // Parallel 14-core ARM Reduction on owned shard S_{my_pos} across all 4 Sparks simultaneously!
             const uint32_t my_rx_off = e_off[my_pos] * rxb;
@@ -1690,7 +2017,7 @@ static void* ring4_poller_main(void* arg) {
                 ctx.r[left_rank]  = im->peer_p_buf(pi_left,  1, next_seq);
                 ctx.r[opp_rank]   = im->peer_p_buf(pi_left,  2, next_seq);
                 ctx.out = local_rx + my_rx_off;
-                run_local_reduction(im, ctx, my_rx_len);
+                reduce(ctx, my_rx_len);
                 __sync_synchronize();
             }
 
@@ -1703,7 +2030,7 @@ static void* ring4_poller_main(void* arg) {
                                  static_cast<uint64_t>(slot) * pl_right.rails[0].remote_stride + my_rx_off;
                 uint64_t rdst1 = pl_right.rails[1].remote_result_base +
                                  static_cast<uint64_t>(slot) * pl_right.rails[1].remote_stride + my_rx_off;
-                if (!send_peer_striped(im, pl_right, local_rx + my_rx_off, rdst0, rdst1,
+                if (!post(pl_right, local_rx + my_rx_off, rdst0, rdst1,
                                        my_rx_len, next_seq, 3u)) ok = false;
             }
             if (ok) {
@@ -1711,10 +2038,10 @@ static void* ring4_poller_main(void* arg) {
                                  static_cast<uint64_t>(slot) * pl_left.rails[0].remote_stride + my_rx_off;
                 uint64_t ldst1 = pl_left.rails[1].remote_result_base +
                                  static_cast<uint64_t>(slot) * pl_left.rails[1].remote_stride + my_rx_off;
-                if (!send_peer_striped(im, pl_left, local_rx + my_rx_off, ldst0, ldst1,
+                if (!post(pl_left, local_rx + my_rx_off, ldst0, ldst1,
                                        my_rx_len, next_seq, 3u)) ok = false;
             }
-            if (ok) ok = wait_recvs(im, next_seq, 3u, exp3, 2, deadline);
+            if (ok) ok = receive(3u, exp3, deadline);
             __sync_synchronize();
 
             // Phase 4: Relay S_{left_pos} (already sitting in local_rx + e_off[left_pos]*rxb!) to Right
@@ -1727,10 +2054,10 @@ static void* ring4_poller_main(void* arg) {
                                  static_cast<uint64_t>(slot) * pl_right.rails[0].remote_stride + left_rx_off;
                 uint64_t rdst1 = pl_right.rails[1].remote_result_base +
                                  static_cast<uint64_t>(slot) * pl_right.rails[1].remote_stride + left_rx_off;
-                if (!send_peer_striped(im, pl_right, local_rx + left_rx_off, rdst0, rdst1,
+                if (!post(pl_right, local_rx + left_rx_off, rdst0, rdst1,
                                        left_rx_len, next_seq, 4u)) ok = false;
             }
-            if (ok) ok = wait_recvs(im, next_seq, 4u, exp4, 2, deadline);
+            if (ok) ok = receive(4u, exp4, deadline);
             __sync_synchronize();
         }
 
@@ -1741,10 +2068,26 @@ static void* ring4_poller_main(void* arg) {
             __atomic_store_n(&meta->rx_done_seq, next_seq, __ATOMIC_RELEASE);
             return nullptr;
         }
-        if ((next_seq & 7ull) == 0ull) (void)drain_all_send_cqs(im);
+        if ((next_seq & 7ull) == 0ull) {
+            uint64_t t = 0;
+            if constexpr (Trace) t = mono_ns();
+            (void)drain_all_send_cqs(im);
+            if constexpr (Trace) trace.drain += mono_ns() - t;
+        }
+        if constexpr (Trace) {
+            trace.last = mono_ns();
+            if (trace.last - trace.start >= 1000000000ull)
+                trace.flush(im->rank, left_rank, right_rank, trace.last);
+        }
         next_seq++;
     }
+    if constexpr (Trace) trace.flush(im->rank, left_rank, right_rank, trace.last);
     return nullptr;
+}
+
+static void* ring4_poller_main(void* arg) {
+    return parse_env_int("DSV41_RING_TRACE", 0) == 1
+        ? ring4_poller_run<true>(arg) : ring4_poller_run<false>(arg);
 }
 
 // ----------------------------------------------------------------------------
@@ -1754,6 +2097,67 @@ struct CtrlMsgHeader {
     uint32_t type; // 1 = StepControlCmd, 2 = prefill tokens
     uint32_t nbytes;
 };
+
+// run_worker_loop executes the decode planner and submits synchronous
+// Engram misses on the same thread as recv_ctrl. On heterogeneous hosts
+// keep that thread on the fastest allowed CPUs, away from both pollers.
+// Never widen an inherited CPU mask. Leave homogeneous hosts unchanged.
+static void prefer_fast_worker_cpus(int legacy_cpu) {
+    cpu_set_t allowed, fast;
+    if (pthread_getaffinity_np(pthread_self(), sizeof(allowed), &allowed) ||
+        CPU_COUNT(&allowed) < 2) return;
+    const int ring_cpu = parse_env_int("DSV41_V2_RDMA_CPU", 19);
+    CPU_ZERO(&fast);
+    unsigned peak = 0, low = ~0u;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (!CPU_ISSET(i, &allowed)) continue;
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE* f = fopen(path, "r");
+        if (!f) return;
+        unsigned freq = 0;
+        const int ok = fscanf(f, "%u", &freq);
+        fclose(f);
+        if (ok != 1 || !freq) return;
+        low = std::min(low, freq);
+        if (freq > peak) { CPU_ZERO(&fast); peak = freq; }
+        if (freq == peak && i != legacy_cpu && i != ring_cpu) CPU_SET(i, &fast);
+    }
+    if (peak > low && CPU_COUNT(&fast) >= 2)
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(fast), &fast);
+}
+
+// ctrl_mu serializes complete frames. Preserve the two-part byte stream
+// (including the command padding used by batch CRC), but offer the frame
+// to every worker before draining a short write or a blocked socket.
+template<class Cmd>
+static bool send_ctrl_frame(RdmaCore* im, const CtrlMsgHeader& hdr, const Cmd* cmd) {
+    static_assert(std::is_trivially_copyable_v<Cmd>);
+    static const bool fast = parse_env_int("DSV41_W52_CTRL_FAST", 0) == 1;
+    if (!fast) {
+        for (int r = 1; r < im->world_size; ++r) {
+            int fd = im->worker_fds[r];
+            if (fd < 0 || tcp_send_all(fd, &hdr, sizeof(hdr)) ||
+                tcp_send_all(fd, cmd, sizeof(Cmd))) return false;
+        }
+        return true;
+    }
+    unsigned char frame[sizeof(hdr) + sizeof(Cmd)];
+    memcpy(frame, &hdr, sizeof(hdr));
+    memcpy(frame + sizeof(hdr), cmd, sizeof(Cmd));
+    size_t sent[DSV41_MAX_WORLD]{};
+    for (int r = 1; r < im->world_size; ++r) {
+        const int fd = im->worker_fds[r];
+        if (fd < 0) return false;
+        const ssize_t n = ::send(fd, frame, sizeof(frame), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) sent[r] = size_t(n);
+        else if (!n || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return false;
+    }
+    for (int r = 1; r < im->world_size; ++r)
+        if (sent[r] < sizeof(frame) &&
+            tcp_send_all(im->worker_fds[r], frame + sent[r], sizeof(frame) - sent[r])) return false;
+    return true;
+}
 
 static int tcp_open_and_exchange_catalog(
     RdmaCore* im,
@@ -1854,23 +2258,52 @@ static int tcp_exchange_handshakes(
         if (tcp_send_all(im->ctrl_fd, local_hs, sizeof(NodeHandshake)) != 0 ||
             tcp_recv_all(im->ctrl_fd, all_hs, sizeof(NodeHandshake) * W) != 0) return -1;
     }
+    // Validate the complete matrix on every topology. Both peers must
+    // agree on slot offsets and on how many completions to expect.
+    for (int r = 0; r < W; ++r) {
+        for (const auto& link : all_hs[r].to_peer) {
+            if (link.num_rails > DSV41_MAX_RAILS) return -1;
+            if (link.num_rails == 2 && link.ring_dual_min && link.ring_dual_min != im->dual_min) {
+                fprintf(stderr, "[DSV41_RDMA] TP%d dual threshold mismatch at rank %d\n", W, r);
+                return -1;
+            }
+            for (uint32_t w = 0; w < link.num_rails; ++w) {
+                if (link.rail[w].slot_stride != im->slot_bytes) {
+                    fprintf(stderr, "[DSV41_RDMA] TP%d slot size mismatch at rank %d\n", W, r);
+                    return -1;
+                }
+            }
+        }
+    }
     return 0;
 }
 
-static int tcp_barrier_char(RdmaCore* im, char tok) {
+static int tcp_barrier_char(RdmaCore* im, char tok, uint64_t deadline = 0) {
+    auto receive = [=](int fd) {
+        // No other reader owns the control socket during initialization.
+        while (deadline) {
+            const uint64_t now = mono_ns();
+            if (now >= deadline) return false;
+            pollfd p{fd, POLLIN, 0};
+            const int ms = int((deadline - now + 999999ull) / 1000000ull);
+            const int n = ::poll(&p, 1, ms);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0 || !(p.revents & POLLIN)) return false;
+            break;
+        }
+        char got = 0;
+        return tcp_recv_all(fd, &got, 1) == 0 && got == tok;
+    };
     const int W = im->world_size;
     if (im->rank == 0) {
         for (int r = 1; r < W; ++r) {
-            char got = 0;
-            if (tcp_recv_all(im->worker_fds[r], &got, 1) != 0 || got != tok) return -1;
+            if (!receive(im->worker_fds[r])) return -1;
         }
         for (int r = 1; r < W; ++r) {
             if (tcp_send_all(im->worker_fds[r], &tok, 1) != 0) return -1;
         }
     } else {
-        char got = 0;
-        if (tcp_send_all(im->ctrl_fd, &tok, 1) != 0 ||
-            tcp_recv_all(im->ctrl_fd, &got, 1) != 0 || got != tok) return -1;
+        if (tcp_send_all(im->ctrl_fd, &tok, 1) != 0 || !receive(im->ctrl_fd)) return -1;
     }
     return 0;
 }
@@ -2023,11 +2456,12 @@ Tp3RdmaComm::~Tp3RdmaComm() {
     shutdown();
 }
 
-bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loopback, int tp_size) {
+bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loopback, int tp_size, uint32_t* common_flags, int prefill_rows) {
     if (impl_ != nullptr) shutdown();
     if ((tp_size != 3 && tp_size != 4) || rank < 0 || rank >= tp_size) return false;
     if (!sim_loopback && (!head_ip || !head_ip[0] || tcp_port <= 0 || tcp_port > 65535)) return false;
 
+    if (prefill_rows <= 0 || prefill_plan::capacity(tp_size, prefill_rows) != prefill_rows) return false;
     rank_ = rank;
     sim_ = sim_loopback;
     impl_ = new Impl();
@@ -2035,6 +2469,7 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
     im->sim = sim_loopback;
     im->rank = rank;
     im->world_size = tp_size;
+    im->prefill_cap = prefill_rows;
     im->poller_cpu = parse_env_int("DSV41_RDMA_POLLER_CPU", 5);
     im->dual_min = static_cast<uint32_t>(parse_env_u64("DSV41_RDMA_DUAL_MIN", DSV41_DEFAULT_DUAL_MIN));
     if (im->dual_min == 0u) im->dual_min = DSV41_DEFAULT_DUAL_MIN;
@@ -2045,8 +2480,39 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
 
     uint64_t slot_bytes = parse_env_u64("DSV41_RDMA_SLOT_BYTES", DSV41_DEFAULT_SLOT_BYTES);
     if (slot_bytes < 4096ull) slot_bytes = DSV41_DEFAULT_SLOT_BYTES;
-    slot_bytes = (slot_bytes + 4095ull) & ~4095ull;
-    if (slot_bytes > 0xffffffffull) slot_bytes = DSV41_DEFAULT_SLOT_BYTES;
+    if (tp_size == 4) {
+        static_assert(prefill_plan::row_bytes == ENGRAM_FLAT_DIM * sizeof(__nv_bfloat16));
+        const char* v2env = getenv("DSV41_V2");
+        const bool v2_mode = v2env && v2env[0] == '1' && !v2env[1];
+        if (v2_mode) {
+            // V2 prefill/decode use Ring for all large collectives (including
+            // Engram reduce-scatter). Legacy comm only carries tiny control,
+            // tap/final AllGathers and verify-Engram/ballot traffic; an 8 MiB
+            // slot still fits M=128 Engram (1.57 MB) and the SP helpers slice
+            // anything larger, freeing >1.1 GiB of pinned DMA RAM vs 64 MiB.
+            const char* venv = getenv("DSV41_RDMA_V2_SLOT_BYTES");
+            uint64_t want = (venv && *venv) ? strtoull(venv, nullptr, 10) : (8ull << 20);
+            want = std::max<uint64_t>(want, 4ull * ENGRAM_FLAT_DIM * sizeof(__nv_bfloat16));
+            want = (want + 4095ull) & ~4095ull;
+            if (want > 0xfffff000ull) want = 8ull << 20;
+            slot_bytes = want;
+            fprintf(stderr, "[DSV41_RDMA] TP4 V2 legacy slot=%llu bytes (cap=%d)\n",
+                    static_cast<unsigned long long>(slot_bytes), prefill_rows);
+        } else {
+            slot_bytes = prefill_plan::tp4_slot(std::max(prefill_rows, MAX_VERIFY_ROWS), slot_bytes);
+            if (!slot_bytes) {
+                fprintf(stderr, "[DSV41_RDMA] TP4 slot or peer stride would overflow\n");
+                shutdown();
+                return false;
+            }
+            fprintf(stderr, "[DSV41_RDMA] TP4 prefill cap=%d slot=%llu bytes\n",
+                    prefill_rows, static_cast<unsigned long long>(slot_bytes));
+        }
+    } else {
+        if (slot_bytes > 0xfffff000ull) slot_bytes = DSV41_DEFAULT_SLOT_BYTES;
+        slot_bytes = std::max(slot_bytes, prefill_plan::row_bytes * std::max(prefill_rows, MAX_VERIFY_ROWS));
+        slot_bytes = (slot_bytes + 4095ull) & ~4095ull;
+    }
     im->slot_bytes = static_cast<uint32_t>(slot_bytes);
 
     // 1. Auto-discover local active RoCE v2 NICs + IPv4 subnets and exchange across cluster
@@ -2058,6 +2524,7 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
     }
     NodeNicCatalog local_cat{};
     local_cat.rank = static_cast<uint32_t>(rank);
+    local_cat.startup_flags = prefill_plan::catalog(prefill_rows, common_flags ? *common_flags : 0u);
     local_cat.world_size = static_cast<uint32_t>(tp_size);
     local_cat.num_nics = static_cast<uint32_t>(std::min<size_t>(local_nics.size(), DSV41_MAX_NICS));
     for (uint32_t i = 0; i < local_cat.num_nics; ++i) local_cat.nics[i] = local_nics[i];
@@ -2067,6 +2534,16 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
         fprintf(stderr, "[DSV41_RDMA] rank=%d catalog exchange failed\n", rank);
         shutdown();
         return false;
+    }
+
+    for (int r = 0; r < tp_size; ++r) {
+        const uint32_t flags = all_cats[r].startup_flags;
+        if (!prefill_plan::agrees(local_cat.startup_flags, flags)) {
+            fprintf(stderr, "[DSV41_RDMA] mismatched TP%d prefill cap at rank %d\n", tp_size, r);
+            shutdown();
+            return false;
+        }
+        if (common_flags) *common_flags &= flags & 0xffffu;
     }
 
     // 2. Solve optimal cluster topology & select only the local NICs actually used
@@ -2126,6 +2603,11 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
         sh_max = std::max<uint64_t>(sh_max, DSV41_SMALL_DIRECT_MAX * 2ull);
         sh_max = (sh_max + (1ull << 20) - 1ull) & ~((1ull << 20) - 1ull);
         const int nphases = (im->topo_mode == TOPO_RING_4) ? 3 : 1;
+        if (im->topo_mode == TOPO_RING_4 && sh_max * 2ull * nphases > 0xffffffffull) {
+            fprintf(stderr, "[DSV41_RDMA] TP4 peer stride exceeds 32-bit storage\n");
+            shutdown();
+            return false;
+        }
         im->peer_phase_bytes = static_cast<uint32_t>(sh_max);
         im->peer_bank_bytes = im->peer_phase_bytes * static_cast<uint32_t>(nphases);
         im->peer_stride_bytes = im->peer_bank_bytes * 2u; // 2 parity banks (seq & 1)
@@ -2133,6 +2615,23 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
     }
     const size_t total = peer_in_off + peer_in_bytes;
     im->total_bytes = total;
+    if (tp_size == 4 && im->topo_mode == TOPO_RING_4) {
+        const char* v2env = getenv("DSV41_V2");
+        if (v2env && v2env[0] == '1' && !v2env[1]) {
+            auto mapped = [&](uint64_t sb) -> size_t {
+                const size_t rb = size_t(DSV41_SLOTS) * size_t(sb);
+                uint64_t sh = (sb + uint64_t(tp_size) - 1) / uint64_t(tp_size);
+                sh = std::max<uint64_t>(sh, uint64_t(DSV41_SMALL_DIRECT_MAX) * 2ull);
+                sh = (sh + (1ull << 20) - 1ull) & ~((1ull << 20) - 1ull);
+                const uint32_t stride = uint32_t(sh) * 3u * 2u;
+                return meta_bytes + 2ull * rb + size_t(im->num_peers) * size_t(stride);
+            };
+            const size_t old_t = mapped(64ull << 20);
+            im->saved_bytes = old_t > total ? old_t - total : 0;
+            fprintf(stderr, "[DSV41_RDMA] TP4 V2 legacy ring mapped %.1f MiB (saved %.1f MiB)\n",
+                    double(total) / (1024.0 * 1024.0), double(im->saved_bytes) / (1024.0 * 1024.0));
+        }
+    }
 
     (void)cudaSetDeviceFlags(cudaDeviceMapHost);
     void* rh = nullptr;
@@ -2199,12 +2698,21 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
     // 5. Create RC QPs for every active peer rail and exchange QP connection info
     NodeHandshake local_hs{};
     local_hs.rank = static_cast<uint32_t>(rank);
+    if (im->topo_mode == TOPO_RING_4) {
+        local_hs.ring_bands =
+            (parse_env_int("DSV41_RING_W2", 0) == 1 ? RING_W2 : 0u) |
+            (parse_env_int("DSV41_RING_WO", 0) == 1 ? RING_WO : 0u) |
+            (parse_env_int("DSV41_RING_VERIFY", 0) == 1 ? RING_VERIFY : 0u) |
+            (parse_env_int("DSV41_RING_OVERLAP", 0) == 1 ? RING_OVERLAP : 0u) |
+            (parse_env_int("DSV41_SP4", 0) == 1 ? RING_SP4 : 0u);
+    }
     for (int pi = 0; pi < im->num_peers && ok; ++pi) {
         PeerLink& pl = im->peers[pi];
         PeerConnBundle& bundle = local_hs.to_peer[pl.peer_rank];
         bundle.src_rank = static_cast<uint32_t>(rank);
         bundle.dst_rank = static_cast<uint32_t>(pl.peer_rank);
         bundle.num_rails = static_cast<uint32_t>(pl.num_rails);
+        bundle.ring_dual_min = im->dual_min;
 
         const uint64_t p0_base = (im->peer_in_host != nullptr)
             ? reinterpret_cast<uint64_t>(im->peer_p_buf(pi, 0, 0))
@@ -2268,10 +2776,82 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
         return false;
     }
 
+    const char* ep = std::getenv("DSV41_EP");
+    if (im->world_size == 4 && ep && std::strcmp(ep, "1") == 0)
+        local_hs.ring_bands |= RING_EP;
+    else if (local_hs.ring_bands & RING_SP4)
+        local_hs.ring_bands |= SP_TP_BF16;
+    local_hs.ring_bands |= MODEL_READY | RING_SP4_SHORT | SP_INDEX | SP_QUARTERS;
+    const char* math=std::getenv("DSV41_CHECKPOINT_MATH");
+    if (math && std::strcmp(math,"1")==0) local_hs.ring_bands |= SP_REFERENCE;
+    const char* project=std::getenv("DSV41_SP_PROJECT");
+    const char* pipeline=std::getenv("DSV41_SP_PIPELINE");
+    const char* split_moe=std::getenv("DSV41_SP_MOE_SPLIT");
+    if (split_moe && std::strcmp(split_moe,"1")==0) local_hs.ring_bands |= SP_MOE_SPLIT;
+    if (project && std::strcmp(project,"1")==0) local_hs.ring_bands |= SP_PROJECT;
+    if (!pipeline || std::strcmp(pipeline,"0")!=0) local_hs.ring_bands |= SP_PIPELINE;
     NodeHandshake all_hs[DSV41_MAX_WORLD]{};
     if (tcp_exchange_handshakes(im, &local_hs, all_hs) != 0) {
         shutdown();
         return false;
+    }
+
+    im->model_barrier = true;
+    int ep_ranks = 0;
+    for (int r = 0; r < im->world_size; ++r) {
+        if (!(all_hs[r].ring_bands & MODEL_READY)) im->model_barrier = false;
+        if (all_hs[r].ring_bands & RING_EP) ++ep_ranks;
+    }
+    if (ep_ranks && (ep_ranks != 4 || im->topo_mode != TOPO_RING_4)) {
+        fprintf(stderr, "[DSV41_RDMA] EP requires four matching TP4 ring ranks\n");
+        shutdown();
+        return false;
+    }
+    if (im->topo_mode == TOPO_RING_4) {
+        // All ranks inspect the same handshake matrix, including opposite
+        // peers. A partial rollout or a single-rail edge uses legacy scheduling.
+        uint32_t bands = RING_W2 | RING_WO | RING_VERIFY | RING_OVERLAP | RING_SP4 | RING_SP4_SHORT | SP_QUARTERS;
+        for (int r = 0; r < 4; ++r) {
+            bands &= all_hs[r].ring_bands;
+            for (const auto& link : all_hs[r].to_peer) {
+                if (!link.num_rails) continue;
+                if (link.num_rails != 2) bands = 0u;
+                if (!link.ring_dual_min) bands &= ~(RING_OVERLAP | RING_SP4);
+                // Peer parity-bank offsets depend on the slot size. Disagreeing
+                // dual thresholds also mean different receive completion counts.
+                if (link.num_rails > DSV41_MAX_RAILS ||
+                    (link.ring_dual_min && link.ring_dual_min != im->dual_min) ||
+                    link.rail[0].slot_stride != im->slot_bytes ||
+                    (link.num_rails == 2 && link.rail[1].slot_stride != im->slot_bytes)) {
+                    fprintf(stderr, "[DSV41_RDMA] incompatible TP4 ring parameters rank=%d\n", r);
+                    shutdown();
+                    return false;
+                }
+            }
+        }
+        if (bands & RING_SP4) {
+            for (int r = 1; r < 4; ++r) {
+                if ((all_hs[0].ring_bands ^ all_hs[r].ring_bands) &
+                    (SP_PROJECT | SP_PIPELINE | SP_REFERENCE | SP_TP_BF16 | SP_INDEX | SP_MOE_SPLIT)) {
+                    fprintf(stderr,"[DSV41_RDMA] SP project, pipeline, MoE split, checkpoint math, index or FFN wire format differs across ranks\n");
+                    shutdown();
+                    return false;
+                }
+            }
+        }
+        if (!(bands & RING_SP4)) bands &= ~RING_SP4_SHORT;
+        if (ep_ranks && !(bands & RING_SP4)) {
+            fprintf(stderr, "[DSV41_RDMA] EP requires a common dual-rail SP4 transport\n");
+            shutdown();
+            return false;
+        }
+        im->ring_bands = bands;
+        if (local_hs.ring_bands & RING_SP4)
+            fprintf(stderr, "[DSV41_RDMA] TP4 cyclic SP4=%d\n", int(bool(bands & RING_SP4)));
+        fprintf(stderr, "[DSV41_RDMA] TP4 ring overlap=%d\n", int(bool(bands & RING_OVERLAP)));
+        fprintf(stderr, "[DSV41_RDMA] TP4 ring verify=%d\n", int(bool(bands & RING_VERIFY)));
+        fprintf(stderr, "[DSV41_RDMA] TP4 ring prefill W2=%d WO=%d slot=%u dual_min=%u\n",
+                int(bool(bands & RING_W2)), int(bool(bands & RING_WO)), im->slot_bytes, im->dual_min);
     }
 
     for (int pi = 0; pi < im->num_peers && ok; ++pi) {
@@ -2375,6 +2955,36 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
     return true;
 }
 
+// QP readiness precedes model I/O. Never expose a new job to requests
+// while another rank is still loading weights or building CUDA graphs.
+bool Tp3RdmaComm::wait_model_ready() {
+    Impl* im = impl_;
+    if (!im) return false;
+    if (im->sim || !im->model_barrier) return true;
+    const uint64_t begin = mono_ns();
+    const bool ok = tcp_barrier_char(im, 'M', begin + 900ull * 1000000000ull) == 0;
+    fprintf(stderr, "[DSV41_RDMA] model barrier rank=%d wait_ms=%.2f status=%s\n",
+            im->rank, (mono_ns() - begin) * 1e-6, ok ? "ready" : "failed");
+    return ok;
+}
+
+bool Tp3RdmaComm::check_health() {
+    Impl* im = impl_;
+    if (!im) return false;
+    if (im->sim) return true;
+    // RX sequence progress unblocks the graph even on transport failure.
+    // Only the separate sticky flag certifies its outputs after stream sync.
+    if (__atomic_load_n(&im->meta_host->error_flag, __ATOMIC_ACQUIRE) == 0u) return true;
+    std::lock_guard<std::mutex> lk(im->ctrl_mu);
+    if (!im->stop.exchange(true, std::memory_order_relaxed)) {
+        fprintf(stderr, "[DSV41_RDMA] rank=%d transport failure, discarding results and retiring session\n", im->rank);
+        // Wake idle workers and block any future reset command. Keep mapped
+        // memory and verbs resources alive until normal shutdown joins the poller.
+        im->close_control_sockets();
+    }
+    return false;
+}
+
 void Tp3RdmaComm::shutdown() {
     if (impl_ == nullptr) {
         rank_ = 0;
@@ -2429,6 +3039,386 @@ static inline bool stream_is_not_capturing(cudaStream_t s) {
 }
 }
 
+// Eager SP4 and graph-safe canonical reduction both use the existing GPU
+// sequence counter. No host read of that counter, tensor or scratch allocation.
+bool Tp3RdmaComm::sp4() const {
+    return impl_ && !sim_ && impl_->topo_mode == TOPO_RING_4 && (impl_->ring_bands & RING_SP4);
+}
+
+size_t Tp3RdmaComm::saved_bytes() const {
+    return impl_ ? impl_->saved_bytes : 0;
+}
+
+bool Tp3RdmaComm::sp4_quarters() const {
+    return sp4() && (impl_->ring_bands & SP_QUARTERS);
+}
+
+namespace {
+
+// One compact cyclic shard per logical rank. A slice always starts on a group
+// of four, preserving owners for the odd final group and across cone skips.
+struct SpSlice {
+    uint32_t first, rows, depth, shard;
+};
+static inline SpSlice sp_slice(uint32_t first, uint32_t remaining, uint32_t bytes, uint32_t slot) {
+    const uint32_t groups = (slot / 4u & ~127u) / bytes;
+    const uint32_t rows = std::min(remaining, groups * 4u);
+    const uint32_t depth = (rows + 3u) / 4u;
+    return {first, rows, depth, (depth * bytes + 127u) & ~127u};
+}
+
+__device__ __forceinline__ uint8_t* sp_slot(uint8_t* base, uint32_t bytes, uint64_t seq, bool tx) {
+    unsigned slot = unsigned(seq) & (DSV41_SLOTS - 1);
+    // Direct verification/W2/WO always use TX slot zero. Keep it independent
+    // of any outstanding SP4 DMA, even on transition back to direct mode.
+    if (tx && !slot) slot = DSV41_SLOTS / 2;
+    return base + size_t(slot) * bytes;
+}
+__device__ __forceinline__ void sp_zero(uint8_t* p, uint32_t n) {
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) p[i] = 0;
+}
+// Only one thread per CTA touches the volatile host-mapped sequence.
+// All CTA threads participate before any row, rank or tail branch.
+__device__ __forceinline__ uint64_t sp_block_seq(const RingMeta* meta) {
+    __shared__ uint64_t block_seq;
+    if (threadIdx.x == 0) block_seq = meta->gpu_seq;
+    __syncthreads();
+    return block_seq;
+}
+__global__ void sp_pack_rs(const uint8_t* full, RingMeta* meta, uint8_t* tx, uint8_t* rx,
+                           uint32_t slot, SpSlice cut, uint32_t row_bytes, uint32_t rank, size_t pitch) {
+    // Limit mapped control reads to a small persistent grid. Each CTA
+    // iterates over rows with the rank and GPU-owned sequence in registers.
+    const uint64_t seq = sp_block_seq(meta) + 1;
+    for (unsigned row = blockIdx.x; row < 4u * cut.depth; row += gridDim.x) {
+        const uint32_t owner = row & 3u, j = row >> 2;
+        const bool remote = owner != rank;
+        // The private local contribution goes straight into the owner's otherwise
+        // unwritten RX segment. Only the other three segments travel over RoCE.
+        uint8_t* base = sp_slot(remote ? tx : rx, slot, seq, remote) + owner * cut.shard;
+        uint8_t* target = base + j * row_bytes;
+        if (row < cut.rows) {
+            dsv41_copy_to_mapped(target, full + size_t(cut.first + row) * pitch,
+                                 row_bytes, threadIdx.x, blockDim.x);
+        } else {
+            sp_zero(target, row_bytes);
+        }
+        const uint32_t used = cut.depth * row_bytes;
+        if (j + 1 == cut.depth) sp_zero(base + used, cut.shard - used);
+    }
+}
+
+__device__ __forceinline__ float sp_add(float a, float b) {
+    // Explicit RN without reassociation, including in a fast-math build.
+    float x;
+    asm("add.rn.f32 %0, %1, %2;" : "=f"(x) : "f"(a), "f"(b));
+    return x;
+}
+__device__ __forceinline__ float sp_sum(float a, float b, float c, float d) {
+    return sp_add(sp_add(sp_add(a, b), c), d);
+}
+template<bool FP32>
+__device__ __forceinline__ float sp_load(const uint8_t* p, unsigned i) {
+    if constexpr (FP32) return __ldcv(reinterpret_cast<const float*>(p) + i);
+    return __uint_as_float(uint32_t(__ldcv(reinterpret_cast<const uint16_t*>(p) + i)) << 16);
+}
+template<bool FP32>
+__global__ void sp_reduce(const RingMeta* meta, uint8_t* rx, uint32_t slot,
+                          uint32_t shard, __nv_bfloat16* out, unsigned count,
+                          const __nv_bfloat16* shared, unsigned cols, unsigned rank, unsigned ld_cols) {
+    const uint8_t* base = sp_slot(rx, slot, sp_block_seq(meta), false);
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        const float x = sp_sum(sp_load<FP32>(base, i), sp_load<FP32>(base + shard, i),
+                               sp_load<FP32>(base + 2u * shard, i), sp_load<FP32>(base + 3u * shard, i));
+        float y = x;
+        if constexpr (FP32) {
+            if (shared) {
+                const unsigned row = i / cols;
+                const size_t idx = i + size_t(3u * row + rank) * cols;
+                y = sp_add(x, __bfloat162float(shared[idx]));
+            }
+        }
+        const size_t dst = ld_cols == cols ? i : i + size_t(i / cols) * (ld_cols - cols);
+        out[dst] = __float2bfloat16_rn(y);
+    }
+}
+
+template<bool FP32>
+cudaError_t sp_scatter(RdmaCore* im, const void* full, __nv_bfloat16* local,
+                       int rows, int cols, cudaStream_t stream,
+                       const __nv_bfloat16* shared = nullptr, int ld_cols = 0) {
+    if (!rows) return cudaSuccess;
+    if (!ld_cols) ld_cols = cols;
+    if (ld_cols < cols) return cudaErrorInvalidValue;
+    if (shared && shared == local) return cudaErrorInvalidValue;
+    constexpr uint32_t elem = FP32 ? 4 : 2;
+    if (rows < 0 || rows > im->prefill_cap || cols <= 0 || !full || (!local && rows > im->rank) ||
+        uint64_t(cols) * elem > (im->slot_bytes / 4u & ~127u)) return cudaErrorInvalidValue;
+    const uint32_t bytes = uint32_t(cols) * elem;
+    for (int first = 0; first < rows; ) {
+        const SpSlice cut = sp_slice(first, rows - first, bytes, im->slot_bytes);
+        sp_pack_rs<<<std::min(48u, 4 * cut.depth), 256, 0, stream>>>(static_cast<const uint8_t*>(full),
+                im->meta_dev, im->tx_dev, im->rx_dev, im->slot_bytes, cut, bytes, im->rank, size_t(ld_cols) * elem);
+        dsv41_doorbell_wait_only_kernel<<<1, 32, 0, stream>>>(im->meta_dev,
+                FP32 ? OP_SP_RS_F32 : OP_SP_RS_BF16, cut.shard, 4 * cut.shard, 4 * cut.shard);
+        const uint32_t n = ((cut.rows + 3u - im->rank) / 4u) * uint32_t(cols);
+        if (n) {
+            const uint32_t blocks = std::min(48u, (n + 255u) / 256u);
+            sp_reduce<FP32><<<blocks, 256, 0, stream>>>(im->meta_dev, im->rx_dev,
+                    im->slot_bytes, cut.shard, local + size_t(first / 4) * ld_cols, n,
+                    shared ? shared + size_t(first) * cols : nullptr, cols, im->rank, ld_cols);
+        }
+        const auto e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+        first += cut.rows;
+    }
+    return cudaSuccess;
+}
+
+// Plane-major within each rank packet. With a 5120+160-byte input even an
+// odd sidecar width preserves vector alignment of every E4M3 and UE8M0 row.
+struct SpPlanes {
+    const uint8_t* local[3];
+    uint8_t* full[3];
+    uint32_t width[3];
+};
+template<bool Pack>
+__global__ void sp_gather_copy(SpPlanes p, SpSlice cut, const RingMeta* meta,
+                               uint8_t* tx, uint8_t* rx, uint32_t slot, uint32_t rank) {
+    const uint64_t seq = sp_block_seq(meta) + uint64_t(Pack);
+    for (unsigned idx = blockIdx.x; idx < (Pack ? cut.depth : cut.rows); idx += gridDim.x) {
+        const uint32_t owner = Pack ? rank : idx & 3u;
+        const uint32_t j = Pack ? idx : idx >> 2;
+        const uint32_t row = 4u * j + owner;
+        uint8_t* data = owner == rank ? sp_slot(tx, slot, seq, true)
+                                      : sp_slot(rx, slot, seq, false) + owner * cut.shard;
+        uint32_t offset = 0;
+        #pragma unroll
+        for (unsigned k = 0; k < 3; ++k) {
+            const uint32_t width = p.width[k];
+            if (!width) continue;
+            uint8_t* here = data + offset + j * width;
+            if constexpr (Pack) {
+                if (row < cut.rows) {
+                    const uint8_t* src = p.local[k] + size_t(cut.first / 4u + j) * width;
+                    dsv41_copy_to_mapped(here, src, width, threadIdx.x, blockDim.x);
+                } else sp_zero(here, width);
+            } else {
+                uint8_t* dst = p.full[k] + size_t(cut.first + row) * width;
+                dsv41_copy_from_mapped(dst, here, width, threadIdx.x, blockDim.x);
+            }
+            offset += width * cut.depth;
+        }
+        if (Pack && j + 1u == cut.depth) sp_zero(data + offset, cut.shard - offset);
+    }
+}
+
+cudaError_t sp_gather(RdmaCore* im, int rows, SpPlanes p, uint32_t op, cudaStream_t stream) {
+    if (!rows) return cudaSuccess;
+    if (rows < 0 || rows > im->prefill_cap) return cudaErrorInvalidValue;
+    uint64_t bytes = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (p.width[i] && (!p.full[i] || (!p.local[i] && rows > im->rank))) return cudaErrorInvalidValue;
+        bytes += p.width[i];
+    }
+    if (!bytes || bytes > (im->slot_bytes / 4u & ~127u)) return cudaErrorInvalidValue;
+    // In-place expansion is safe once the full input has been staged. With
+    // multiple slices pack the tail first to preserve all future local rows.
+    const uint32_t max_rows = 4u * ((im->slot_bytes / 4u & ~127u) / uint32_t(bytes));
+    for (int first = int((rows - 1) / max_rows * max_rows); first >= 0; first -= int(max_rows)) {
+        const SpSlice cut = sp_slice(first, rows - first, uint32_t(bytes), im->slot_bytes);
+        sp_gather_copy<true><<<std::min(48u, cut.depth), 128, 0, stream>>>(p, cut, im->meta_dev,
+                im->tx_dev, im->rx_dev, im->slot_bytes, im->rank);
+        dsv41_doorbell_wait_only_kernel<<<1, 32, 0, stream>>>(im->meta_dev, op,
+                cut.shard, cut.shard, 4 * cut.shard);
+        sp_gather_copy<false><<<std::min(48u, cut.rows), 128, 0, stream>>>(p, cut, im->meta_dev,
+                im->tx_dev, im->rx_dev, im->slot_bytes, im->rank);
+        const auto e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+} // anonymous namespace
+
+cudaError_t Tp3RdmaComm::reduce_scatter_bf16(const __nv_bfloat16* full, __nv_bfloat16* local,
+                                            int rows, int cols, cudaStream_t s, int ld_cols) {
+    if (!sp4()) return cudaErrorNotSupported;
+    return sp_scatter<false>(impl_, full, local, rows, cols, s, nullptr, ld_cols);
+}
+cudaError_t Tp3RdmaComm::reduce_scatter_f32(const float* full, __nv_bfloat16* local,
+                                           int rows, int cols, cudaStream_t s,
+                                           const __nv_bfloat16* shared) {
+    if (!sp4()) return cudaErrorNotSupported;
+    return sp_scatter<true>(impl_, full, local, rows, cols, s, shared);
+}
+cudaError_t Tp3RdmaComm::allgather_rows(const void* local, void* full, int rows, int row_bytes, cudaStream_t s) {
+    if (!sp4()) return cudaErrorNotSupported;
+    if (row_bytes <= 0) return cudaErrorInvalidValue;
+    SpPlanes p{{static_cast<const uint8_t*>(local)}, {static_cast<uint8_t*>(full)}, {uint32_t(row_bytes)}};
+    return sp_gather(impl_, rows, p, OP_SP_AG_ROWS, s);
+}
+cudaError_t Tp3RdmaComm::allgather_fp8(const void* local_q, const void* local_s, const void* local_side,
+        void* full_q, void* full_s, void* full_side, int rows, int side_bytes, cudaStream_t s) {
+    if (!sp4()) return cudaErrorNotSupported;
+    if (side_bytes < 0) return cudaErrorInvalidValue;
+    SpPlanes p{{static_cast<const uint8_t*>(local_q), static_cast<const uint8_t*>(local_s),
+                static_cast<const uint8_t*>(local_side)},
+               {static_cast<uint8_t*>(full_q), static_cast<uint8_t*>(full_s),
+                static_cast<uint8_t*>(full_side)},
+               {HIDDEN_DIM, HIDDEN_DIM / 32u, uint32_t(side_bytes)}};
+    return sp_gather(impl_, rows, p, OP_SP_AG_FP8, s);
+}
+
+// Tiny calls fit into a single CTA and one two-hop exchange. Use the same
+// FP32 sum and one BF16 rounding as SP4 ReduceScatter. Reading the local
+// contribution from the TX shard makes an in-place destination safe.
+namespace {
+__global__ void sp_f32_allreduce_tiny(const float* src, __nv_bfloat16* dst, uint32_t count,
+        RingMeta* meta, uint8_t* tx, uint8_t* rx, uint32_t slot_bytes, uint32_t rank,
+        const __nv_bfloat16* shared) {
+    __shared__ uint64_t shared_seq;
+    if (!threadIdx.x) {
+        const uint64_t seq = meta->gpu_seq + 1;
+        meta->gpu_seq = seq;
+        shared_seq = seq;
+    }
+    __syncthreads();
+    const uint64_t seq = shared_seq;
+    const unsigned slot = unsigned(seq) & (DSV41_SLOTS - 1);
+    uint8_t* mine = sp_slot(tx, slot_bytes, seq, true);
+    uint8_t* base = sp_slot(rx, slot_bytes, seq, false);
+    const uint32_t bytes = count * 4u, shard = (bytes + 127u) & ~127u;
+    dsv41_copy_to_mapped(mine, reinterpret_cast<const uint8_t*>(src), bytes, threadIdx.x, blockDim.x);
+    sp_zero(mine + bytes, shard - bytes);
+    dsv41_ring_doorbell_and_wait(meta, slot, seq, OP_SP_AG_ROWS, shard, shard, 4u * shard);
+    const uint8_t* r0 = rank == 0 ? mine : base;
+    const uint8_t* r1 = rank == 1 ? mine : base + shard;
+    const uint8_t* r2 = rank == 2 ? mine : base + 2 * shard;
+    const uint8_t* r3 = rank == 3 ? mine : base + 3 * shard;
+    for (unsigned i = threadIdx.x; i < count; i += blockDim.x) {
+        const float x = sp_sum(sp_load<true>(r0, i), sp_load<true>(r1, i),
+                               sp_load<true>(r2, i), sp_load<true>(r3, i));
+        dst[i] = __float2bfloat16_rn(shared ? sp_add(x, __bfloat162float(shared[i])) : x);
+    }
+}
+// One graph node owns both exchanges. Split the flat vector into four
+// contiguous quarters, so the owner can send its rounded BF16 results
+// straight from the reduction into the next registered transmit buffer.
+// Each shard is padded for both FP32 RS and half-width BF16 AG.
+__global__ void sp_f32_allreduce_short(const float* src, __nv_bfloat16* dst, uint32_t count,
+        RingMeta* meta, uint8_t* tx, uint8_t* rx, uint32_t slot_bytes, uint32_t rank,
+        const __nv_bfloat16* shared) {
+    __shared__ uint64_t shared_seq;
+    if (!threadIdx.x) {
+        const uint64_t seq = meta->gpu_seq + 1;
+        meta->gpu_seq = seq;
+        shared_seq = seq;
+    }
+    __syncthreads();
+    const uint64_t seq = shared_seq;
+    const unsigned slot = unsigned(seq) & (DSV41_SLOTS - 1);
+    const unsigned shard = (count + 255u) & ~255u; // bytes in one FP32 quarter
+    const unsigned stride = shard >> 2;
+    const unsigned first = stride * rank;
+    uint8_t* mine = sp_slot(tx, slot_bytes, seq, true);
+    uint8_t* base = sp_slot(rx, slot_bytes, seq, false);
+    dsv41_copy_to_mapped(mine, reinterpret_cast<const uint8_t*>(src), count*4, threadIdx.x, blockDim.x);
+    sp_zero(mine + count*4, 4u * (shard - count));
+    dsv41_ring_doorbell_and_wait(meta, slot, seq, OP_SP_RS_F32, shard, 4u * shard, 4u * shard);
+
+    const uint8_t* r0 = rank == 0 ? mine : base;
+    const uint8_t* r1 = (rank == 1 ? mine : base) + shard;
+    const uint8_t* r2 = (rank == 2 ? mine : base) + 2 * shard;
+    const uint8_t* r3 = (rank == 3 ? mine : base) + 3 * shard;
+    const uint64_t ag_seq = seq + 1;
+    const unsigned ag_slot = unsigned(ag_seq) & (DSV41_SLOTS - 1);
+    if (!threadIdx.x) meta->gpu_seq = ag_seq;
+    uint8_t* out = sp_slot(tx, slot_bytes, ag_seq, true);
+    const uint8_t* full = sp_slot(rx, slot_bytes, ag_seq, false);
+    for (unsigned i = threadIdx.x; i < stride; i += blockDim.x) {
+        float x = sp_sum(sp_load<true>(r0, i), sp_load<true>(r1, i),
+                         sp_load<true>(r2, i), sp_load<true>(r3, i));
+        if (shared && first + i < count) x = sp_add(x, __bfloat162float(shared[first + i]));
+        reinterpret_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16_rn(x);
+    }
+    const unsigned part = shard / 2;
+    dsv41_ring_doorbell_and_wait(meta, ag_slot, ag_seq, OP_SP_AG_ROWS, part, part, 4u * part);
+    #pragma unroll
+    for (unsigned k = 0; k < 4; ++k) {
+        const unsigned start = k * stride;
+        if (start < count) {
+            dsv41_copy_from_mapped(reinterpret_cast<uint8_t*>(dst + start),
+                k == rank ? out : full + k * part, 2u * min(stride, count - start),
+                threadIdx.x, blockDim.x);
+        }
+    }
+}
+} // anonymous namespace
+
+// Unlike allreduce_f32_to_bf16, keep every input bit on the wire. SP4
+// reduces on GPU at all widths. Large calls reuse dst for the intermediate.
+cudaError_t Tp3RdmaComm::allreduce_rank_f32(const float* src, __nv_bfloat16* dst,
+                                          int count, cudaStream_t s,
+                                          const __nv_bfloat16* shared) {
+    if (!count) return cudaSuccess;
+    if (!impl_ || count < 0 || !src || !dst || (shared && shared == dst)) return cudaErrorInvalidValue;
+    if (shared && !sp4()) return cudaErrorNotSupported;
+    if (sim_) return allreduce_f32_to_bf16(src, dst, count, s);
+    Impl* im = impl_;
+    if (sp4()) {
+        const bool fused = im->ring_bands & RING_SP4_SHORT;
+        for (int off = 0; off < count; ) {
+            const int left = count - off;
+            if (left <= (fused ? 2 : 4) * HIDDEN_DIM && uint32_t(left) <= im->slot_bytes / 16u) {
+                sp_f32_allreduce_tiny<<<1, 1024, 0, s>>>(src + off, dst + off, uint32_t(left),
+                        im->meta_dev, im->tx_dev, im->rx_dev, im->slot_bytes, im->rank,
+                        shared ? shared + off : nullptr);
+                return cudaGetLastError();
+            }
+            if (fused && left <= MAX_VERIFY_ROWS * HIDDEN_DIM && uint32_t(left) <= im->slot_bytes / 16u) {
+                sp_f32_allreduce_short<<<1, 1024, 0, s>>>(src + off, dst + off, uint32_t(left),
+                        im->meta_dev, im->tx_dev, im->rx_dev, im->slot_bytes, im->rank,
+                        shared ? shared + off : nullptr);
+                return cudaGetLastError();
+            }
+            // For short unaligned trees reframe as 256-column rows. Each
+            // 5120-wide token then gives exactly five rows to each rank.
+            const int cols = left >= 128 * HIDDEN_DIM ? HIDDEN_DIM : 256;
+            const int rows = std::min(left / cols, im->prefill_cap);
+            if (rows <= 0) return cudaErrorInvalidValue;
+            auto e = reduce_scatter_f32(src + off, dst + off, rows, cols, s,
+                                        shared ? shared + off : nullptr);
+            if (e != cudaSuccess) return e;
+            e = allgather_rows(dst + off, dst + off, rows, cols * 2, s);
+            if (e != cudaSuccess) return e;
+            off += rows * cols;
+        }
+        return cudaSuccess;
+    }
+    // Reserve room for the legacy owner's rounding of shard boundaries.
+    const uint32_t limit = (im->slot_bytes / 4u) & ~255u;
+    if (!limit) return cudaErrorInvalidValue;
+    for (uint32_t off = 0; off < uint32_t(count); ) {
+        const uint32_t n = std::min(limit, uint32_t(count) - off);
+        const uint32_t bytes = 4u * n;
+        if (bytes <= 32768u && static_cast<const void*>(src + off) != static_cast<void*>(dst + off)) {
+            dsv41_rdma_collective_kernel<<<1, 512, 0, s>>>(src + off, dst + off, im->meta_dev,
+                    im->tx_dev, im->rx_dev, im->slot_bytes, OP_F32_TO_BF16, n, bytes, n * 2u);
+        } else {
+            const uint32_t blocks = choose_stage_blocks(bytes);
+            dsv41_stage_tx_multi_kernel<<<blocks, 256, 0, s>>>(src + off, im->meta_dev, im->tx_dev,
+                    im->slot_bytes, bytes, 1u);
+            dsv41_doorbell_wait_only_kernel<<<1, 32, 0, s>>>(im->meta_dev, OP_F32_TO_BF16, n, bytes, n * 2u);
+            dsv41_stage_rx_multi_kernel<<<blocks, 256, 0, s>>>(dst + off, im->meta_dev, im->rx_dev,
+                    im->slot_bytes, n * 2u, 0u);
+        }
+        const auto e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+        off += n;
+    }
+    return cudaSuccess;
+}
+
 cudaError_t Tp3RdmaComm::allreduce_bf16(
     const __nv_bfloat16* src, __nv_bfloat16* dst, int count_elems, cudaStream_t s
 ) {
@@ -2445,10 +3435,11 @@ cudaError_t Tp3RdmaComm::allreduce_bf16(
     if (tx_bytes64 > im->slot_bytes) return cudaErrorInvalidValue;
     const uint32_t tx_bytes = static_cast<uint32_t>(tx_bytes64);
 
-    // 4-slice pipelined collective on TOPO_HUB_3 for >= 2 MiB eager prefill payloads
+    // Four to eight pipelined slices on TOPO_HUB_3 for >= 2 MiB eager prefill payloads
     if (im->topo_mode == TOPO_HUB_3 && tx_bytes >= (2u << 20) && stream_is_not_capturing(s)) {
-        constexpr int NS = 4;
-        uint32_t e_off[NS] = {}, e_cnt[NS] = {};
+        static_assert(DSV41_SLOTS >= 8);
+        const int NS = tx_bytes >= (20u << 20) ? 8 : 4;
+        uint32_t e_off[8] = {}, e_cnt[8] = {};
         const uint32_t ucnt = static_cast<uint32_t>(count_elems);
         const uint32_t base = ((ucnt / NS) + 255u) & ~255u;
         uint32_t cur = 0;
@@ -2512,6 +3503,228 @@ cudaError_t Tp3RdmaComm::allreduce_bf16(
     return cudaGetLastError();
 }
 
+__nv_bfloat16* Tp3RdmaComm::verify_tx(int rows) const {
+    if (rows <= 0 || rows > MAX_VERIFY_ROWS || !impl_ || sim_ ||
+        (impl_->topo_mode != TOPO_HUB_3 && (!(impl_->ring_bands & RING_VERIFY) || rows < 4)) ||
+        size_t(rows) * HIDDEN_DIM * 2 > impl_->slot_bytes)
+        return nullptr;
+    return reinterpret_cast<__nv_bfloat16*>(impl_->tx_dev);
+}
+
+cudaError_t Tp3RdmaComm::finish_verify(__nv_bfloat16* dst, int rows, cudaStream_t s) {
+    if (!dst || !verify_tx(rows)) return cudaErrorInvalidValue;
+    const uint32_t count = rows * HIDDEN_DIM, bytes = count * 2;
+    // One complete BF16 message, sequence and receive slot as in allreduce_bf16.
+    // A zero offset selects the base and starts an independent collective.
+    dsv41_doorbell_wait_only_kernel<<<1, 32, 0, s>>>(
+        impl_->meta_dev, OP_DIRECT_TX, count, bytes, bytes);
+    dsv41_stage_rx_multi_kernel<<<choose_stage_blocks(bytes), 256, 0, s>>>(
+        dst, impl_->meta_dev, impl_->rx_dev, impl_->slot_bytes, bytes, 0u);
+    return cudaGetLastError();
+}
+
+// Ordering is the same as allreduce_bf16. The previous collective has
+// completed before touching TX, all row ranges are disjoint, and finish_attn
+// drains every outstanding result before any later collective reuses TX.
+// Only the local source address changes. RX keeps the regular slots and
+// cache-volatile loads for CPU/NIC writes.
+bool Tp3RdmaComm::can_pipeline_attn(int rows) const {
+    return impl_ && !sim_ &&
+           (impl_->topo_mode == TOPO_HUB_3 || (impl_->ring_bands & RING_WO)) &&
+           rows >= 768 && rows <= impl_->prefill_cap &&
+           size_t((rows + 31) & ~31) * HIDDEN_DIM * sizeof(__nv_bfloat16) <= impl_->slot_bytes;
+}
+__nv_bfloat16* Tp3RdmaComm::attn_tx(int rows) const {
+    return can_pipeline_attn(rows) ? reinterpret_cast<__nv_bfloat16*>(impl_->tx_dev) : nullptr;
+}
+cudaError_t Tp3RdmaComm::submit_attn(int rows, int slice, cudaStream_t s) {
+    if (!can_pipeline_attn(rows) || slice < 0 || slice >= attn_slices(rows)) return cudaErrorInvalidValue;
+    const int start = attn_begin(rows, slice);
+    const uint32_t count = (attn_begin(rows, slice + 1) - start) * HIDDEN_DIM;
+    dsv41_doorbell_nowait_kernel<<<1, 1, 0, s>>>(
+        impl_->meta_dev, slice + 1, OP_DIRECT_TX, count, count * 2, count * 2, start * HIDDEN_DIM * 2);
+    return cudaGetLastError();
+}
+cudaError_t Tp3RdmaComm::finish_attn(__nv_bfloat16* dst, int rows, cudaStream_t s) {
+    if (!can_pipeline_attn(rows) || !dst) return cudaErrorInvalidValue;
+    static_assert(DSV41_SLOTS >= 8);
+    const int slices = attn_slices(rows);
+    for (int i = 0; i < slices; ++i) {
+        const int start = attn_begin(rows, i);
+        const uint32_t bytes = (attn_begin(rows, i + 1) - start) * HIDDEN_DIM * 2;
+        dsv41_wait_and_advance_seq_kernel<<<1, 1, 0, s>>>(impl_->meta_dev, i + 1, 0u);
+        dsv41_stage_rx_multi_kernel<<<choose_stage_blocks(bytes), 256, 0, s>>>(
+            dst + size_t(start) * HIDDEN_DIM, impl_->meta_dev, impl_->rx_dev, impl_->slot_bytes, bytes, i + 1);
+    }
+    dsv41_wait_and_advance_seq_kernel<<<1, 1, 0, s>>>(impl_->meta_dev, slices, slices);
+    return cudaGetLastError();
+}
+
+// Each rank submits four disjoint column ranges in order. They use the
+// existing BF16 wire format and four distinct RX slots on the hub or ring.
+namespace {
+constexpr int W2_COLS = HIDDEN_DIM / 4;
+static_assert(W2_COLS == 1280 && DSV41_SLOTS >= 4);
+__device__ __forceinline__ uint2 pack_w2_bf16(float4 a) {
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(a.x, a.y);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(a.z, a.w);
+    return make_uint2(__bfloat16_as_ushort(lo.x) | (unsigned(__bfloat16_as_ushort(lo.y)) << 16),
+                      __bfloat16_as_ushort(hi.x) | (unsigned(__bfloat16_as_ushort(hi.y)) << 16));
+}
+
+// Each slice is [rows, 1280] in TX. Preserve reduce_w2_slots' FP32
+// addition order and stage_w2_columns' single final rounding to BF16.
+template<int WIDTH, int FIXED_K, bool DISCARD = false>
+__global__ void gather_w2_to_tx(const float4* __restrict__ pairs,
+                                const float4* __restrict__ shared,
+                                uint2* __restrict__ tx, int rows, int topk, int base) {
+    constexpr int vecs = WIDTH / 4;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * vecs) return;
+    const int row = i / vecs, col = i % vecs;
+    const int k_count = FIXED_K ? FIXED_K : topk;
+    float4 sum = shared[row * (HIDDEN_DIM / 4) + base / 4 + col];
+    #pragma unroll
+    for (int k = 0; k < TOPK_EXPERTS; ++k) {
+        if (k >= k_count) break;
+        const float4 v = pairs[(row * k_count + k) * vecs + col];
+        sum.x = __fadd_rn(sum.x, v.x);
+        sum.y = __fadd_rn(sum.y, v.y);
+        sum.z = __fadd_rn(sum.z, v.z);
+        sum.w = __fadd_rn(sum.w, v.w);
+    }
+    tx[row * (W2_COLS / 4) + col] = pack_w2_bf16(sum);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (DISCARD) {
+        // Every warp covers a full set of four aligned 128-byte lines
+        // per expert. Wait for every read before retiring the scratch.
+        static_assert(WIDTH % 128 == 0 && FIXED_K == TOPK_EXPERTS);
+        __syncwarp();
+        if ((threadIdx.x & 7) == 0) {
+            #pragma unroll
+            for (int k = 0; k < FIXED_K; ++k)
+                asm volatile("discard.global.L2 [%0], 128;" ::
+                    "l"(pairs + (row * FIXED_K + k) * vecs + col) : "memory");
+        }
+    }
+#endif
+}
+
+__global__ void stage_w2_columns(const float4* src, const RingMeta* ring, uint8_t* tx_base, uint32_t stride,
+                                 int rows, int slice) {
+    const unsigned slot = (ring->gpu_seq + slice + 1) & (DSV41_SLOTS - 1);
+    auto dst = reinterpret_cast<uint2*>(tx_base + size_t(slot) * stride);
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < rows * (W2_COLS / 4);
+         j += blockDim.x * gridDim.x) {
+        const int row = j / (W2_COLS / 4);
+        const int col = j % (W2_COLS / 4);
+        const float4 a = src[row * (HIDDEN_DIM / 4) + slice * (W2_COLS / 4) + col];
+        dst[j] = pack_w2_bf16(a);
+    }
+}
+
+__global__ void gather_w2_columns(uint4* dst, const RingMeta* ring, const uint8_t* rx_base, uint32_t stride,
+                                  int rows, int slice) {
+    const unsigned slot = (ring->gpu_seq + slice + 1) & (DSV41_SLOTS - 1);
+    auto src = reinterpret_cast<const uint4*>(rx_base + size_t(slot) * stride);
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < rows * (W2_COLS / 8);
+         j += blockDim.x * gridDim.x) {
+        const int row = j / (W2_COLS / 8);
+        const int col = j % (W2_COLS / 8);
+        dst[row * (HIDDEN_DIM / 8) + slice * (W2_COLS / 8) + col] = src[j];
+    }
+}
+} // namespace
+
+__nv_bfloat16* Tp3RdmaComm::w2_tx(int rows) const {
+    return direct_w2_ && can_pipeline_w2(rows) ? reinterpret_cast<__nv_bfloat16*>(impl_->tx_dev) : nullptr;
+}
+
+cudaError_t Tp3RdmaComm::publish_w2(int rows, int slice, cudaStream_t s) {
+    if (!w2_tx(rows) || slice < 0 || slice >= 4) return cudaErrorInvalidValue;
+    const uint32_t count = rows * W2_COLS, bytes = count * 2;
+    dsv41_doorbell_nowait_kernel<<<1, 1, 0, s>>>(
+        impl_->meta_dev, slice + 1, OP_DIRECT_TX, count, bytes, bytes, slice * bytes);
+    return cudaGetLastError();
+}
+
+bool Tp3RdmaComm::can_pipeline_w2(int rows) const {
+    return impl_ && !sim_ &&
+           (impl_->topo_mode == TOPO_HUB_3 || (impl_->ring_bands & RING_W2)) &&
+           rows >= 768 && rows <= impl_->prefill_cap &&
+           size_t(rows) * HIDDEN_DIM * 2 <= impl_->slot_bytes;
+}
+// The step command carries the same chunk length to all peers. Do not
+// change the protocol while a doorbell from the previous chunk is live.
+void Tp3RdmaComm::set_prefill_rows(int rows) {
+    if (impl_ && (impl_->ring_bands & RING_OVERLAP))
+        impl_->overlap_chunk.store(rows >= 12288, std::memory_order_release);
+}
+void Tp3RdmaComm::set_direct_w2(bool enable) {
+    // The optional diagnostic dumps require the legacy FP32 partial.
+    const char* trace = std::getenv("DSV41_DEBUG_TRACE");
+    direct_w2_ = enable && !(trace && *trace == '1');
+}
+
+cudaError_t Tp3RdmaComm::gather_w2(const float* pairs, const float* shared, int rows, int topk,
+                                    int columns, int column_base, cudaStream_t s) {
+    if (!direct_w2_ || !can_pipeline_w2(rows) || !pairs || !shared ||
+        topk < 1 || topk > TOPK_EXPERTS || columns <= 0 || columns > W2_COLS ||
+        column_base < 0 || column_base > HIDDEN_DIM - columns || column_base % columns)
+        return cudaErrorInvalidValue;
+    const int slice = column_base / W2_COLS;
+    const uint32_t count = rows * W2_COLS, bytes = count * 2;
+    // Reuse the mapped attention TX buffer after its collective has drained.
+    // Two different quarters have disjoint addresses, even when in flight.
+    auto* tx = reinterpret_cast<uint2*>(impl_->tx_dev + size_t(slice) * bytes)
+               + (column_base % W2_COLS) / 4;
+    auto launch = [&](auto tag) {
+        constexpr int width = decltype(tag)::value;
+        static_assert(W2_COLS % width == 0 && width % 4 == 0);
+        const int blocks = (rows * (width / 4) + 255) / 256;
+        const auto* v = reinterpret_cast<const float4*>(pairs);
+        const auto* x = reinterpret_cast<const float4*>(shared);
+        if (topk != TOPK_EXPERTS)
+            gather_w2_to_tx<width, 0><<<blocks, 256, 0, s>>>(v, x, tx, rows, topk, column_base);
+        else if (discard_w2_ && (reinterpret_cast<uintptr_t>(pairs) & 127u) == 0)
+            gather_w2_to_tx<width, TOPK_EXPERTS, true><<<blocks, 256, 0, s>>>(v, x, tx, rows, topk, column_base);
+        else
+            gather_w2_to_tx<width, TOPK_EXPERTS><<<blocks, 256, 0, s>>>(v, x, tx, rows, topk, column_base);
+    };
+    switch (columns) {
+        case 128: launch(std::integral_constant<int, 128>{}); break;
+        case 256: launch(std::integral_constant<int, 256>{}); break;
+        case W2_COLS: launch(std::integral_constant<int, W2_COLS>{}); break;
+        default: return cudaErrorInvalidValue;
+    }
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess || (column_base + columns) % W2_COLS) return e;
+    return publish_w2(rows, slice, s);
+}
+
+cudaError_t Tp3RdmaComm::submit_w2(const float* src, int rows, int slice, cudaStream_t s) {
+    if (!can_pipeline_w2(rows) || !src || slice < 0 || slice >= 4) return cudaErrorInvalidValue;
+    const uint32_t count = rows * W2_COLS, bytes = count * 2;
+    Impl* im = impl_;
+    stage_w2_columns<<<choose_stage_blocks(bytes), 256, 0, s>>>(
+        reinterpret_cast<const float4*>(src), im->meta_dev, im->tx_dev, im->slot_bytes, rows, slice);
+    dsv41_doorbell_nowait_kernel<<<1, 1, 0, s>>>(im->meta_dev, slice + 1, OP_BF16_AR, count, bytes, bytes,
+                                                 slice * bytes);
+    return cudaGetLastError();
+}
+cudaError_t Tp3RdmaComm::finish_w2(__nv_bfloat16* dst, int rows, cudaStream_t s) {
+    if (!can_pipeline_w2(rows) || !dst) return cudaErrorInvalidValue;
+    Impl* im = impl_;
+    const uint32_t blocks = choose_stage_blocks(rows * W2_COLS * 2);
+    for (int i = 0; i < 4; i++) {
+        dsv41_wait_and_advance_seq_kernel<<<1, 1, 0, s>>>(im->meta_dev, i + 1, 0u);
+        gather_w2_columns<<<blocks, 256, 0, s>>>(reinterpret_cast<uint4*>(dst), im->meta_dev, im->rx_dev,
+                                                 im->slot_bytes, rows, i);
+    }
+    dsv41_wait_and_advance_seq_kernel<<<1, 1, 0, s>>>(im->meta_dev, 4u, 4u);
+    return cudaGetLastError();
+}
+
 cudaError_t Tp3RdmaComm::allreduce_f32_to_bf16(
     const float* src, __nv_bfloat16* dst, int count_elems, cudaStream_t s
 ) {
@@ -2529,8 +3742,9 @@ cudaError_t Tp3RdmaComm::allreduce_f32_to_bf16(
     const uint32_t wire_bytes = static_cast<uint32_t>(wire_bytes64);
 
     if (im->topo_mode == TOPO_HUB_3 && wire_bytes >= (2u << 20) && stream_is_not_capturing(s)) {
-        constexpr int NS = 4;
-        uint32_t e_off[NS] = {}, e_cnt[NS] = {};
+        static_assert(DSV41_SLOTS >= 8);
+        const int NS = wire_bytes >= (20u << 20) ? 8 : 4;
+        uint32_t e_off[8] = {}, e_cnt[8] = {};
         const uint32_t ucnt = static_cast<uint32_t>(count_elems);
         const uint32_t base = ((ucnt / NS) + 255u) & ~255u;
         uint32_t cur = 0;
@@ -2646,22 +3860,60 @@ bool Tp3RdmaComm::broadcast_cmd(StepControlCmd* cmd) {
     if (sim_) return true;
     std::lock_guard<std::mutex> lk(im->ctrl_mu);
     CtrlMsgHeader hdr{1u, static_cast<uint32_t>(sizeof(StepControlCmd))};
-    if (rank_ == 0) {
-        for (int r = 1; r < im->world_size; ++r) {
-            int fd = im->worker_fds[r];
-            if (fd < 0) return false;
-            if (tcp_send_all(fd, &hdr, sizeof(hdr)) != 0 ||
-                tcp_send_all(fd, cmd, sizeof(StepControlCmd)) != 0) return false;
-        }
-        return true;
-    } else {
-        if (im->ctrl_fd < 0) return false;
-        CtrlMsgHeader rh{};
-        if (tcp_recv_all(im->ctrl_fd, &rh, sizeof(rh)) != 0) return false;
-        if (rh.type != 1u || rh.nbytes != static_cast<uint32_t>(sizeof(StepControlCmd))) return false;
+    if (rank_ == 0) return send_ctrl_frame(im, hdr, cmd);
+    if (im->ctrl_fd < 0) return false;
+    CtrlMsgHeader rh{};
+    if (tcp_recv_all(im->ctrl_fd, &rh, sizeof(rh)) != 0) return false;
+    if (rh.type != 1u || rh.nbytes != static_cast<uint32_t>(sizeof(StepControlCmd))) return false;
+    if (tcp_recv_all(im->ctrl_fd, cmd, sizeof(StepControlCmd)) != 0) return false;
+    return true;
+}
+
+// Wave 30: Rank-0 -> Ranks 1..3 lockstep BatchStepCmd (ctrl type 5).
+bool Tp3RdmaComm::broadcast_batch_cmd(batch::BatchStepCmd* cmd) {
+    if (impl_ == nullptr || cmd == nullptr) return false;
+    Impl* im = impl_;
+    if (sim_) return true;
+    std::lock_guard<std::mutex> lk(im->ctrl_mu);
+    CtrlMsgHeader hdr{5u, static_cast<uint32_t>(sizeof(batch::BatchStepCmd))};
+    if (rank_ == 0) return send_ctrl_frame(im, hdr, cmd);
+    if (im->ctrl_fd < 0) return false;
+    CtrlMsgHeader rh{};
+    if (tcp_recv_all(im->ctrl_fd, &rh, sizeof(rh)) != 0) return false;
+    if (rh.type != 5u || rh.nbytes != static_cast<uint32_t>(sizeof(batch::BatchStepCmd)))
+        return false;
+    return tcp_recv_all(im->ctrl_fd, cmd, sizeof(batch::BatchStepCmd)) == 0;
+}
+
+// Worker-side typed control receive: intermixes legacy StepControlCmd (type 1)
+// and Wave 30 BatchStepCmd (type 5) on the same ordered TCP stream.
+bool Tp3RdmaComm::recv_ctrl(StepControlCmd* cmd, batch::BatchStepCmd* bcmd, int* kind) {
+    if (impl_ == nullptr || cmd == nullptr || bcmd == nullptr || kind == nullptr) return false;
+    Impl* im = impl_;
+    *kind = 0;
+    if (sim_) { *kind = 1; return true; }
+    if (rank_ == 0) return false;
+    static thread_local bool checked_cpu = false;
+    if (!checked_cpu) {
+        checked_cpu = true;
+        if (im->world_size == 4 && parse_env_int("DSV41_W52_CTRL_FAST", 0) == 1)
+            prefer_fast_worker_cpus(im->poller_cpu);
+    }
+    std::lock_guard<std::mutex> lk(im->ctrl_mu);
+    if (im->ctrl_fd < 0) return false;
+    CtrlMsgHeader rh{};
+    if (tcp_recv_all(im->ctrl_fd, &rh, sizeof(rh)) != 0) return false;
+    if (rh.type == 1u && rh.nbytes == static_cast<uint32_t>(sizeof(StepControlCmd))) {
         if (tcp_recv_all(im->ctrl_fd, cmd, sizeof(StepControlCmd)) != 0) return false;
+        *kind = 1;
         return true;
     }
+    if (rh.type == 5u && rh.nbytes == static_cast<uint32_t>(sizeof(batch::BatchStepCmd))) {
+        if (tcp_recv_all(im->ctrl_fd, bcmd, sizeof(batch::BatchStepCmd)) != 0) return false;
+        *kind = 2;
+        return true;
+    }
+    return false;
 }
 
 bool Tp3RdmaComm::broadcast_prefill_tokens(int32_t* tokens, int count) {
@@ -2686,6 +3938,52 @@ bool Tp3RdmaComm::broadcast_prefill_tokens(int32_t* tokens, int count) {
         if (tcp_recv_all(im->ctrl_fd, &rh, sizeof(rh)) != 0) return false;
         if (rh.type != 2u || rh.nbytes != nbytes) return false;
         if (nbytes > 0 && tcp_recv_all(im->ctrl_fd, tokens, nbytes) != 0) return false;
+        return true;
+    }
+}
+
+
+bool Tp3RdmaComm::broadcast_prefetch_tokens(const int32_t* tokens, int start, int count,
+                                            int32_t* recv, int recv_cap,
+                                            int* out_start, int* out_count) {
+    if (impl_ == nullptr) return false;
+    if (out_start) *out_start = 0;
+    if (out_count) *out_count = 0;
+    if (count < 0 || (count > 0 && tokens == nullptr)) return false;
+    Impl* im = impl_;
+    if (sim_) return true;
+    std::lock_guard<std::mutex> lk(im->ctrl_mu);
+    struct Meta { int32_t start, count; };
+    const uint32_t nbytes = static_cast<uint32_t>(sizeof(Meta)) +
+                            static_cast<uint32_t>(count) * 4u;
+    CtrlMsgHeader hdr{3u, nbytes};
+    if (rank_ == 0) {
+        Meta meta{start, count};
+        for (int r = 1; r < im->world_size; ++r) {
+            int fd = im->worker_fds[r];
+            if (fd < 0) return false;
+            if (tcp_send_all(fd, &hdr, sizeof(hdr)) != 0 ||
+                tcp_send_all(fd, &meta, sizeof(meta)) != 0) return false;
+            if (count > 0 && tcp_send_all(fd, tokens,
+                                          static_cast<uint32_t>(count) * 4u) != 0) return false;
+        }
+        if (out_start) *out_start = start;
+        if (out_count) *out_count = count;
+        return true;
+    } else {
+        if (im->ctrl_fd < 0) return false;
+        CtrlMsgHeader rh{};
+        if (tcp_recv_all(im->ctrl_fd, &rh, sizeof(rh)) != 0) return false;
+        if (rh.type != 3u || rh.nbytes < sizeof(Meta)) return false;
+        Meta meta{};
+        if (tcp_recv_all(im->ctrl_fd, &meta, sizeof(meta)) != 0) return false;
+        if (meta.count < 0 || meta.count > recv_cap ||
+            rh.nbytes != static_cast<uint32_t>(sizeof(Meta)) + static_cast<uint32_t>(meta.count) * 4u ||
+            (meta.count > 0 && recv == nullptr)) return false;
+        if (meta.count > 0 && tcp_recv_all(im->ctrl_fd, recv,
+                                           static_cast<uint32_t>(meta.count) * 4u) != 0) return false;
+        if (out_start) *out_start = meta.start;
+        if (out_count) *out_count = meta.count;
         return true;
     }
 }

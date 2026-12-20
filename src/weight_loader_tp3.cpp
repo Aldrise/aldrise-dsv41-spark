@@ -24,6 +24,8 @@ static inline uint32_t __byte_perm(uint32_t x, uint32_t y, uint32_t s) {
 #endif
 
 #include "dsv41_aldrise.cuh"
+#include "v2_packed_cache.h"
+#include "v2_mtp_overlay.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -402,13 +404,42 @@ struct LtJob {
     int cols = 0;
 };
 
+struct Mxfp4Job {
+    const uint8_t* fp8 = nullptr;
+    const uint8_t* sc = nullptr;
+    uint8_t* packed = nullptr;
+    uint8_t* mxs = nullptr;
+    int rows = 0;
+    int cols = 0;
+};
+struct Mxfp4Bf16Job {
+    const __nv_bfloat16* src = nullptr;
+    uint8_t* packed = nullptr;
+    uint8_t* mxs = nullptr;
+    int rows = 0;
+    int cols = 0;
+};
+
+struct VirtualTask {
+    uint8_t* dst = nullptr;
+    const uint8_t* src = nullptr;
+    uint64_t src_off = 0;
+    uint32_t src_stride = 0;
+    uint32_t row_bytes = 0;
+    uint32_t rows = 0;
+    uint64_t nbytes = 0;
+    bool strided = false;
+};
+
 struct LoadCtx {
     bool dry = true;
+    bool layout_only = false;
     bool ok = true;
     std::string err;
     int rank = 0;
     int num_layers = 0;
     bool load_mtp = true;
+    bool expert_parallel = false;
     const std::string* model_dir = nullptr;
     const IndexData* idx = nullptr;
     ResidentModelWeights* w = nullptr;
@@ -422,6 +453,13 @@ struct LoadCtx {
     int tp_size = 3;
     size_t slab_bytes = 0;
     double min_free_gib = 10.0;
+    // W10-A: drafter-only MXFP4 conversion (MTP layers 40..42 + Markov head).
+    bool draft_fp4 = false;
+    std::vector<Mxfp4Job> mx_jobs;
+    std::vector<Mxfp4Bf16Job> mx_bf16_jobs;
+    // Wave 29: in-memory converted overlay tensors (e.g. BF16 -> FP8 block-32).
+    std::unordered_map<std::string, std::vector<uint8_t>> virt;
+    std::vector<VirtualTask> vtasks;
 };
 
 static void set_ctx_error(LoadCtx& c, const std::string& msg) {
@@ -438,6 +476,12 @@ static void set_worker_error(LoadCtx& c, const std::string& msg) {
     c.failed.store(true);
 }
 
+static std::string shard_full_path(const LoadCtx& c, int sid) {
+    const std::string& f = c.idx->shard_files[size_t(sid)];
+    if (!f.empty() && f[0] == '/') return f;
+    return *c.model_dir + "/" + f;
+}
+
 static const TensorInfo* get_tensor(LoadCtx& c, const std::string& name) {
     if (c.dry) return nullptr;
     if (!c.ok) return nullptr;
@@ -452,7 +496,7 @@ static const TensorInfo* get_tensor(LoadCtx& c, const std::string& name) {
         return nullptr;
     }
     if (!c.headers[sid]) {
-        std::string path = *c.model_dir + "/" + c.idx->shard_files[sid];
+        std::string path = shard_full_path(c, sid);
         auto hdr = std::unique_ptr<ShardHeader>(new ShardHeader());
         if (!parse_shard_header_file(path, sid, *hdr)) {
             set_ctx_error(c, "failed parsing safetensors header: " + path);
@@ -475,7 +519,7 @@ static const uint64_t kMaxTaskBytes = 4ull << 20; // 4 MiB per linear/strided ta
 
 static void emit_linear_task(LoadCtx& c, const TensorInfo& ti, uint8_t* dst,
                              uint64_t src_rel, uint64_t nbytes) {
-    if (c.dry) return;
+    if (c.dry || c.layout_only) return;
     uint64_t done = 0;
     while (done < nbytes) {
         uint64_t chunk = std::min<uint64_t>(kMaxTaskBytes, nbytes - done);
@@ -494,7 +538,7 @@ static void emit_linear_task(LoadCtx& c, const TensorInfo& ti, uint8_t* dst,
 static void emit_strided_task(LoadCtx& c, const TensorInfo& ti, uint8_t* dst,
                               uint64_t src_rel, uint32_t src_stride,
                               uint32_t row_bytes, uint32_t rows) {
-    if (c.dry) return;
+    if (c.dry || c.layout_only) return;
     if (row_bytes == 0 || rows == 0) return;
     uint32_t max_rows = (uint32_t)(kMaxTaskBytes / row_bytes);
     if (max_rows < 1) max_rows = 1;
@@ -517,7 +561,19 @@ static void emit_strided_task(LoadCtx& c, const TensorInfo& ti, uint8_t* dst,
 
 static bool copy_full_tensor(LoadCtx& c, const std::string& name, uint8_t* dst,
                              uint64_t expected_bytes) {
-    if (c.dry) return true;
+    if (c.dry || c.layout_only) return true;
+    if (auto vit = c.virt.find(name); vit != c.virt.end()) {
+        if (vit->second.size() != expected_bytes) {
+            set_ctx_error(c, "virtual shape/size mismatch for " + name);
+            return false;
+        }
+        VirtualTask vt;
+        vt.dst = dst;
+        vt.src = vit->second.data();
+        vt.nbytes = expected_bytes;
+        c.vtasks.push_back(vt);
+        return true;
+    }
     const TensorInfo* ti = get_tensor(c, name);
     if (!ti) return false;
     if (ti->nbytes != expected_bytes) {
@@ -533,7 +589,20 @@ static bool copy_full_tensor(LoadCtx& c, const std::string& name, uint8_t* dst,
 static bool copy_linear_slice(LoadCtx& c, const std::string& name,
                               uint64_t expected_total, uint64_t src_rel,
                               uint64_t nbytes, uint8_t* dst) {
-    if (c.dry) return true;
+    if (c.dry || c.layout_only) return true;
+    if (auto vit = c.virt.find(name); vit != c.virt.end()) {
+        if (vit->second.size() != expected_total || src_rel + nbytes > expected_total) {
+            set_ctx_error(c, "virtual linear slice mismatch for " + name);
+            return false;
+        }
+        VirtualTask vt;
+        vt.dst = dst;
+        vt.src = vit->second.data();
+        vt.src_off = src_rel;
+        vt.nbytes = nbytes;
+        c.vtasks.push_back(vt);
+        return true;
+    }
     const TensorInfo* ti = get_tensor(c, name);
     if (!ti) return false;
     if (ti->nbytes != expected_total || src_rel + nbytes > expected_total) {
@@ -548,7 +617,26 @@ static bool copy_strided_slice(LoadCtx& c, const std::string& name,
                                uint64_t expected_total, uint64_t src_rel,
                                uint32_t src_stride, uint32_t row_bytes,
                                uint32_t rows, uint8_t* dst) {
-    if (c.dry) return true;
+    if (c.dry || c.layout_only) return true;
+    if (auto vit = c.virt.find(name); vit != c.virt.end()) {
+        const uint64_t max_end = uint64_t(src_rel) +
+            uint64_t(rows ? rows - 1 : 0) * uint64_t(src_stride) + uint64_t(row_bytes);
+        if (vit->second.size() != expected_total || rows == 0 || row_bytes == 0 ||
+            max_end > expected_total) {
+            set_ctx_error(c, "virtual strided slice mismatch for " + name);
+            return false;
+        }
+        VirtualTask vt;
+        vt.dst = dst;
+        vt.src = vit->second.data();
+        vt.src_off = src_rel;
+        vt.src_stride = src_stride;
+        vt.row_bytes = row_bytes;
+        vt.rows = rows;
+        vt.strided = true;
+        c.vtasks.push_back(vt);
+        return true;
+    }
     const TensorInfo* ti = get_tensor(c, name);
     if (!ti) return false;
     uint64_t max_end = src_rel + (uint64_t)(rows - 1) * src_stride + row_bytes;
@@ -556,7 +644,10 @@ static bool copy_strided_slice(LoadCtx& c, const std::string& name,
         set_ctx_error(c, "strided slice mismatch for " + name);
         return false;
     }
-    emit_strided_task(c, *ti, dst, src_rel, src_stride, row_bytes, rows);
+    if (src_stride == row_bytes)
+        emit_linear_task(c, *ti, dst, src_rel, uint64_t(rows) * row_bytes);
+    else
+        emit_strided_task(c, *ti, dst, src_rel, src_stride, row_bytes, rows);
     return true;
 }
 
@@ -817,11 +908,44 @@ static Fp8Block32Mat alloc_fp8_mat(LoadCtx& c, int rows, int cols) {
     return m;
 }
 
+// W10-A: allocate drafter-only MXFP4 buffers alongside the FP8 source and
+// record a post-load conversion job. Only called for MTP layers >= NUM_LAYERS.
+static Mxfp4Block32Mat alloc_mxfp4_from_fp8(LoadCtx& c, int rows, int cols,
+                                            const Fp8Block32Mat& src) {
+    Mxfp4Block32Mat m;
+    m.rows = rows;
+    m.cols = cols;
+    const size_t wbytes = (size_t)rows * (size_t)(cols / 2);
+    const size_t sbytes = (size_t)rows * (size_t)(cols / 32);
+    uint8_t* pk = c.arena.alloc<uint8_t>(wbytes, 256);
+    uint8_t* mx = c.arena.alloc<uint8_t>(sbytes, 256);
+    if (!c.dry) {
+        if (!pk || !mx) {
+            set_ctx_error(c, "arena overflow allocating mxp4 mat");
+            return m;
+        }
+        m.weight = pk;
+        m.scale = mx;
+        if (!src.weight || !src.scale) {
+            set_ctx_error(c, "missing FP8 source for mxp4 mat");
+            return m;
+        }
+        c.mx_jobs.push_back(Mxfp4Job{src.weight, src.scale, pk, mx, rows, cols});
+    }
+    return m;
+}
+
 static bool load_layer(LoadCtx& c, int layer_idx, const std::string& pfx,
                        int num_experts, int topk) {
     const int rank = c.rank;
     const int tp_size = c.tp_size;
-    const int moe_inter_tp = tp_moe_inter(tp_size);
+    // The draft network keeps its ordinary TP shard. For target EP every
+    // rank owns a contiguous expert range and one replicated shared expert.
+    const bool ep = c.expert_parallel && layer_idx < NUM_LAYERS;
+    const int moe_rank = ep ? 0 : rank;
+    const int moe_inter_tp = ep ? MOE_INTER_DIM : tp_moe_inter(tp_size);
+    static_assert(NUM_ROUTED_EXPERTS % 4 == 0);
+    const int local_experts = ep ? num_experts / tp_size : num_experts;
     const int groups_start = tp_o_groups_start(rank, tp_size);
     const int groups_count = tp_o_groups_count(rank, tp_size);
     const int heads_start = tp_heads_start(rank, tp_size);
@@ -865,11 +989,23 @@ static bool load_layer(LoadCtx& c, int layer_idx, const std::string& pfx,
     L.mhc.hc_ffn_scale = hc_ffn_scale;
 
     // --- Attention ---
-    float* attn_sink = c.arena.alloc<float>(heads_count, 256);
-    if (!copy_linear_slice(c, pfx + "attn.attn_sink", 64ull * 4,
-                           (uint64_t)heads_start * 4,
-                           (uint64_t)heads_count * 4, (uint8_t*)attn_sink)) return false;
-    L.attn.attn_sink = attn_sink;
+    const bool v2_full_heads = (tp_size == 4) && (layer_idx < NUM_LAYERS);
+    float* attn_sink_full = nullptr;
+    float* attn_sink = nullptr;
+    if (v2_full_heads) {
+        attn_sink_full = c.arena.alloc<float>(NUM_HEADS, 256);
+        if (!copy_full_tensor(c, pfx + "attn.attn_sink", (uint8_t*)attn_sink_full,
+                              (uint64_t)NUM_HEADS * 4)) return false;
+        attn_sink = attn_sink_full ? attn_sink_full + heads_start : nullptr;
+        L.attn.attn_sink_full = attn_sink_full;
+        L.attn.attn_sink = attn_sink;
+    } else {
+        attn_sink = c.arena.alloc<float>(heads_count, 256);
+        if (!copy_linear_slice(c, pfx + "attn.attn_sink", 64ull * 4,
+                               (uint64_t)heads_start * 4,
+                               (uint64_t)heads_count * 4, (uint8_t*)attn_sink)) return false;
+        L.attn.attn_sink = attn_sink;
+    }
 
     // Fused [wq_a (1280); wkv (512)] -> [1792, 5120] FP8 (both 128-row aligned, so lt_scale & sub-views are exact!)
     Fp8Block32Mat wqkv_a = alloc_fp8_mat(c, Q_LORA_RANK + HEAD_DIM, HIDDEN_DIM);
@@ -902,8 +1038,27 @@ static bool load_layer(LoadCtx& c, int layer_idx, const std::string& pfx,
     L.attn.q_norm = q_norm;
 
     const int wqb_rows = heads_count * HEAD_DIM;
-    Fp8Block32Mat wq_b = alloc_fp8_mat(c, wqb_rows, Q_LORA_RANK);
-    {
+    Fp8Block32Mat wq_b;
+    if (v2_full_heads) {
+        Fp8Block32Mat full = alloc_fp8_mat(c, NUM_HEADS * HEAD_DIM, Q_LORA_RANK);
+        if (!copy_full_tensor(c, pfx + "attn.wq_b.weight", (uint8_t*)full.weight,
+                              (uint64_t)NUM_HEADS * HEAD_DIM * Q_LORA_RANK)) return false;
+        if (!copy_full_tensor(c, pfx + "attn.wq_b.scale", (uint8_t*)full.scale,
+                              (uint64_t)((NUM_HEADS * HEAD_DIM) / 32) * (Q_LORA_RANK / 32))) return false;
+        L.attn.wq_b_full = full;
+        const uint64_t row_start = (uint64_t)heads_start * HEAD_DIM;
+        wq_b = full;
+        wq_b.rows = wqb_rows;
+        wq_b.cols = Q_LORA_RANK;
+        wq_b.weight = full.weight ? full.weight + row_start * Q_LORA_RANK : nullptr;
+        wq_b.scale = full.scale ? full.scale + (row_start / 32) * (Q_LORA_RANK / 32) : nullptr;
+        wq_b.lt_scale = (full.lt_scale && row_start % 128 == 0)
+            ? full.lt_scale + Fp8GemmWorkspace::lt_packed_scale_bytes((int)row_start, Q_LORA_RANK)
+            : nullptr;
+        wq_b.ld = 0;
+        wq_b.ld_scale = 0;
+    } else {
+        wq_b = alloc_fp8_mat(c, wqb_rows, Q_LORA_RANK);
         uint64_t row_start = (uint64_t)heads_start * HEAD_DIM;
         if (!copy_linear_slice(c, pfx + "attn.wq_b.weight",
                                (uint64_t)NUM_HEADS * HEAD_DIM * Q_LORA_RANK,
@@ -925,27 +1080,64 @@ static bool load_layer(LoadCtx& c, int layer_idx, const std::string& pfx,
     L.attn.kv_norm = kv_norm;
 
     const int woa_rows = groups_count * O_LORA_RANK;
-    Fp8Block32Mat wo_a = alloc_fp8_mat(c, woa_rows, (NUM_HEADS * HEAD_DIM) / O_GROUPS);
-    {
+    const uint64_t woa_cols = (NUM_HEADS * HEAD_DIM) / O_GROUPS; // 4096
+    Fp8Block32Mat wo_a;
+    if (v2_full_heads) {
+        Fp8Block32Mat full = alloc_fp8_mat(c, O_GROUPS * O_LORA_RANK, (int)woa_cols);
+        if (!copy_full_tensor(c, pfx + "attn.wo_a.weight", (uint8_t*)full.weight,
+                              (uint64_t)O_GROUPS * O_LORA_RANK * woa_cols)) return false;
+        if (!copy_full_tensor(c, pfx + "attn.wo_a.scale", (uint8_t*)full.scale,
+                              (uint64_t)((O_GROUPS * O_LORA_RANK) / 32) * (woa_cols / 32))) return false;
+        L.attn.wo_a_full = full;
+        const uint64_t row_start = (uint64_t)groups_start * O_LORA_RANK;
+        wo_a = full;
+        wo_a.rows = woa_rows;
+        wo_a.cols = (int)woa_cols;
+        wo_a.weight = full.weight ? full.weight + row_start * woa_cols : nullptr;
+        wo_a.scale = full.scale ? full.scale + (row_start / 32) * (woa_cols / 32) : nullptr;
+        wo_a.lt_scale = (full.lt_scale && row_start % 128 == 0)
+            ? full.lt_scale + Fp8GemmWorkspace::lt_packed_scale_bytes((int)row_start, (int)woa_cols)
+            : nullptr;
+        wo_a.ld = 0;
+        wo_a.ld_scale = 0;
+    } else {
+        wo_a = alloc_fp8_mat(c, woa_rows, (int)woa_cols);
         uint64_t row_start = (uint64_t)groups_start * O_LORA_RANK;
-        uint64_t cols = (NUM_HEADS * HEAD_DIM) / O_GROUPS; // 4096
         if (!copy_linear_slice(c, pfx + "attn.wo_a.weight",
-                               (uint64_t)O_GROUPS * O_LORA_RANK * cols,
-                               row_start * cols,
-                               (uint64_t)woa_rows * cols,
+                               (uint64_t)O_GROUPS * O_LORA_RANK * woa_cols,
+                               row_start * woa_cols,
+                               (uint64_t)woa_rows * woa_cols,
                                (uint8_t*)wo_a.weight)) return false;
         uint64_t scale_row_start = row_start / 32;
         if (!copy_linear_slice(c, pfx + "attn.wo_a.scale",
-                               (uint64_t)((O_GROUPS * O_LORA_RANK) / 32) * (cols / 32),
-                               scale_row_start * (cols / 32),
-                               (uint64_t)(woa_rows / 32) * (cols / 32),
+                               (uint64_t)((O_GROUPS * O_LORA_RANK) / 32) * (woa_cols / 32),
+                               scale_row_start * (woa_cols / 32),
+                               (uint64_t)(woa_rows / 32) * (woa_cols / 32),
                                (uint8_t*)wo_a.scale)) return false;
     }
     L.attn.wo_a = wo_a;
 
     const int wob_cols = groups_count * O_LORA_RANK;
-    Fp8Block32Mat wo_b = alloc_fp8_mat(c, HIDDEN_DIM, wob_cols);
-    {
+    Fp8Block32Mat wo_b;
+    if (v2_full_heads) {
+        const uint64_t src_cols = (uint64_t)O_GROUPS * O_LORA_RANK; // 8192
+        Fp8Block32Mat full = alloc_fp8_mat(c, HIDDEN_DIM, (int)src_cols);
+        if (!copy_full_tensor(c, pfx + "attn.wo_b.weight", (uint8_t*)full.weight,
+                              (uint64_t)HIDDEN_DIM * src_cols)) return false;
+        if (!copy_full_tensor(c, pfx + "attn.wo_b.scale", (uint8_t*)full.scale,
+                              (uint64_t)(HIDDEN_DIM / 32) * (src_cols / 32))) return false;
+        L.attn.wo_b_full = full;
+        const uint64_t col_start = (uint64_t)groups_start * O_LORA_RANK;
+        wo_b = full;
+        wo_b.rows = HIDDEN_DIM;
+        wo_b.cols = wob_cols;
+        wo_b.weight = full.weight ? full.weight + col_start : nullptr;
+        wo_b.scale = full.scale ? full.scale + col_start / 32 : nullptr;
+        wo_b.lt_scale = nullptr;
+        wo_b.ld = (int)src_cols;
+        wo_b.ld_scale = (int)(src_cols / 32);
+    } else {
+        wo_b = alloc_fp8_mat(c, HIDDEN_DIM, wob_cols);
         uint64_t col_start = (uint64_t)groups_start * O_LORA_RANK;
         uint64_t src_cols = (uint64_t)O_GROUPS * O_LORA_RANK; // 8192
         if (!copy_strided_slice(c, pfx + "attn.wo_b.weight",
@@ -1047,22 +1239,22 @@ static bool load_layer(LoadCtx& c, int layer_idx, const std::string& pfx,
     Fp8Block32Mat shared_w13 = alloc_fp8_mat(c, 2 * moe_inter_tp, HIDDEN_DIM);
     if (!copy_linear_slice(c, pfx + "ffn.shared_experts.w1.weight",
                            sh_w_full_bytes,
-                           (uint64_t)rank * sh_tp_w_bytes,
+                           (uint64_t)moe_rank * sh_tp_w_bytes,
                            (uint64_t)sh_tp_w_bytes,
                            shared_w13.weight ? const_cast<uint8_t*>(shared_w13.weight) : nullptr)) return false;
     if (!copy_linear_slice(c, pfx + "ffn.shared_experts.w1.scale",
                            sh_s_full_bytes,
-                           (uint64_t)rank * sh_tp_s_bytes,
+                           (uint64_t)moe_rank * sh_tp_s_bytes,
                            (uint64_t)sh_tp_s_bytes,
                            shared_w13.scale ? const_cast<uint8_t*>(shared_w13.scale) : nullptr)) return false;
     if (!copy_linear_slice(c, pfx + "ffn.shared_experts.w3.weight",
                            sh_w_full_bytes,
-                           (uint64_t)rank * sh_tp_w_bytes,
+                           (uint64_t)moe_rank * sh_tp_w_bytes,
                            (uint64_t)sh_tp_w_bytes,
                            shared_w13.weight ? const_cast<uint8_t*>(shared_w13.weight) + sh_tp_w_bytes : nullptr)) return false;
     if (!copy_linear_slice(c, pfx + "ffn.shared_experts.w3.scale",
                            sh_s_full_bytes,
-                           (uint64_t)rank * sh_tp_s_bytes,
+                           (uint64_t)moe_rank * sh_tp_s_bytes,
                            (uint64_t)sh_tp_s_bytes,
                            shared_w13.scale ? const_cast<uint8_t*>(shared_w13.scale) + sh_tp_s_bytes : nullptr)) return false;
     L.moe.shared_w13 = shared_w13;
@@ -1076,19 +1268,70 @@ static bool load_layer(LoadCtx& c, int layer_idx, const std::string& pfx,
     Fp8Block32Mat shared_w2 = alloc_fp8_mat(c, HIDDEN_DIM, moe_inter_tp);
     if (!copy_strided_slice(c, pfx + "ffn.shared_experts.w2.weight",
                             (uint64_t)HIDDEN_DIM * MOE_INTER_DIM,
-                            (uint64_t)rank * moe_inter_tp,
+                            (uint64_t)moe_rank * moe_inter_tp,
                             (uint32_t)MOE_INTER_DIM,
                             (uint32_t)moe_inter_tp,
                             (uint32_t)HIDDEN_DIM,
                             (uint8_t*)shared_w2.weight)) return false;
     if (!copy_strided_slice(c, pfx + "ffn.shared_experts.w2.scale",
                             (uint64_t)(HIDDEN_DIM / 32) * (MOE_INTER_DIM / 32),
-                            (uint64_t)rank * (moe_inter_tp / 32),
+                            (uint64_t)moe_rank * (moe_inter_tp / 32),
                             (uint32_t)(MOE_INTER_DIM / 32),
                             (uint32_t)(moe_inter_tp / 32),
                             (uint32_t)(HIDDEN_DIM / 32),
                             (uint8_t*)shared_w2.scale)) return false;
     L.moe.shared_w2 = shared_w2;
+
+    // W10-A: convert ONLY the three MTP layers (40..42) when DSV41_DRAFT_FP4=1.
+    // Target layers < NUM_LAYERS keep their FP8/BF16 paths bit-for-bit.
+    if (c.draft_fp4 && layer_idx >= NUM_LAYERS) {
+        L.attn.wqkv_a_mx = alloc_mxfp4_from_fp8(c, wqkv_a.rows, wqkv_a.cols, wqkv_a);
+        L.attn.wq_b_mx   = alloc_mxfp4_from_fp8(c, wq_b.rows, wq_b.cols, wq_b);
+        L.attn.wo_a_mx   = alloc_mxfp4_from_fp8(c, wo_a.rows, wo_a.cols, wo_a);
+        L.attn.wo_b_mx   = alloc_mxfp4_from_fp8(c, wo_b.rows, wo_b.cols, wo_b);
+        L.moe.shared_w13_mx = alloc_mxfp4_from_fp8(c, shared_w13.rows, shared_w13.cols, shared_w13);
+        L.moe.shared_w2_mx  = alloc_mxfp4_from_fp8(c, shared_w2.rows, shared_w2.cols, shared_w2);
+    }
+
+    // P2 TP4 V2 prefill: replicated full shared expert (kept alongside the
+    // sharded decode views above -> +1.41 GB total, +1.06 GB net after the
+    // ring shrink).  Only backbone layers participate in V2 prefill.
+    if (tp_size == 4 && layer_idx < NUM_LAYERS) {
+        const uint64_t sh_full_w1 = (uint64_t)MOE_INTER_DIM * HIDDEN_DIM;
+        const uint64_t sh_full_s1 = (uint64_t)(MOE_INTER_DIM / 32) * (HIDDEN_DIM / 32);
+        Fp8Block32Mat full13 = alloc_fp8_mat(c, 2 * MOE_INTER_DIM, HIDDEN_DIM);
+        if (!copy_full_tensor(c, pfx + "ffn.shared_experts.w1.weight",
+                              full13.weight ? const_cast<uint8_t*>(full13.weight) : nullptr,
+                              sh_full_w1)) return false;
+        if (!copy_full_tensor(c, pfx + "ffn.shared_experts.w1.scale",
+                              full13.scale ? const_cast<uint8_t*>(full13.scale) : nullptr,
+                              sh_full_s1)) return false;
+        if (!copy_full_tensor(c, pfx + "ffn.shared_experts.w3.weight",
+                              full13.weight ? const_cast<uint8_t*>(full13.weight) + sh_full_w1 : nullptr,
+                              sh_full_w1)) return false;
+        if (!copy_full_tensor(c, pfx + "ffn.shared_experts.w3.scale",
+                              full13.scale ? const_cast<uint8_t*>(full13.scale) + sh_full_s1 : nullptr,
+                              sh_full_s1)) return false;
+        L.moe.shared_w13_full = full13;
+        Fp8Block32Mat full2 = alloc_fp8_mat(c, HIDDEN_DIM, MOE_INTER_DIM);
+        if (!copy_full_tensor(c, pfx + "ffn.shared_experts.w2.weight",
+                              full2.weight ? const_cast<uint8_t*>(full2.weight) : nullptr,
+                              (uint64_t)HIDDEN_DIM * MOE_INTER_DIM)) return false;
+        if (!copy_full_tensor(c, pfx + "ffn.shared_experts.w2.scale",
+                              full2.scale ? const_cast<uint8_t*>(full2.scale) : nullptr,
+                              (uint64_t)(HIDDEN_DIM / 32) * (MOE_INTER_DIM / 32))) return false;
+        L.moe.shared_w2_full = full2;
+        // Wave 18: optional MXFP4 copies of the full shared expert for L2..L38
+        // (gated at load time; default off keeps the live memory footprint).
+        static const bool pf_shared_mx = [] {
+            const char* e = std::getenv("DSV41_PF_SHARED_FP4");
+            return e && e[0] == '1' && !e[1];
+        }();
+        if (pf_shared_mx && layer_idx >= 2 && layer_idx <= NUM_LAYERS - 2) {
+            L.moe.shared_w13_full_mx = alloc_mxfp4_from_fp8(c, full13.rows, full13.cols, full13);
+            L.moe.shared_w2_full_mx = alloc_mxfp4_from_fp8(c, full2.rows, full2.cols, full2);
+        }
+    }
 
     // routed MXFP4 experts (all E packed contiguously into one layer allocation each)
     const size_t per_w = (size_t)moe_inter_tp * (HIDDEN_DIM / 2);
@@ -1096,15 +1339,16 @@ static bool load_layer(LoadCtx& c, int layer_idx, const std::string& pfx,
     const size_t per_w2 = (size_t)HIDDEN_DIM * (moe_inter_tp / 2);
     const size_t per_w2s = (size_t)HIDDEN_DIM * (moe_inter_tp / 32);
     Mxfp4LayerExperts routed;
-    routed.num_experts = num_experts;
+    routed.num_experts = local_experts;
+    routed.first_expert = ep ? rank * local_experts : 0;
     routed.inter_dim = moe_inter_tp;
     routed.hidden_dim = HIDDEN_DIM;
-    uint8_t* w1w = c.arena.alloc<uint8_t>((size_t)num_experts * per_w, 256);
-    uint8_t* w1s = c.arena.alloc<uint8_t>((size_t)num_experts * per_ws, 256);
-    uint8_t* w3w = c.arena.alloc<uint8_t>((size_t)num_experts * per_w, 256);
-    uint8_t* w3s = c.arena.alloc<uint8_t>((size_t)num_experts * per_ws, 256);
-    uint8_t* w2w = c.arena.alloc<uint8_t>((size_t)num_experts * per_w2, 256);
-    uint8_t* w2s = c.arena.alloc<uint8_t>((size_t)num_experts * per_w2s, 256);
+    uint8_t* w1w = c.arena.alloc<uint8_t>((size_t)local_experts * per_w, 256);
+    uint8_t* w1s = c.arena.alloc<uint8_t>((size_t)local_experts * per_ws, 256);
+    uint8_t* w3w = c.arena.alloc<uint8_t>((size_t)local_experts * per_w, 256);
+    uint8_t* w3s = c.arena.alloc<uint8_t>((size_t)local_experts * per_ws, 256);
+    uint8_t* w2w = c.arena.alloc<uint8_t>((size_t)local_experts * per_w2, 256);
+    uint8_t* w2s = c.arena.alloc<uint8_t>((size_t)local_experts * per_w2s, 256);
     routed.w1_weight = w1w;
     routed.w1_scale = w1s;
     routed.w3_weight = w3w;
@@ -1121,34 +1365,37 @@ static bool load_layer(LoadCtx& c, int layer_idx, const std::string& pfx,
     const uint64_t full_w1s_bytes = (uint64_t)MOE_INTER_DIM * (HIDDEN_DIM / 32);
     const uint64_t full_w2_bytes = (uint64_t)HIDDEN_DIM * (MOE_INTER_DIM / 2);
     const uint64_t full_w2s_bytes = (uint64_t)HIDDEN_DIM * (MOE_INTER_DIM / 32);
-    for (int e = 0; e < num_experts; ++e) {
+    // All allocations are now accounted for. Skip the dry pass's null
+    // pointer arithmetic and name formatting when no tasks can be emitted.
+    for (int e = 0; !c.dry && e < local_experts; ++e) {
+        const int global_e = routed.first_expert + e;
         char nb[192];
-        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w1.weight", pfx.c_str(), e);
+        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w1.weight", pfx.c_str(), global_e);
         if (!copy_linear_slice(c, nb, full_w1_bytes,
-                               (uint64_t)rank * moe_inter_tp * (HIDDEN_DIM / 2),
+                               (uint64_t)moe_rank * moe_inter_tp * (HIDDEN_DIM / 2),
                                per_w, w1w + (size_t)e * per_w)) return false;
-        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w1.scale", pfx.c_str(), e);
+        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w1.scale", pfx.c_str(), global_e);
         if (!copy_linear_slice(c, nb, full_w1s_bytes,
-                               (uint64_t)rank * moe_inter_tp * (HIDDEN_DIM / 32),
+                               (uint64_t)moe_rank * moe_inter_tp * (HIDDEN_DIM / 32),
                                per_ws, w1s + (size_t)e * per_ws)) return false;
-        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w3.weight", pfx.c_str(), e);
+        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w3.weight", pfx.c_str(), global_e);
         if (!copy_linear_slice(c, nb, full_w1_bytes,
-                               (uint64_t)rank * moe_inter_tp * (HIDDEN_DIM / 2),
+                               (uint64_t)moe_rank * moe_inter_tp * (HIDDEN_DIM / 2),
                                per_w, w3w + (size_t)e * per_w)) return false;
-        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w3.scale", pfx.c_str(), e);
+        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w3.scale", pfx.c_str(), global_e);
         if (!copy_linear_slice(c, nb, full_w1s_bytes,
-                               (uint64_t)rank * moe_inter_tp * (HIDDEN_DIM / 32),
+                               (uint64_t)moe_rank * moe_inter_tp * (HIDDEN_DIM / 32),
                                per_ws, w3s + (size_t)e * per_ws)) return false;
-        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w2.weight", pfx.c_str(), e);
+        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w2.weight", pfx.c_str(), global_e);
         if (!copy_strided_slice(c, nb, full_w2_bytes,
-                                (uint64_t)rank * (moe_inter_tp / 2),
+                                (uint64_t)moe_rank * (moe_inter_tp / 2),
                                 (uint32_t)(MOE_INTER_DIM / 2),
                                 (uint32_t)(moe_inter_tp / 2),
                                 (uint32_t)HIDDEN_DIM,
                                 w2w + (size_t)e * per_w2)) return false;
-        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w2.scale", pfx.c_str(), e);
+        snprintf(nb, sizeof(nb), "%sffn.experts.%d.w2.scale", pfx.c_str(), global_e);
         if (!copy_strided_slice(c, nb, full_w2s_bytes,
-                                (uint64_t)rank * (moe_inter_tp / 32),
+                                (uint64_t)moe_rank * (moe_inter_tp / 32),
                                 (uint32_t)(MOE_INTER_DIM / 32),
                                 (uint32_t)(moe_inter_tp / 32),
                                 (uint32_t)HIDDEN_DIM,
@@ -1200,7 +1447,7 @@ static bool load_top(LoadCtx& c) {
     // Kept alongside FP8 lm_head_tp: BF16 serves target logits, FP8 serves DSpark draft.
     __nv_bfloat16* lm_bf16 =
         c.arena.alloc<__nv_bfloat16>((size_t)vocab_shard * HIDDEN_DIM, 256);
-    if (!c.dry) {
+    if (!c.dry && !c.layout_only) {
         const TensorInfo* ti = get_tensor(c, "head.weight");
         if (!ti) return false;
         uint64_t expected = (uint64_t)VOCAB_SIZE * HIDDEN_DIM * 2;
@@ -1308,12 +1555,34 @@ static bool load_mtp_extras(LoadCtx& c) {
     if (!copy_full_tensor(c, "mtp.2.confidence_head.proj.weight", (uint8_t*)confidence_proj,
                           (uint64_t)(HIDDEN_DIM + DSPARK_MARKOV_RANK) * 2)) return false;
 
+    // W10-A: drafter-only MXFP4 Markov head (reads 22x per draft step).
+    Mxfp4Block32Mat markov_head_mx;
+    if (c.draft_fp4) {
+        markov_head_mx.rows = vocab_shard;
+        markov_head_mx.cols = DSPARK_MARKOV_RANK;
+        const size_t mkw = (size_t)vocab_shard * (DSPARK_MARKOV_RANK / 2);
+        const size_t mks = (size_t)vocab_shard * (DSPARK_MARKOV_RANK / 32);
+        uint8_t* pk = c.arena.alloc<uint8_t>(mkw, 256);
+        uint8_t* mx = c.arena.alloc<uint8_t>(mks, 256);
+        if (!c.dry) {
+            if (!pk || !mx) {
+                set_ctx_error(c, "arena overflow allocating markov mxp4");
+                return false;
+            }
+            markov_head_mx.weight = pk;
+            markov_head_mx.scale = mx;
+            c.mx_bf16_jobs.push_back(Mxfp4Bf16Job{markov_head, pk, mx,
+                                                   vocab_shard, DSPARK_MARKOV_RANK});
+        }
+    }
+
     if (!c.dry) {
         c.w->dspark.main_proj = main_proj;
         c.w->dspark.main_norm = main_norm;
         c.w->dspark.final_norm = final_norm;
         c.w->dspark.markov_embed = markov_embed;
         c.w->dspark.markov_head_tp = markov_head;
+        c.w->dspark.markov_head_mx = markov_head_mx;
         c.w->dspark.confidence_proj = confidence_proj;
     }
     return true;
@@ -1407,7 +1676,7 @@ static bool process_all_shards(LoadCtx& c) {
             return a.src_off < b.src_off;
         });
 
-        std::string path = *c.model_dir + "/" + c.idx->shard_files[sid];
+        std::string path = shard_full_path(c, sid);
         int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             set_ctx_error(c, "open shard failed: " + path + " errno=" + std::to_string(errno));
@@ -1489,6 +1758,87 @@ static bool process_all_shards(LoadCtx& c) {
 
 } // namespace
 
+// Probe the packed payload before advertising this local layout. A matching
+// header alone cannot distinguish different checkpoints with identical shapes.
+// Eight samples detect stale packs, but do not verify every byte of the shard.
+bool matching_engram_samples(const char* model_dir, const char* filename,
+                             int layer, int rank, int parts) {
+    if (!model_dir || !*model_dir || !filename || !*filename ||
+        (layer != 1 && layer != 14) || (parts != 3 && parts != 4) ||
+        rank < 0 || rank >= parts) return false;
+
+    auto reject = [&](const char* reason) {
+        std::fprintf(stderr, "[Engram] ignoring %s: %s (model %s)\n",
+                     filename, reason, model_dir);
+        return false;
+    };
+    struct Reader {
+        int fd = -1;
+        uint64_t size = 0;
+        ~Reader() { if (fd >= 0) ::close(fd); }
+        bool open_file(const char* path) {
+            fd = ::open(path, O_RDONLY | O_CLOEXEC);
+            struct stat st{};
+            if (fd < 0 || ::fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0)
+                return false;
+            size = uint64_t(st.st_size);
+            return true;
+        }
+    } packed, ref;
+    constexpr uint64_t header = 4096, weights = 256, scales = 8, stride = weights + scales;
+    const uint64_t rows = ENGRAM_NUM_ROWS[layer == 1 ? 0 : 1];
+    const uint64_t lo = rows * rank / parts, hi = rows * (rank + 1) / parts;
+    const uint64_t want[] = {0x31344E4531565344ULL, uint64_t(layer), lo, hi, rows, stride};
+    uint64_t got[6];
+    if (!packed.open_file(filename) || packed.size != header + (hi - lo) * stride ||
+        !pread_full_fd(packed.fd, reinterpret_cast<uint8_t*>(got), sizeof(got), 0) ||
+        std::memcmp(got, want, sizeof(got)))
+        return reject("wrong packed header, size or unreadable file");
+
+    // As in pack_engram, both tensors are in one safetensors file in stock 1214.
+    const std::string dir = std::string(model_dir) + "/";
+    const std::string prefix = "layers." + std::to_string(layer) + ".engram.embed.";
+    IndexData idx;
+    if (!parse_index_file(dir + "model.safetensors.index.json", idx))
+        return reject("cannot read model index");
+    const auto wi = idx.name_to_shard.find(prefix + "weight");
+    const auto si = idx.name_to_shard.find(prefix + "scale");
+    if (wi == idx.name_to_shard.end() || si == idx.name_to_shard.end() ||
+        wi->second != si->second) return reject("cannot resolve stock Engram tensors");
+    const std::string source = dir + idx.shard_files[wi->second];
+    ShardHeader meta;
+    if (!ref.open_file(source.c_str()) || !parse_shard_header_file(source, wi->second, meta))
+        return reject("cannot read Engram safetensors header");
+    auto span = [&](const char* name, DType dtype, uint64_t width, uint64_t& base) {
+        const auto it = meta.tensors.find(prefix + name);
+        if (it == meta.tensors.end()) return false;
+        const TensorInfo& t = it->second;
+        base = t.file_offset;
+        return t.dtype == dtype && t.shape.size() == 2 &&
+               t.shape[0] == int64_t(rows) && t.shape[1] == int64_t(width) &&
+               t.nbytes == rows * width && base <= ref.size && t.nbytes <= ref.size - base;
+    };
+    uint64_t w, s;
+    if (!span("weight", DT_F8_E4M3, weights, w) || !span("scale", DT_F8_E8M0, scales, s))
+        return reject("invalid Engram tensor shape, type or length");
+
+    for (uint64_t i = 0; i < 8; ++i) {
+        const uint64_t local = (hi - lo - 1) * i / 7, row = lo + local;
+        uint8_t actual[stride], expected[stride];
+        if (!pread_full_fd(packed.fd, actual, stride, header + local * stride) ||
+            !pread_full_fd(ref.fd, expected, weights, w + row * weights) ||
+            !pread_full_fd(ref.fd, expected + weights, scales, s + row * scales))
+            return reject("cannot read Engram sample");
+        if (std::memcmp(actual, expected, stride)) {
+            std::fprintf(stderr, "[Engram] ignoring %s: row %llu differs from %s. "
+                         "Repack this shard from the active checkpoint.\n",
+                         filename, static_cast<unsigned long long>(row), source.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
 struct Tp3WeightLoader::Impl {
     void* slab = nullptr;
     size_t slab_bytes = 0;
@@ -1529,15 +1879,35 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
     fresh.tp_rank = tp_rank;
     fresh.tp_size = tp_size;
     *out_weights = fresh;
+    auto* pc = v2pc::active_session();
+    const bool pc_load = pc && pc->is_load_mode();
+    const bool pc_rec = pc && pc->is_record_mode();
 
     std::string model_dir_s(model_dir);
     std::string index_path = model_dir_s + "/model.safetensors.index.json";
     IndexData idx;
     LoadCtx c;
     c.dry = true;
+    c.layout_only = pc_load;
     c.ok = true;
     c.rank = tp_rank;
     c.tp_size = tp_size;
+    const char* ep = std::getenv("DSV41_EP");
+    c.expert_parallel = tp_size == 4 && ep && std::strcmp(ep, "1") == 0;
+    {
+        const char* fp4 = std::getenv("DSV41_DRAFT_FP4");
+        c.draft_fp4 = fp4 && std::strcmp(fp4, "1") == 0;
+        if (c.draft_fp4)
+            std::fprintf(stderr, "[Tp3WeightLoader] DSV41_DRAFT_FP4=1: converting MTP layers 40..42 + Markov head only (target FP8 untouched)\n");
+        else if (fp4 && fp4[0]) {
+            const int mask = std::atoi(fp4);
+            if (mask > 1)
+                std::fprintf(stderr, "[Tp3WeightLoader] DSV41_DRAFT_FP4=%d: selective layout-1 MXFP4 MTP init deferred to drafter (bits 0=shared,1=wo_b,2=wo_a,3=wq_b,4=wqkv_a,6=head4; markov stays FP8; target FP8 untouched)\n", mask);
+        }
+    }
+    if (c.expert_parallel)
+        std::fprintf(stderr, "[Tp3WeightLoader] TP4 EP target experts [%d,%d), full shared expert, MTP unchanged\n",
+                     tp_rank * (NUM_ROUTED_EXPERTS / 4), (tp_rank + 1) * (NUM_ROUTED_EXPERTS / 4));
     c.num_layers = nl;
     c.load_mtp = load_mtp;
     c.model_dir = &model_dir_s;
@@ -1593,6 +1963,145 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
         *out_weights = ResidentModelWeights();
         return false;
     }
+    // Wave 29: optional MTP-only safetensors overlay (e.g. B15 trained mtp.0..2).
+    if (const char* ov_env = std::getenv("DSV41_MTP_OVERLAY")) {
+        if (ov_env[0]) {
+            const std::string ov_path(ov_env);
+            const int sid = (int)idx.shard_files.size();
+            auto ov_hdr = std::unique_ptr<ShardHeader>(new ShardHeader());
+            if (!parse_shard_header_file(ov_path, sid, *ov_hdr)) {
+                fprintf(stderr, "[Tp3WeightLoader] failed to parse --mtp-overlay header: %s\n",
+                        ov_path.c_str());
+                cudaFree(slab);
+                *out_weights = ResidentModelWeights();
+                return false;
+            }
+            int overridden = 0, ignored = 0, converted_bf16 = 0;
+            int n_bf16 = 0, n_f32 = 0, n_fp8 = 0, n_e8m0 = 0, n_i8 = 0, n_unknown = 0;
+            std::unordered_map<int, ShardHeader> base_hdrs;
+            auto base_ti = [&](const std::string& key) -> const TensorInfo* {
+                auto it = idx.name_to_shard.find(key);
+                if (it == idx.name_to_shard.end() || it->second < 0) return nullptr;
+                const int bsid = it->second;
+                auto hit = base_hdrs.find(bsid);
+                if (hit == base_hdrs.end()) {
+                    ShardHeader h;
+                    const std::string bp = model_dir_s + "/" + idx.shard_files[size_t(bsid)];
+                    if (!parse_shard_header_file(bp, bsid, h)) return nullptr;
+                    hit = base_hdrs.emplace(bsid, std::move(h)).first;
+                }
+                auto tit = hit->second.tensors.find(key);
+                return tit == hit->second.tensors.end() ? nullptr : &tit->second;
+            };
+            auto read_ov_bytes = [&](const TensorInfo& ti, std::vector<uint8_t>& out) -> bool {
+                int fd = open(ov_path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) return false;
+                out.resize(size_t(ti.nbytes));
+                uint64_t got = 0;
+                while (got < ti.nbytes) {
+                    const ssize_t r = pread(fd, out.data() + got, size_t(ti.nbytes - got),
+                                            (off_t)(ti.file_offset + got));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        close(fd);
+                        return false;
+                    }
+                    if (r == 0) { close(fd); return false; }
+                    got += uint64_t(r);
+                }
+                close(fd);
+                return true;
+            };
+            for (const auto& kv : ov_hdr->tensors) {
+                const TensorInfo& ti = kv.second;
+                switch (ti.dtype) {
+                    case DT_BF16: ++n_bf16; break;
+                    case DT_F32: ++n_f32; break;
+                    case DT_F8_E4M3: ++n_fp8; break;
+                    case DT_F8_E8M0: ++n_e8m0; break;
+                    case DT_I8: ++n_i8; break;
+                    default: ++n_unknown; break;
+                }
+                if (!mtp_overlay::is_mtp_key(kv.first)) { ++ignored; continue; }
+                const TensorInfo* bti = base_ti(kv.first);
+                const bool ends_weight = kv.first.size() > 7 &&
+                    kv.first.compare(kv.first.size() - 7, 7, ".weight") == 0;
+                if (bti && bti->dtype == DT_F8_E4M3 && ti.dtype == DT_BF16 &&
+                    ends_weight && ti.shape.size() == 2) {
+                    const int rows = int(ti.shape[0]);
+                    const int cols = int(ti.shape[1]);
+                    const uint64_t numel = uint64_t(rows) * uint64_t(cols);
+                    if (rows <= 0 || cols <= 0 || (rows & 31) || (cols & 31) ||
+                        ti.nbytes != numel * 2ull || bti->nbytes != numel) {
+                        fprintf(stderr, "[Tp3WeightLoader] overlay BF16 tensor %s cannot be "
+                                "quantized to FP8 block-32 (shape %dx%d)\n",
+                                kv.first.c_str(), rows, cols);
+                        cudaFree(slab);
+                        *out_weights = ResidentModelWeights();
+                        return false;
+                    }
+                    std::vector<uint8_t> raw;
+                    if (!read_ov_bytes(ti, raw)) {
+                        fprintf(stderr, "[Tp3WeightLoader] failed reading overlay tensor %s\n",
+                                kv.first.c_str());
+                        cudaFree(slab);
+                        *out_weights = ResidentModelWeights();
+                        return false;
+                    }
+                    std::vector<uint8_t> wq(static_cast<size_t>(numel), 0);
+                    std::vector<uint8_t> sq(static_cast<size_t>(rows / 32) * static_cast<size_t>(cols / 32), 0);
+                    if (!mtp_overlay::bf16_to_fp8_block32(
+                            reinterpret_cast<const uint16_t*>(raw.data()), rows, cols,
+                            wq.data(), sq.data())) {
+                        fprintf(stderr, "[Tp3WeightLoader] overlay BF16->FP8 failed for %s\n",
+                                kv.first.c_str());
+                        cudaFree(slab);
+                        *out_weights = ResidentModelWeights();
+                        return false;
+                    }
+                    std::string sk = kv.first.substr(0, kv.first.size() - 7) + ".scale";
+                    const TensorInfo* sti = base_ti(sk);
+                    if (!sti || sti->nbytes != sq.size()) {
+                        fprintf(stderr, "[Tp3WeightLoader] overlay %s missing matching %s\n",
+                                kv.first.c_str(), sk.c_str());
+                        cudaFree(slab);
+                        *out_weights = ResidentModelWeights();
+                        return false;
+                    }
+                    c.virt[kv.first] = std::move(wq);
+                    c.virt[sk] = std::move(sq);
+                    ++converted_bf16;
+                    ++overridden;
+                    continue;
+                }
+                if (bti && bti->dtype != ti.dtype) {
+                    fprintf(stderr,
+                            "[Tp3WeightLoader] overlay tensor %s dtype mismatch vs stock "
+                            "(overlay=%d stock=%d); unsupported conversion\n",
+                            kv.first.c_str(), int(ti.dtype), int(bti->dtype));
+                    cudaFree(slab);
+                    *out_weights = ResidentModelWeights();
+                    return false;
+                }
+                idx.name_to_shard[kv.first] = sid;
+                ++overridden;
+            }
+            if (overridden == 0) {
+                fprintf(stderr, "[Tp3WeightLoader] --mtp-overlay %s has no mtp.* tensors\n",
+                        ov_path.c_str());
+                cudaFree(slab);
+                *out_weights = ResidentModelWeights();
+                return false;
+            }
+            idx.shard_files.push_back(ov_path);
+            fprintf(stderr,
+                    "[Tp3WeightLoader] MTP overlay rank=%d: overrode %d mtp.* tensors "
+                    "(ignored non-mtp=%d) format: E4M3=%d E8M0=%d I8(MXFP4)=%d BF16=%d F32=%d "
+                    "unknown=%d; BF16->FP8 converted=%d; base backbone untouched\n",
+                    tp_rank, overridden, ignored, n_fp8, n_e8m0, n_i8, n_bf16, n_f32,
+                    n_unknown, converted_bf16);
+        }
+    }
     impl_->slab = slab;
     impl_->slab_bytes = total_bytes;
 
@@ -1633,6 +2142,29 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
     idx.name_to_shard.clear();
     idx.file_to_id.clear();
 
+    if (pc_load) {
+        if (!pc->restore_device("loader.slab", slab, total_bytes)) {
+            fprintf(stderr, "[Tp3WeightLoader] packed cache restore loader.slab failed: %s\n",
+                    pc->error().c_str());
+            free_all();
+            *out_weights = ResidentModelWeights();
+            return false;
+        }
+        cudaError_t se = upload_stream ? cudaStreamSynchronize(upload_stream)
+                                       : cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            fprintf(stderr, "[Tp3WeightLoader] fast restore sync failed: %s\n",
+                    cudaGetErrorString(se));
+            free_all();
+            *out_weights = ResidentModelWeights();
+            return false;
+        }
+        out_weights->total_device_bytes = total_bytes;
+        fprintf(stderr, "[Tp3WeightLoader] FASTBOOT restored %.2f GiB rank slab from packed cache\n",
+                (double)total_bytes / kBytesPerGiB);
+        return true;
+    }
+
     // Zero-fill padding regions (e.g. Rank 2 markov head trailing 32 rows).
     if (!c.zero_fills.empty()) {
         for (const auto& zf : c.zero_fills) {
@@ -1670,6 +2202,71 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
         return false;
     }
 
+    // Wave 29: flush any in-memory converted MTP-overlay tensors to the slab.
+    for (const auto& vt : c.vtasks) {
+        if (vt.strided) {
+            for (uint32_t r = 0; r < vt.rows; ++r) {
+                ce = cudaMemcpyAsync(vt.dst + (size_t)r * vt.row_bytes,
+                                     vt.src + vt.src_off + (uint64_t)r * vt.src_stride,
+                                     vt.row_bytes, cudaMemcpyHostToDevice, upload_stream);
+                if (ce != cudaSuccess) {
+                    fprintf(stderr, "[Tp3WeightLoader] overlay virtual copy failed: %s\n",
+                            cudaGetErrorString(ce));
+                    free_all();
+                    *out_weights = ResidentModelWeights();
+                    return false;
+                }
+            }
+        } else {
+            ce = cudaMemcpyAsync(vt.dst, vt.src + vt.src_off, vt.nbytes,
+                                 cudaMemcpyHostToDevice, upload_stream);
+            if (ce != cudaSuccess) {
+                fprintf(stderr, "[Tp3WeightLoader] overlay virtual copy failed: %s\n",
+                        cudaGetErrorString(ce));
+                free_all();
+                *out_weights = ResidentModelWeights();
+                return false;
+            }
+        }
+    }
+    if (!c.vtasks.empty()) {
+        ce = upload_stream ? cudaStreamSynchronize(upload_stream)
+                           : cudaDeviceSynchronize();
+        if (ce != cudaSuccess) {
+            fprintf(stderr, "[Tp3WeightLoader] overlay virtual copy sync failed: %s\n",
+                    cudaGetErrorString(ce));
+            free_all();
+            *out_weights = ResidentModelWeights();
+            return false;
+        }
+        fprintf(stderr, "[Tp3WeightLoader] MTP overlay converted %zu virtual tensors flushed\n",
+                c.vtasks.size());
+    }
+
+    // W10-A: convert drafter-only FP8/BF16 matrices to MXFP4 (MTP 40..42 + Markov).
+    for (const auto& j : c.mx_jobs) {
+        ce = dsv41_launch_fp8_to_mxfp4(j.fp8, j.sc, j.packed, j.mxs,
+                                       j.rows, j.cols, upload_stream);
+        if (ce != cudaSuccess) {
+            fprintf(stderr, "[Tp3WeightLoader] fp8_to_mxfp4(%d,%d) failed: %s\n",
+                    j.rows, j.cols, cudaGetErrorString(ce));
+            free_all();
+            *out_weights = ResidentModelWeights();
+            return false;
+        }
+    }
+    for (const auto& j : c.mx_bf16_jobs) {
+        ce = dsv41_launch_bf16_to_mxfp4(j.src, j.packed, j.mxs,
+                                        j.rows, j.cols, upload_stream);
+        if (ce != cudaSuccess) {
+            fprintf(stderr, "[Tp3WeightLoader] bf16_to_mxfp4(%d,%d) failed: %s\n",
+                    j.rows, j.cols, cudaGetErrorString(ce));
+            free_all();
+            *out_weights = ResidentModelWeights();
+            return false;
+        }
+    }
+
     // Pre-pack all Fp8Block32Mat scales into cuBLASLt VEC32_UE8M0 layout.
     for (const auto& j : c.lt_jobs) {
         if (!j.lt) continue;
@@ -1704,6 +2301,7 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
         return false;
     }
 
+    if (pc_rec) pc->record_device("loader.slab", slab, total_bytes);
     out_weights->total_device_bytes = total_bytes;
     return true;
 }

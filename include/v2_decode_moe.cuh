@@ -1,0 +1,925 @@
+#pragma once
+// One TP=4 rank. CUDA 13, -std=c++17 -arch=sm_121a -lcuda.
+// Input and intermediate are block-32 E4M3 + UE8M0. Weights are native
+// E2M1, low nibble first. Prefill and decode share the Module 1 weights.
+#include "v2_tma_moe.cuh"
+#include "v2_pdl.cuh"
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_fp4.h>
+#include <cstdint>
+#include <cmath>
+#include <cstdlib>
+
+namespace v2_moe {
+namespace decode {
+
+using u8 = uint8_t;
+using bf16 = __nv_bfloat16;
+constexpr int TopK = K, MaxM = 128, MaxPairs = TopK * MaxM;
+constexpr int R13 = 2 * I, N13 = H / 32, N2 = I / 32;
+constexpr int W13Bytes = R13 * H / 2, W2Bytes = H * I / 2;
+// The router emits TopK distinct expert IDs for each token. Store the
+// (token, coefficient) rows in expert order. Each GPU plan is mutable
+// between graph replays. The input/output pointers and M stay fixed.
+struct Group {
+    int expert, begin, count, reserved;
+};
+// Spark 4 measured: 5..8-row single-tile path is bit-exact but SLOWER on
+// correlated M=5..14 (gate_up loses SM parallelism; the 4-row split re-read
+// hits L2). Default keeps the 4-row split; compile with
+// -DDSV41_DEC_MAX_TILE_ROWS=8 to select the wide-tile path.
+#ifndef DSV41_DEC_MAX_TILE_ROWS
+#define DSV41_DEC_MAX_TILE_ROWS 8
+#endif
+constexpr int MaxTileRows = DSV41_DEC_MAX_TILE_ROWS;
+static_assert(MaxTileRows == 4 || MaxTileRows == 8, "decode tile width");
+__host__ __device__ inline int tile_rows(int rem, int max_tile_rows = 4) {
+    if (rem <= max_tile_rows) return rem;
+    if (rem <= 2 * max_tile_rows) return (rem + 1) / 2;
+    return max_tile_rows;
+}
+struct Plan {
+    // tile_count is the device work count: one tile per active expert,
+    // with additional tiles only for groups of more than eight rows.
+    int active, tile_count;
+    int token[MaxPairs];
+    float route[MaxPairs];
+    int order[MaxPairs];
+    Group groups[MaxPairs];
+    int max_tile_rows;
+
+    __host__ __device__ int tiles() const { return tile_count; }
+    __host__ __device__ int tile_width() const {
+        return max_tile_rows > 0 ? max_tile_rows : 4;
+    }
+
+    // Single-writer helpers for constructing a plan from sorted routes.
+    // Zero-initialize first. Fill token[] and route[] in the same order.
+    // The router can also write this POD directly without the helpers.
+    __host__ __device__ bool append(int expert, int begin, int count) {
+        if (expert < 0 || expert >= E || count < 1 || count > MaxPairs || begin < 0 ||
+            begin > MaxPairs - count)
+            return false;
+        if (tiles()) {
+            Group prev = groups[tiles() - 1];
+            if (expert <= prev.expert || begin != prev.begin + prev.count) return false;
+        } else if (begin)
+            return false;
+        int at = tiles();
+        // Up to eight rows share one expert weight stream. Larger groups are
+        // balanced across two tiles so paired W2 work can reuse K blocks.
+        const int mt = tile_width();
+        while (count > 0) {
+            int rows = tile_rows(count, mt);
+            groups[at++] = {expert, begin, rows, 0};
+            begin += rows;
+            count -= rows;
+        }
+        ++active;
+        tile_count = at;
+        return true;
+    }
+    // W13 runs split experts first with their tiles adjacent to reuse
+    // weights in L2, then heavy single tiles. W2 stays in expert order.
+    __host__ __device__ bool finish(int m) {
+        if (m < 1 || m > MaxM || !tiles()) return false;
+        Group last = groups[tiles() - 1];
+        if (last.begin + last.count != m * TopK) return false;
+        int pos = 0;
+        for (int size = MaxTileRows + 1; size >= 1; --size)
+            for (int j = 0; j < tiles(); j++) {
+                bool split = (j && groups[j].expert == groups[j - 1].expert) ||
+                             (j + 1 < tiles() && groups[j].expert == groups[j + 1].expert);
+                if ((split ? MaxTileRows + 1 : groups[j].count) == size) order[pos++] = j;
+            }
+        return true;
+    }
+};
+struct ScaleTable {
+    const u8 *data;
+    int stride; // bytes per expert, including headers
+};
+struct Params {
+    // Borrow Module 1's allocations as-is. No weight workspace or copy.
+    const u8 *w1_packed, *w3_packed; // each [E,H/128,I,64]
+    const u8 *w2_packed;             // [E,4,H,64] then [E,H/2,64]
+    ScaleTable z13, z2;              // gate then up per expert, down separately
+    const Plan *plan;
+    const u8 *x, *xs;    // [M,H], [M,H/32]
+    u8 *y, *ys;          // scratch [6*M,I] (2-byte aligned), [6*M,I/32]
+    const float *shared; // [M,H], nullable
+    bf16 *out;           // [M,H]
+    int m;
+    // Wave 16-B: 0 disables the new L2 prefetch / PDL paths (bit-identical
+    // to the previous kernel schedule). Host launchers fill these from env.
+    int pf_dist;
+    int pdl;
+};
+
+// One header per row, mode in [31:30], minimum in [29:22]. The
+// remaining bits hold a word offset or inline data. Delta bit planes
+// have one bit per K block. W2 needs just 4/6/8 bytes per packed row.
+template <int N> struct Codec {
+    static_assert(N == N2 || N == N13);
+    static constexpr int rows = N == N2 ? H : R13;
+    static constexpr int fixed = rows * (N == N2 ? 8 : 4);
+    static constexpr int cap = fixed + rows * ((N + 3) & ~3);
+    __host__ __device__ static int bytes(int mode) {
+        if (mode == 3) return 4 + ((N + 3) & ~3);
+        return 4 + (N == N2 ? mode * 2 : (mode + 1) * 20);
+    }
+    __device__ static void encode(u8 *z, int r, const u8 *src, int *next, int *hist) {
+        unsigned lo = 255, hi = 0;
+        for (int k = 0; k < N; k++) {
+            lo = min(lo, unsigned(src[k]));
+            hi = max(hi, unsigned(src[k]));
+        }
+        unsigned d = hi - lo, mode = d <= 1 ? 0 : d <= 3 ? 1 : d <= 7 ? 2 : 3;
+        if (hist) atomicAdd(hist + mode, 1);
+        u32 header = (mode << 30) | (lo << 22);
+        if (mode == 3) {
+            int off = atomicAdd(next, (N + 3) / 4);
+            header |= off;
+            for (int j = 0; j < N; j++) z[fixed + off * 4 + j] = src[j];
+        } else if constexpr (N == N2) {
+            u32 a = 0, b = 0, c = 0;
+#pragma unroll
+            for (int k = 0; k < N2; k++) {
+                unsigned v = src[k] - lo;
+                a |= (v & 1) << k;
+                b |= ((v >> 1) & 1) << k;
+                c |= (v >> 2) << k;
+            }
+            header |= a | ((b & 3) << 18) | ((c & 3) << 20);
+            if (mode >= 1) reinterpret_cast<uint16_t *>(z + 4 * rows)[r] = b >> 2;
+            if (mode == 2) reinterpret_cast<uint16_t *>(z + 6 * rows)[r] = c >> 2;
+        } else {
+            int off = atomicAdd(next, 5 * (mode + 1));
+            header |= off;
+            u32 *p = reinterpret_cast<u32 *>(z + fixed) + off;
+            for (int j = 0; j < 5; j++) {
+                u32 a = 0, b = 0, c = 0;
+#pragma unroll
+                for (int k = 0; k < 32; k++) {
+                    unsigned v = src[j * 32 + k] - lo;
+                    a |= (v & 1) << k;
+                    b |= ((v >> 1) & 1) << k;
+                    c |= (v >> 2) << k;
+                }
+                p[j] = a;
+                if (mode >= 1) p[5 + j] = b;
+                if (mode == 2) p[10 + j] = c;
+            }
+        }
+        reinterpret_cast<u32 *>(z)[r] = header;
+    }
+    const u8 *z;
+    u32 head;
+    int r;
+    u32 a, b, c;
+    __device__ Codec(const u8 *arena, int row)
+        : z(arena), head(reinterpret_cast<const u32 *>(arena)[row]), r(row), a(0), b(0), c(0) {}
+    __device__ __forceinline__ const u32 *payload() const {
+        return reinterpret_cast<const u32 *>(z + fixed) + (head & 0x3fffff);
+    }
+    // Load once per 32 K blocks, then consume from registers.
+    __device__ __forceinline__ void load(int chunk) {
+        u32 mode = head >> 30;
+        if constexpr (N == N2) {
+            a = head;
+            if (mode == 1 || mode == 2)
+                b = ((head >> 18) & 3) | (u32(reinterpret_cast<const uint16_t *>(z + 4 * rows)[r]) << 2);
+            if (mode == 2)
+                c = ((head >> 20) & 3) | (u32(reinterpret_cast<const uint16_t *>(z + 6 * rows)[r]) << 2);
+        } else {
+            const u32 *p = payload() + chunk;
+            a = p[0];
+            if (mode == 1 || mode == 2) b = p[5];
+            if (mode == 2) c = p[10];
+        }
+    }
+    __device__ __forceinline__ u32 get(int k) const {
+        if ((head >> 30) == 3) return reinterpret_cast<const u8 *>(payload())[k];
+        u32 i = k & 31;
+        return ((head >> 22) & 255) + ((a >> i) & 1) + 2 * ((b >> i) & 1) + 4 * ((c >> i) & 1);
+    }
+};
+using C13 = Codec<N13>;
+using C2 = Codec<N2>;
+
+// Scale-only setup. Source rows match the raw inputs of Module 1:
+// [E,I,N13] for gate and up separately or [E,H,N2] for down.
+// C13 stores both matrices' records in the original gate,up order.
+template <int N> static __global__ void pack_scales(const u8 *src, const u8 *up, u8 *dst,
+                                                     int *next, int *hist) {
+    using C = Codec<N>;
+    int r = blockIdx.x * blockDim.x + threadIdx.x, e = blockIdx.y;
+    if (r >= C::rows) return;
+    const u8 *row;
+    if constexpr (N == N13)
+        row = (r < I ? src : up) + (e * I + r % I) * N;
+    else
+        row = src + (e * H + r) * N;
+    C::encode(dst + size_t(e) * C::cap, r, row, next + e, hist);
+}
+// Temporary arena is E*C::cap bytes. next[E] counts payload words
+// beyond the fixed region. Keep only fixed + 4*max(next) bytes per
+// expert after encoding, using cudaMemcpy2D from pitch C::cap.
+template <int N>
+inline cudaError_t prepare_scales(u8 *arena, const u8 *src, const u8 *up, int *next, int *hist,
+                                  cudaStream_t s) {
+    using C = Codec<N>;
+    if (!arena || !src || !next || (N == N13 && !up)) return cudaErrorInvalidValue;
+    cudaError_t err = cudaMemsetAsync(next, 0, sizeof(int) * E, s);
+    if (err != cudaSuccess) return err;
+    if (hist && (err = cudaMemsetAsync(hist, 0, 4 * sizeof(int), s)) != cudaSuccess) return err;
+    pack_scales<N><<<dim3((C::rows + 127) / 128, E), 128, 0, s>>>(src, up, arena, next, hist);
+    return cudaGetLastError();
+}
+
+struct Vec {
+    u32 a[8];
+};
+__device__ __forceinline__ Vec stream_weight(const void *p) {
+    Vec v;
+    asm("ld.global.nc.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=r"(v.a[0]), "=r"(v.a[1]), "=r"(v.a[2]), "=r"(v.a[3]), "=r"(v.a[4]), "=r"(v.a[5]),
+          "=r"(v.a[6]), "=r"(v.a[7])
+        : "l"(p));
+    return v;
+}
+__device__ __forceinline__ float scale(unsigned e) {
+    u32 v = e << 23;
+    asm("{ .reg .pred t; setp.eq.u32 t,%1,0; selp.u32 %0,0x00400000,%0,t; "
+        "setp.eq.u32 t,%1,255; selp.u32 %0,0x7fc00000,%0,t; }"
+        : "+r"(v)
+        : "r"(e));
+    return __uint_as_float(v);
+}
+__device__ __forceinline__ float activation(const u8 *p, const u8 *s) {
+    u32 v;
+    asm("{ .reg .b64 pol; createpolicy.fractional.L2::evict_last.b64 pol, 1.0; "
+        "ld.global.nc.L2::cache_hint.u8 %0,[%1],pol; }"
+        : "=r"(v)
+        : "l"(p));
+    return __half2float(__nv_cvt_fp8_to_halfraw((u8)v, __NV_E4M3)) * scale(*s);
+}
+__device__ __forceinline__ float2 activation_pair(const u8 *p, const u8 *s) {
+    uint16_t v;
+    asm("{ .reg .b64 pol; createpolicy.fractional.L2::evict_last.b64 pol, 1.0; "
+        "ld.global.nc.L2::cache_hint.u16 %0,[%1],pol; }"
+        : "=h"(v)
+        : "l"(p));
+    float2 a = __half22float2(__nv_cvt_fp8x2_to_halfraw2(v, __NV_E4M3));
+    float factor = scale(*s);
+    return {a.x * factor, a.y * factor};
+}
+__device__ __forceinline__ float round_bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+__device__ __forceinline__ void quant(float g, float u, float route, u8 *y, u8 *ys, int lane) {
+    g = fminf(round_bf(g), 10.f);
+    u = fmaxf(-10.f, fminf(round_bf(u), 10.f));
+    float v = round_bf((g / (1.f + expf(-g))) * u * route);
+    float a = fabsf(v);
+#pragma unroll
+    for (int d = 16; d; d >>= 1) a = fmaxf(a, __shfl_xor_sync(~0u, a, d));
+    u32 b = __float_as_uint(fmaxf(a, 1.e-4f) * (1.f / 448.f));
+    unsigned e = min(254u, (b + 0x7fffff) >> 23);
+    if (lane == 0) *ys = e;
+    y[lane] = __nv_cvt_float_to_fp8(v / scale(e), __NV_SATFINITE, __NV_E4M3);
+}
+
+// Even lanes own the lower channels, odd lanes the upper channels.
+// Use this permutation both for scale lookup and for the final stores.
+template <int Half> __device__ __forceinline__ int channel(int lane) {
+    return (lane >> 1) + (lane & 1) * Half;
+}
+
+// Each lane accumulates a complete column in increasing K order.
+// Only the weight loads are split across pairs of lanes.
+template <int T, bool First, bool SharedAct = true>
+__device__ __forceinline__ void project(const Params &p, int e, int col, int start, float (&g)[T],
+                                        int count = T) {
+    constexpr int N = First ? N13 : N2;
+    using C = Codec<N>;
+    int lane = threadIdx.x % 32;
+    ScaleTable table = First ? p.z13 : p.z2;
+    const u8 *z = table.data + e * table.stride;
+    int l = First ? lane : lane % 16;
+    constexpr int Half = First ? 16 : 8;
+    int ch = channel<Half>(l);
+    C sg(z, col + ch);
+    constexpr int R = First ? I : H;
+    const u8 *base = First ? (col < I ? p.w1_packed : p.w3_packed) : p.w2_packed;
+    const u8 *ptr = base + (e * (N / 4) * R + (First ? col % I : col)) * 64;
+    // k counts groups of 32 weights. Each pair reads one 64-byte row
+    // from the lower channels, then another with lane order reversed.
+    // Each load spans 1 KiB per W13 warp or 512 B per W2 half-warp.
+    auto fetch = [&](int k) {
+        const int sector = (k & 2) ? 2 * Half + (l ^ 1) : l;
+        const bool tail = !First && k == (I / 128) * 4;
+        const u8* addr = tail
+            ? base + E * (I / 128) * H * 64 + (e * H + col + ch) * 32
+            : ptr + (k / 4) * R * 64 + sector * 32;
+        Vec out = stream_weight(addr);
+        if (p.pf_dist > 0) {
+            const int ka = k + p.pf_dist;
+            if (ka < N && (l & 3) == 0) {
+                const bool tail_a = !First && ka == (I / 128) * 4;
+                const int sector_a = (ka & 2) ? 2 * Half + (l ^ 1) : l;
+                const u8* pa = tail_a
+                    ? base + E * (I / 128) * H * 64 + (e * H + col + ch) * 32
+                    : ptr + (ka / 4) * R * 64 + sector_a * 32;
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(pa));
+            }
+        }
+        return out;
+    };
+    // Unequal half-warps reuse a valid input for inactive positions.
+    // stage2 masks these positions before adding to any output.
+    int xrow[T];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        xrow[t] = First ? p.plan->token[start + t] : start + (t < count ? t : 0);
+        g[t] = 0;
+    }
+    // Prefetch one K128 block of weights and D K64 activation vectors.
+    // A W2 half-warp loads two neighboring FP8 values per lane.
+    constexpr int D = First ? 2 : 1;
+    Vec weights[2];
+    float act[T][2 * D], act1[T][2 * D];
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        weights[k] = fetch(2 * k);
+    }
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+#pragma unroll
+        for (int k = 0; k < 2 * D; k++) {
+            int j = xrow[t] * N + k;
+            if constexpr (First) {
+                act[t][k] = activation(p.x + j * 32 + l, p.xs + j);
+            } else {
+                float2 pair = activation_pair(p.y + j * 32 + l * 2, p.ys + j);
+                act[t][k] = pair.x;
+                act1[t][k] = pair.y;
+            }
+        }
+    }
+    sg.load(0);
+
+#pragma unroll(First && (T == 1 || T == 3) ? 2 : 1)
+    for (int k = 0; k < N; k += 2) {
+        if constexpr (First) {
+            if (k && !(k & 31)) {
+                sg.load(k / 32);
+            }
+        }
+        // For two channels A,B the even lane holds A.lo,B.hi
+        // and the odd lane A.hi,B.lo. Exchange the high halves
+        // and retain them for the next iteration (k + 2).
+        Vec v = weights[0];
+        if (!(k & 2)) {
+            if (k + 2 < N) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    u32 a = v.a[i], b = weights[1].a[i];
+                    v.a[i] = (lane & 1) ? b : a;
+                    weights[1].a[i] = __shfl_xor_sync(~0u, (lane & 1) ? a : b, 1);
+                }
+            }
+        } else {
+            v = weights[1];
+        }
+        if (k + 4 < N) {
+            if (k & 2) weights[1] = fetch(k + 4);
+            else weights[0] = fetch(k + 4);
+        }
+#pragma unroll
+        for (int b = 0; b < 2; b++) {
+            float gs = scale(sg.get(k + b));
+            float a[T], a1[T];
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                a[t] = act[t][0];
+#pragma unroll
+                for (int i = 0; i < 2 * D - 1; i++) act[t][i] = act[t][i + 1];
+                if constexpr (!First) {
+                    a1[t] = act1[t][0];
+#pragma unroll
+                    for (int i = 0; i < 2 * D - 1; i++) act1[t][i] = act1[t][i + 1];
+                }
+                if (k + 2 * D < N) {
+                    int j = xrow[t] * N + k + b + 2 * D;
+                    if constexpr (First) {
+                        act[t][2 * D - 1] = activation(p.x + j * 32 + l, p.xs + j);
+                    } else {
+                        float2 pair = activation_pair(p.y + j * 32 + l * 2, p.ys + j);
+                        act[t][2 * D - 1] = pair.x;
+                        act1[t][2 * D - 1] = pair.y;
+                    }
+                }
+            }
+            // For three routed rows, a shared-memory broadcast of
+            // four floats amortizes the two warp synchronizations.
+            // The two warps (or W2 half-warps) have separate rows.
+            constexpr bool Broadcast = (T >= 3 && T <= 8) && SharedAct;
+            __shared__ __align__(16) float tile[2][T][32];
+            int group = First ? threadIdx.x / 32 : threadIdx.x / 16;
+            if constexpr (Broadcast) {
+                __syncwarp();
+#pragma unroll
+                for (int t = 0; t < T; t++) {
+                    if constexpr (First) tile[group][t][l] = a[t];
+                    else reinterpret_cast<float2 *>(tile[group][t])[l] = {a[t], a1[t]};
+                }
+                __syncwarp();
+            }
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                float2 w1 = __half22float2(
+                    __nv_cvt_fp4x2_to_halfraw2(u8(v.a[b * 4 + j / 4] >> (8 * (j % 4))), __NV_E2M1));
+
+#pragma unroll
+                for (int t = 0; t < T; t++) {
+                    float lo, hi;
+                    if constexpr (Broadcast) {
+                        float4 four = reinterpret_cast<float4 *>(tile[group][t])[j / 2];
+                        lo = j & 1 ? four.z : four.x;
+                        hi = j & 1 ? four.w : four.y;
+                    } else {
+                        lo = __shfl_sync(~0u, a[t], First ? 2 * j : j, First ? 32 : 16);
+                        hi = __shfl_sync(~0u, First ? a[t] : a1[t], First ? 2 * j + 1 : j, First ? 32 : 16);
+                    }
+                    g[t] = __fmaf_rn(w1.x * gs, lo, g[t]);
+                    g[t] = __fmaf_rn(w1.y * gs, hi, g[t]);
+                }
+            }
+        }
+    }
+}
+
+template <int T, bool SharedAct = true>
+__device__ __forceinline__ void stage1(const Params &p, int e, int block, int start) {
+    float g[T];
+    // Warp 0 owns the gate, warp 1 the up projection. Only the
+    // completed up values cross warps, with one rendezvous per CTA.
+    __shared__ float up[T][32];
+    project<T, true, SharedAct>(p, e, block * 32 + (threadIdx.x / 32) * I, start, g);
+    if (threadIdx.x >= 32) {
+#pragma unroll
+        for (int t = 0; t < T; t++) up[t][threadIdx.x % 32] = g[t];
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+#pragma unroll
+        for (int j = 0; j < T; j++) {
+            int q = (start + j) * N2 + block;
+            quant(g[j], up[j][threadIdx.x], p.plan->route[start + j], p.y + q * 32, p.ys + q,
+                  channel<16>(threadIdx.x));
+        }
+    }
+}
+// engine_tp3 supplies the guaranteed limit from the device plan builder.
+// Generic callers retain the full switch, including externally built plans.
+template<int Limit = 8>
+static __global__ void gate_up(Params p) {
+    if (p.pdl) aldrise_dsv41::pdl::trigger();
+    int id = blockIdx.x / N2, b = blockIdx.x % N2;
+    if (id >= p.plan->tiles()) return;
+    Group a = p.plan->groups[p.plan->order[id]];
+    switch (a.count) {
+#if DSV41_DEC_MAX_TILE_ROWS >= 8
+    case 8: if constexpr (Limit >= 8) stage1<8>(p, a.expert, b, a.begin); break;
+#endif
+    case 7: if constexpr (Limit >= 7) stage1<7>(p, a.expert, b, a.begin); break;
+    case 6: if constexpr (Limit >= 6) stage1<6>(p, a.expert, b, a.begin); break;
+    case 5: if constexpr (Limit >= 5) stage1<5>(p, a.expert, b, a.begin); break;
+    case 4:
+        stage1<4>(p, a.expert, b, a.begin);
+        break;
+    case 3:
+        // Shared activation broadcasts favor sustained multi-row work.
+        // For sparse routing, keep the occasional long tile in registers.
+        if (p.plan->tiles() * 2 < p.m * TopK)
+            stage1<3>(p, a.expert, b, a.begin);
+        else
+            stage1<3, false>(p, a.expert, b, a.begin);
+        break;
+    case 2:
+        stage1<2>(p, a.expert, b, a.begin);
+        break;
+    case 1:
+        stage1<1>(p, a.expert, b, a.begin);
+        break;
+    }
+}
+// The lower half warp owns 16 columns. The upper half evaluates the
+// next tile for the same columns. Finish all adds from A before B.
+template <int T, int M>
+__device__ __forceinline__ void stage2(const Params &p, int col, Group a, Group b, float (&sum)[M]) {
+    Group cur = (threadIdx.x < 16 ? a : b);
+    float g[T];
+    project<T, false>(p, cur.expert, col, cur.begin, g, cur.count);
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        int tok = t < a.count ? p.plan->token[a.begin + t] : -1;
+#pragma unroll
+        for (int j = 0; j < M; j++)
+            if (j == tok) sum[j] = __fadd_rn(sum[j], g[t]);
+    }
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        int tok = t < b.count ? p.plan->token[b.begin + t] : -1;
+        float v = __shfl_down_sync(~0u, g[t], 16);
+#pragma unroll
+        for (int j = 0; j < M; j++)
+            if (j == tok) sum[j] = __fadd_rn(sum[j], v);
+    }
+}
+template <int M, int Limit = 8> static __global__ void down(Params p) {
+    if (p.pdl) aldrise_dsv41::pdl::trigger();
+    int col = blockIdx.x * 16, h = col + channel<8>(threadIdx.x);
+    float sum[M] = {};
+    // Wave 16-B: while gate_up finishes, prefetch the first tile pair's W2
+    // weight rows into L2 (plan was produced before gate_up started).
+    if (p.pdl && p.plan->tiles() > 0) {
+        const int lane = threadIdx.x & 31, l = lane % 16;
+        const int ch = channel<8>(l);
+        const int ntiles = p.plan->tiles();
+        // threadIdx.x < 16 owns tile id+0, >=16 owns tile id+1 for pair 0.
+        const int grp = threadIdx.x < 16 ? 0 : 1;
+        if (grp < ntiles && (l & 3) == 0) {
+            const Group cur = p.plan->groups[grp];
+            const int e = cur.expert;
+            const u8* base = p.w2_packed;
+            const u8* ptr = base + (e * (N2 / 4) * H + col) * 64;
+            for (int k = 0; k < N2; k += 4) {
+                const u8* pa = ptr + (k / 4) * H * 64 + l * 32;
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(pa));
+                const u8* pb = ptr + (k / 4) * H * 64 + (16 + (l ^ 1)) * 32;
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(pb));
+            }
+            constexpr int Full = I / 128;
+            const u8* pt = base + E * Full * H * 64 + (e * H + col + ch) * 32;
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(pt));
+        }
+        aldrise_dsv41::pdl::wait();
+    }
+    for (int id = 0; id < p.plan->tiles(); id += 2) {
+        Group a = p.plan->groups[id];
+        Group b = id + 1 < p.plan->tiles() ? p.plan->groups[id + 1] : Group{a.expert, a.begin, 0, 0};
+        switch (max(a.count, b.count)) {
+#if DSV41_DEC_MAX_TILE_ROWS >= 8
+        case 8:
+            if constexpr (Limit >= 8) stage2<8>(p, col, a, b, sum);
+            break;
+#endif
+        case 7:
+            if constexpr (Limit >= 7) stage2<7>(p, col, a, b, sum);
+            break;
+        case 6:
+            if constexpr (Limit >= 6) stage2<6>(p, col, a, b, sum);
+            break;
+        case 5:
+            if constexpr (Limit >= 5) stage2<5>(p, col, a, b, sum);
+            break;
+        case 4:
+            stage2<4>(p, col, a, b, sum);
+            break;
+        case 3:
+            stage2<3>(p, col, a, b, sum);
+            break;
+        case 2:
+            stage2<2>(p, col, a, b, sum);
+            break;
+        case 1:
+            stage2<1>(p, col, a, b, sum);
+            break;
+        }
+    }
+    if (threadIdx.x >= 16) return;
+#pragma unroll
+    for (int t = 0; t < M; t++)
+        if (t < p.m) {
+            int idx = t * H + h;
+            p.out[idx] = __float2bfloat16_rn(__fadd_rn(sum[t], p.shared ? p.shared[idx] : 0.f));
+        }
+}
+
+// Input and output may not alias. On one rank shared is added after
+// all routed terms. The output is rounded once to BF16. No allocation,
+// host count read, stream synchronization or workspace reset is needed.
+// W11-A: split launch entry points so the shared expert can run on a
+// side stream concurrently with route/plan/gate_up, and down can wait for
+// both gate_up (stream order) and the shared expert (event) without
+// changing a single arithmetic operation.
+// Wave 16-B: DSV41_DEC_MOE_PF=<n> overrides the L2 prefetch distance
+// (0 disables; unset = 8 for M<=4 verify widths, 0 for wide M>4).
+inline int decode_moe_pf_env() {
+    static const int v = []() {
+        const char* e = std::getenv("DSV41_DEC_MOE_PF");
+        if (e && e[0] >= '0' && e[0] <= '9') return std::atoi(e);
+        return -1;
+    }();
+    return v;
+}
+inline int decode_moe_pf_for_m(int m) {
+    const int v = decode_moe_pf_env();
+    if (v >= 0) return v;
+    // W32 measured 702.3 -> 682.8 us at M=6, but regressions at M=7,8.
+    // Keep the existing global override and stock M=1..4 policy.
+    static const bool pf6 = [] {
+        const char* e = std::getenv("DSV41_W48_PF6");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return m <= 1 ? 0 : (m <= 4 || (m == 6 && pf6) ? 2 : 0);
+}
+// PDL in gate_up->down is opt-in (DSV41_DEC_MOE_PDL=1 or DSV41_PDL=1):
+// it was bit-exact but neutral/slightly negative on RTX PRO 6000 A/B.
+inline bool decode_moe_pdl_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("DSV41_DEC_MOE_PDL");
+        if (e && e[0]) return std::atoi(e) != 0;
+        const char* g = std::getenv("DSV41_PDL");
+        return g && g[0] == '1' && !g[1];
+    }();
+    return v;
+}
+
+// Wave 53-A: DSV41_W53_B1_MOE=1 enables compact zero-tail gate_up (pf=2 for
+// M=1..7, keeping L2::evict_last on activations & evict_first.v8.u32 on
+// weights) and SMEM WPC=3 down (320 x 3 = 960 warps = 20 warps/SM exact).
+inline bool w53_b1_moe_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W53_B1_MOE");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+
+template <int Limit = 4>
+static __global__ void gate_up_w53_compact(Params p) {
+    if (p.pdl) aldrise_dsv41::pdl::trigger();
+    const int ntiles = p.plan->tiles();
+    const int total = ntiles * N2;
+    for (int idx = blockIdx.x; idx < total; idx += gridDim.x) {
+        const int id = idx / N2, b = idx - id * N2;
+        const Group a = p.plan->groups[p.plan->order[id]];
+        switch (a.count) {
+#if DSV41_DEC_MAX_TILE_ROWS >= 8
+        case 8: if constexpr (Limit >= 8) stage1<8>(p, a.expert, b, a.begin); break;
+#endif
+        case 7: if constexpr (Limit >= 7) stage1<7>(p, a.expert, b, a.begin); break;
+        case 6: if constexpr (Limit >= 6) stage1<6>(p, a.expert, b, a.begin); break;
+        case 5: if constexpr (Limit >= 5) stage1<5>(p, a.expert, b, a.begin); break;
+        case 4: stage1<4>(p, a.expert, b, a.begin); break;
+        case 3:
+            if (ntiles * 2 < p.m * TopK) stage1<3>(p, a.expert, b, a.begin);
+            else stage1<3, false>(p, a.expert, b, a.begin);
+            break;
+        case 2: stage1<2>(p, a.expert, b, a.begin); break;
+        case 1: stage1<1>(p, a.expert, b, a.begin); break;
+        }
+        if (idx + gridDim.x < total) __syncthreads();
+    }
+}
+
+// WPC=3 warps/CTA on H/16=320 CTAs -> 960 warps (20.0 warps/SM on 48-SM GB10).
+// Accumulates in dynamic SMEM s_sum[WPC][M][16] (0 register sum[M], 0 spills).
+template <int WPC, int Limit = 4>
+static __global__ void down_w53_smem(Params p) {
+    extern __shared__ float smem_sum[];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col = blockIdx.x * 16;
+    const int h = col + channel<8>(lane);
+    const int M = p.m;
+    float* my_sum = smem_sum + warp * M * 16;
+    if (lane < 16) {
+        for (int t = 0; t < M; ++t) my_sum[t * 16 + lane] = 0.f;
+    }
+    __syncwarp();
+    const int ntiles = p.plan->tiles();
+    auto step_pair = [&](Group a, Group b, auto T_tag) {
+        constexpr int T = decltype(T_tag)::value;
+        Group cur = (lane < 16 ? a : b);
+        float g[T];
+        project<T, false, (WPC == 1)>(p, cur.expert, col, cur.begin, g, cur.count);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = __shfl_down_sync(~0u, g[t], 16);
+            if (lane < 16) {
+                if (t < a.count) {
+                    int tok = p.plan->token[a.begin + t];
+                    my_sum[tok * 16 + lane] = __fadd_rn(my_sum[tok * 16 + lane], g[t]);
+                }
+                if (t < b.count) {
+                    int tok = p.plan->token[b.begin + t];
+                    my_sum[tok * 16 + lane] = __fadd_rn(my_sum[tok * 16 + lane], v);
+                }
+            }
+        }
+    };
+    for (int id = warp * 2; id < ntiles; id += WPC * 2) {
+        Group a = p.plan->groups[id];
+        Group b = (id + 1 < ntiles) ? p.plan->groups[id + 1] : Group{a.expert, a.begin, 0, 0};
+        switch (max(a.count, b.count)) {
+#if DSV41_DEC_MAX_TILE_ROWS >= 8
+        case 8: if constexpr (Limit >= 8) step_pair(a, b, std::integral_constant<int, 8>{}); break;
+#endif
+        case 7: if constexpr (Limit >= 7) step_pair(a, b, std::integral_constant<int, 7>{}); break;
+        case 6: if constexpr (Limit >= 6) step_pair(a, b, std::integral_constant<int, 6>{}); break;
+        case 5: if constexpr (Limit >= 5) step_pair(a, b, std::integral_constant<int, 5>{}); break;
+        case 4: step_pair(a, b, std::integral_constant<int, 4>{}); break;
+        case 3: step_pair(a, b, std::integral_constant<int, 3>{}); break;
+        case 2: step_pair(a, b, std::integral_constant<int, 2>{}); break;
+        case 1: step_pair(a, b, std::integral_constant<int, 1>{}); break;
+        }
+    }
+    if constexpr (WPC > 1) __syncthreads();
+    if (warp != 0 || lane >= 16) return;
+    for (int t = 0; t < M; ++t) {
+        float acc = smem_sum[t * 16 + lane];
+#pragma unroll
+        for (int w = 1; w < WPC; ++w)
+            acc = __fadd_rn(acc, smem_sum[w * M * 16 + t * 16 + lane]);
+        int idx = t * H + h;
+        p.out[idx] = __float2bfloat16_rn(__fadd_rn(acc, p.shared ? p.shared[idx] : 0.f));
+    }
+}
+
+inline cudaError_t launch_v2_decode_moe_gate_up(Params p, cudaStream_t stream = nullptr, bool limit4 = false) {
+    if (p.m < 1 || p.m > MaxM) return cudaErrorInvalidValue;
+    if (w53_b1_moe_enabled() && p.m <= 8 && limit4) {
+        if (p.pf_dist <= 0) p.pf_dist = (p.m <= 7 ? 2 : 0);
+        p.pdl = 0;
+        if (p.m == 8) {
+            gate_up<4><<<p.m * TopK * N2, 64, 0, stream>>>(p);
+        } else {
+            const int g = (p.m == 1) ? 240 : ((p.m == 5 || p.m == 6) ? 192 : 144);
+            gate_up_w53_compact<4><<<g, 64, 0, stream>>>(p);
+        }
+        return cudaGetLastError();
+    }
+    if (p.pf_dist <= 0) p.pf_dist = decode_moe_pf_for_m(p.m);
+    p.pdl = decode_moe_pdl_enabled() ? 1 : 0;
+    if (limit4) gate_up<4><<<p.m * TopK * N2, 64, 0, stream>>>(p);
+    else gate_up<><<<p.m * TopK * N2, 64, 0, stream>>>(p);
+    return cudaGetLastError();
+}
+
+template <int M>
+inline cudaError_t launch_v2_decode_moe_down_cfg(Params p, cudaStream_t stream, bool limit4 = false) {
+    if constexpr (M <= 16) {
+        if (limit4 && !p.pdl) {
+            down<M, 4><<<H / 16, 32, 0, stream>>>(p);
+            return cudaGetLastError();
+        }
+    }
+    if (!p.pdl)
+        down<M><<<H / 16, 32, 0, stream>>>(p);
+    else {
+        cudaError_t e = aldrise_dsv41::pdl::launch(dim3(H / 16), dim3(32), 0, stream, down<M>, p);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaGetLastError();
+}
+
+inline cudaError_t launch_v2_decode_moe_down(Params p, cudaStream_t stream = nullptr, bool limit4 = false) {
+    if (p.m < 1 || p.m > MaxM) return cudaErrorInvalidValue;
+    if (w53_b1_moe_enabled() && p.m <= 7 && limit4 && !decode_moe_pdl_enabled()) {
+        p.pf_dist = 0;
+        p.pdl = 0;
+        const size_t smem = size_t(3) * p.m * 16 * sizeof(float);
+        down_w53_smem<3, 4><<<H / 16, 96, smem, stream>>>(p);
+        return cudaGetLastError();
+    }
+    if (p.pf_dist <= 0) p.pf_dist = decode_moe_pf_for_m(p.m);
+    p.pdl = decode_moe_pdl_enabled() ? 1 : 0;
+    // Wave 22-B: exact-width template dispatch keeps the same per-token FP32
+    // add order while removing inactive M slots from every inner loop.
+    if (p.m <= 8) {
+        switch (p.m) {
+        case 1: return launch_v2_decode_moe_down_cfg<1>(p, stream, limit4);
+        case 2: return launch_v2_decode_moe_down_cfg<2>(p, stream, limit4);
+        case 3: return launch_v2_decode_moe_down_cfg<3>(p, stream, limit4);
+        case 4: return launch_v2_decode_moe_down_cfg<4>(p, stream, limit4);
+        case 5: return launch_v2_decode_moe_down_cfg<5>(p, stream, limit4);
+        case 6: return launch_v2_decode_moe_down_cfg<6>(p, stream, limit4);
+        case 7: return launch_v2_decode_moe_down_cfg<7>(p, stream, limit4);
+        default: return launch_v2_decode_moe_down_cfg<8>(p, stream, limit4);
+        }
+    }
+    if (p.m <= 16) return launch_v2_decode_moe_down_cfg<16>(p, stream, limit4);
+    if (p.m <= 24) return launch_v2_decode_moe_down_cfg<24>(p, stream);
+    if (p.m <= 32) return launch_v2_decode_moe_down_cfg<32>(p, stream);
+    if (p.m <= 48) return launch_v2_decode_moe_down_cfg<48>(p, stream);
+    return launch_v2_decode_moe_down_cfg<64>(p, stream);
+}
+
+inline cudaError_t launch_v2_decode_moe(Params p, cudaStream_t stream = nullptr) {
+    auto err = launch_v2_decode_moe_gate_up(p, stream);
+    if (err != cudaSuccess) return err;
+    return launch_v2_decode_moe_down(p, stream);
+}
+} // namespace decode
+} // namespace v2_moe
+
+namespace v2_decode_moe = v2_moe::decode;
+
+namespace v2_moe::decode {
+// Small scalar plan. The engine supplies its Route48 type and legacy builder.
+// At most 96 pairs, hence prefix sums of independent 7-bit fields cannot carry.
+template<class Route>
+static __global__ void build_small_plan(Plan* __restrict__ plan,
+                                        const Route* __restrict__ routes, int m) {
+    constexpr unsigned mask = 0xffffffffu;
+    constexpr int warps = E / 32;
+    static_assert(E == 384 && TopK == 6);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ int cursor[E];
+    __shared__ unsigned totals[warps], classes[warps];
+    if (tid < E) cursor[tid] = 0;
+    const int row = tid / TopK, j = tid % TopK;
+    const int e = row < m ? routes[row].ids[j] : -1;
+    const float weight = row < m ? routes[row].w[j] : 0.f;
+    __syncthreads();
+    if (unsigned(e) < E) atomicAdd(cursor + e, 1);
+    __syncthreads();
+
+    // Process all experts concurrently. A tile belongs to one of five
+    // consecutive runs: split, four, three, two, one. The last run needs
+    // no counter because the tile index includes every preceding class.
+    const unsigned c = tid < E ? cursor[tid] : 0;
+    const unsigned n = (c + 3) / 4;
+    const unsigned sizes = c + (n << 7) + (unsigned(c != 0) << 14);
+    const unsigned cls = c > 4 ? n : c >= 2 ? 1u << (7 * (5 - c)) : 0;
+    unsigned ps = sizes, pc = cls;
+    #pragma unroll
+    for (int off = 1; off < 32; off *= 2) {
+        const unsigned a = __shfl_up_sync(mask, ps, off);
+        const unsigned b = __shfl_up_sync(mask, pc, off);
+        if (lane >= off) { ps += a; pc += b; }
+    }
+    if (tid < E && lane == 31) {
+        totals[warp] = ps;
+        classes[warp] = pc;
+    }
+    __syncthreads();
+    const unsigned a = lane < warps ? totals[lane] : 0;
+    const unsigned b = lane < warps ? classes[lane] : 0;
+    const unsigned all = __reduce_add_sync(mask, a);
+    const unsigned hist = __reduce_add_sync(mask, b);
+    ps += __reduce_add_sync(mask, lane < warp ? a : 0) - sizes;
+    pc += __reduce_add_sync(mask, lane < warp ? b : 0) - cls;
+    if (!tid) {
+        plan->active = all >> 14;
+        plan->tile_count = (all >> 7) & 127;
+        plan->max_tile_rows = 4;
+    }
+    if (c) {
+        int pos = ps & 127, tile = (ps >> 7) & 127;
+        cursor[tid] = pos;
+        const int key = c > 4 ? 0 : 5 - c;
+        int rank = key == 4 ? tile : 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int prior = (pc >> (7*k)) & 127;
+            if (key == 4) rank -= prior;
+            if (key == k) rank += prior;
+            if (key > k) rank += (hist >> (7*k)) & 127;
+        }
+        for (int rem = c; rem > 0; ++tile) {
+            const int len = tile_rows(rem, 4);
+            plan->groups[tile] = {tid, pos, len, 0};
+            plan->order[rank++] = tile;
+            pos += len;
+            rem -= len;
+        }
+    }
+    __syncthreads();
+    if (unsigned(e) < E) {
+        const int slot = atomicAdd(cursor + e, 1);
+        plan->token[slot] = row;
+        plan->route[slot] = weight;
+    }
+}
+
+template<class Route>
+inline auto plan_builder(int m, void (*legacy)(Plan*, const Route*, int)) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("DSV41_W54_PLAN_FAST");
+        return v && v[0] == '1' && !v[1];
+    }();
+    if (!enabled || m < 1 || m > 16) return legacy;
+    // At 33+ pairs two warps can claim slots in a different order.
+    // W53 interleaves the two tiles in each pair and reduces across
+    // three warps. Preserve its original slot assignment at M=6,7.
+    // The regular down kernel always visits whole tiles in expert order.
+    if ((m == 6 || m == 7) && w53_b1_moe_enabled() && !decode_moe_pdl_enabled())
+        return legacy;
+    return build_small_plan<Route>;
+}
+} // namespace v2_moe::decode

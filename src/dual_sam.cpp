@@ -151,7 +151,8 @@ void DualSamDrafter::sync_history(const int32_t* history, int len) {
 }
 
 int DualSamDrafter::propose(const int32_t* history_plus_anchor, int total_len,
-                            int32_t* out_draft_tokens, int max_draft) {
+                            int32_t* out_draft_tokens, int max_draft, int* match_len) {
+    if (match_len) *match_len = 0;
     if (!impl_ || !history_plus_anchor || !out_draft_tokens || total_len < 4 || max_draft <= 0)
         return 0;
     SlotSam& s = impl_->sam;
@@ -239,6 +240,7 @@ int DualSamDrafter::propose(const int32_t* history_plus_anchor, int total_len,
         for (int32_t i = 0; i < copy_n; ++i) {
             out_draft_tokens[i] = s.toks[best_pos + 1 + i];
         }
+        if (match_len) *match_len = best_ml;
         return copy_n;
     }
 

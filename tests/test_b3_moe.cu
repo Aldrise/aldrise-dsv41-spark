@@ -68,114 +68,6 @@ __global__ void quant_act_ref_kernel(
     if (lane == 0) x_scale[row * nb + blk] = sc;
 }
 
-__global__ void tc_fp8_gemm_small_m_kernel(
-    const uint8_t* __restrict__ A,
-    const uint8_t* __restrict__ As,
-    const uint8_t* __restrict__ W,
-    const uint8_t* __restrict__ Ws,
-    float* __restrict__ C,
-    int M, int N, int K, int splitk, int kpart
-) {
-    constexpr int KC = 128;
-    constexpr int SA_S = KC + 16;
-    constexpr int SB_S = KC + 16;
-    constexpr int KBL = KC / 32;
-    extern __shared__ uint8_t smem[];
-    uint8_t* s_A = smem;
-    uint8_t* s_B = s_A + 16 * SA_S;
-    uint8_t* s_As = s_B + 64 * SB_S;
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-    int gid = lane >> 2;
-    int t4 = lane & 3;
-    int ntiles = N / 64;
-    int nt = blockIdx.x % ntiles;
-    int sk = blockIdx.x / ntiles;
-    int kblocks_total = kpart / 32;
-    int kb_n = K / 32;
-    int kb_base = sk * kblocks_total;
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    int col_local = wid * 8 + gid;
-    int grow = nt * 64 + col_local;
-    int nblk = grow >> 5;
-
-    for (int kk = 0; kk < kblocks_total; kk += KBL) {
-        int segs_b = (64 * KC) / 16;
-        for (int it = 0; it < (segs_b + 255) / 256; ++it) {
-            int idx = it * 256 + tid;
-            if (idx < segs_b) {
-                int r = idx / (KC / 16);
-                int seg = idx - r * (KC / 16);
-                int row = nt * 64 + r;
-                uint4 v = *reinterpret_cast<const uint4*>(
-                    W + (int64_t)row * K + (kb_base + kk) * 32 + seg * 16);
-                *reinterpret_cast<uint4*>(s_B + r * SB_S + seg * 16) = v;
-            }
-        }
-        int segs_a = (M * KC) / 16;
-        for (int it = 0; it < (segs_a + 255) / 256; ++it) {
-            int idx = it * 256 + tid;
-            if (idx < segs_a) {
-                int r = idx / (KC / 16);
-                int seg = idx - r * (KC / 16);
-                uint4 v = *reinterpret_cast<const uint4*>(
-                    A + (int64_t)r * K + (kb_base + kk) * 32 + seg * 16);
-                *reinterpret_cast<uint4*>(s_A + r * SA_S + seg * 16) = v;
-            }
-        }
-        if (tid < M) {
-            int kb0 = kb_base + kk;
-            uint32_t v = *reinterpret_cast<const uint32_t*>(As + (int64_t)tid * kb_n + kb0);
-            *reinterpret_cast<uint32_t*>(s_As + tid * KBL) = v;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int kb = 0; kb < KBL; ++kb) {
-            int r0 = gid;
-            int r1 = gid + 8;
-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(s_A + r0 * SA_S + kb * 32 + t4 * 4);
-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(s_A + r1 * SA_S + kb * 32 + t4 * 4);
-            uint32_t a2 = *reinterpret_cast<const uint32_t*>(s_A + r0 * SA_S + kb * 32 + 16 + t4 * 4);
-            uint32_t a3 = *reinterpret_cast<const uint32_t*>(s_A + r1 * SA_S + kb * 32 + 16 + t4 * 4);
-            uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_B + col_local * SB_S + kb * 32 + t4 * 4);
-            uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_B + col_local * SB_S + kb * 32 + 16 + t4 * 4);
-            uint8_t sa0 = s_As[r0 * KBL + kb];
-            uint8_t sa8 = s_As[r1 * KBL + kb];
-            uint8_t sa_lane = (t4 & 1) ? sa8 : sa0;
-            int kb_g = kb_base + kk + kb;
-            uint8_t sb = Ws[(int64_t)nblk * kb_n + kb_g];
-            sm12x_mma_m16n8k32_fp8_ue8m0(
-                acc0, acc1, acc2, acc3,
-                a0, a1, a2, a3, b0, b1, sa_lane, sa_lane, sb);
-        }
-        __syncthreads();
-    }
-
-    int col0 = wid * 8 + 2 * t4;
-    int gcol = nt * 64 + col0;
-    if (gid < M) {
-        float* dst = C + (int64_t)gid * N + gcol;
-        if (splitk == 1) {
-            dst[0] = acc0;
-            dst[1] = acc1;
-        } else {
-            atomicAdd(dst, acc0);
-            atomicAdd(dst + 1, acc1);
-        }
-    }
-    if (gid + 8 < M) {
-        float* dst = C + (int64_t)(gid + 8) * N + gcol;
-        if (splitk == 1) {
-            dst[0] = acc2;
-            dst[1] = acc3;
-        } else {
-            atomicAdd(dst, acc2);
-            atomicAdd(dst + 1, acc3);
-        }
-    }
-}
-
 __global__ void naive_fp8_gemm_kernel(
     const uint8_t* __restrict__ A,
     const uint8_t* __restrict__ As,
@@ -269,6 +161,10 @@ __global__ void ref_gate_up_kernel(
     up_out[(int64_t)p * 768 + n] = au;
 }
 
+// Official Linear outputs are converted back to FP32 from BF16 before clipping.
+__device__ float ref_linear_output(float value){
+    return __bfloat162float(__float2bfloat16_rn(value));
+}
 __global__ void ref_swiglu_quant_kernel(
     const float* __restrict__ gate,
     const float* __restrict__ up,
@@ -285,8 +181,8 @@ __global__ void ref_swiglu_quant_kernel(
     int p = g / 24;
     int b = g - p * 24;
     int n = b * 32 + lane;
-    float gg = fminf(gate[(int64_t)p * 768 + n], SWIGLU_LIMIT);
-    float uu = fminf(fmaxf(up[(int64_t)p * 768 + n], -SWIGLU_LIMIT), SWIGLU_LIMIT);
+    float gg = fminf(ref_linear_output(gate[(int64_t)p * 768 + n]), SWIGLU_LIMIT);
+    float uu = fminf(fmaxf(ref_linear_output(up[(int64_t)p * 768 + n]), -SWIGLU_LIMIT), SWIGLU_LIMIT);
     float y = (gg / (1.0f + expf(-gg))) * uu * topk_w[p];
     __nv_bfloat16 yb = __float2bfloat16_rn(y);
     float yv = __bfloat162float(yb);
@@ -353,11 +249,11 @@ __global__ void ref_add_routed_kernel(
     if (idx >= M * 5120) return;
     int m = idx / 5120;
     int n = idx - m * 5120;
-    float acc = out[idx];
+    float acc = 0.f;
     for (int k = 0; k < Ktopk; ++k) {
-        acc += pair_out[(int64_t)(m * Ktopk + k) * 5120 + n];
+        acc = __fadd_rn(acc,pair_out[(int64_t)(m * Ktopk + k) * 5120 + n]);
     }
-    out[idx] = acc;
+    out[idx] = __fadd_rn(acc,out[idx]);
 }
 
 __global__ void ref_shared_swiglu_kernel(
@@ -368,8 +264,8 @@ __global__ void ref_shared_swiglu_kernel(
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
-    float g = fminf(gate[idx], SWIGLU_LIMIT);
-    float u = fminf(fmaxf(up[idx], -SWIGLU_LIMIT), SWIGLU_LIMIT);
+    float g = fminf(ref_linear_output(gate[idx]), SWIGLU_LIMIT);
+    float u = fminf(fmaxf(ref_linear_output(up[idx]), -SWIGLU_LIMIT), SWIGLU_LIMIT);
     float y = (g / (1.0f + expf(-g))) * u;
     out[idx] = __float2bfloat16_rn(y);
 }
@@ -436,143 +332,329 @@ __nv_bfloat16 host_f2bf(float f) {
     return __float2bfloat16_rn(f);
 }
 
-} // namespace
+// Mix inline, two-bit and full-byte scale rows, including TP4's 18-scale W2.
+__global__ void tp4_scales(uint8_t* scales, int len) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = i / len;
+    const unsigned mask = row % 32 == 0 ? 7 : row % 5 == 0 ? 3 : 1;
+    scales[i] = 116 + (hash32(i) & mask);
+}
 
-struct Fp8GemmWorkspace::Impl {
-    int max_rows = 0;
-    int max_k = 0;
-    uint8_t* fp8 = nullptr;
-    uint8_t* scale = nullptr;
-    cublasHandle_t cublas = nullptr;
-};
-
-Fp8GemmWorkspace::Fp8GemmWorkspace() : impl_(nullptr), bytes_(0) {}
-
-Fp8GemmWorkspace::~Fp8GemmWorkspace() { shutdown(); }
-
-cudaError_t Fp8GemmWorkspace::init(int max_rows, int max_k, int max_n) {
-    if (impl_) shutdown();
-    Fp8GemmWorkspace::Impl* im = new Fp8GemmWorkspace::Impl();
-    im->max_rows = max_rows;
-    im->max_k = max_k;
-    size_t b = 0;
-    cudaError_t err = cudaMalloc((void**)&im->fp8, (size_t)max_rows * max_k);
-    if (err != cudaSuccess) { delete im; return err; }
-    b += (size_t)max_rows * max_k;
-    err = cudaMalloc((void**)&im->scale, (size_t)max_rows * (max_k / 32 + 1));
-    if (err != cudaSuccess) { cudaFree(im->fp8); delete im; return err; }
-    b += (size_t)max_rows * (max_k / 32 + 1);
-    {
-        cublasStatus_t cst = cublasCreate(&im->cublas);
-        if (cst != CUBLAS_STATUS_SUCCESS) {
-            cudaFree(im->fp8); cudaFree(im->scale); delete im; return cudaErrorUnknown;
+// Exercise the actual MTP dispatch, including its stock K=3 metadata, on
+// both TP layouts. Force six common IDs for the per-row reference so the
+// entire MoE output checks both the weights and the W2 gather width.
+void check_mtp_routes(Mxfp4MoeWorkspace& ws, Fp8GemmWorkspace& fp8,
+                      const LayerMoeWeights& target, const __nv_bfloat16* x) {
+    auto check = [](cudaError_t e) {
+        if (e!=cudaSuccess) { fprintf(stderr,"MTP MoE: %s\n",cudaGetErrorString(e)); std::exit(1); }
+    };
+    LayerMoeWeights mtp=target;
+    mtp.num_experts=mtp.routed.num_experts=DSPARK_ROUTED_EXPERTS;
+    mtp.topk=DSPARK_TOPK_EXPERTS;
+    constexpr int M=DSPARK_BLOCK_SIZE, H=HIDDEN_DIM;
+    float *scratch, *bias;
+    check(cudaMalloc(&scratch,M*H*sizeof(float)));
+    check(cudaMalloc(&bias,mtp.num_experts*sizeof(float)));
+    if (ws.forward_mtp(x,target,fp8,scratch,M,nullptr,true)!=cudaErrorInvalidValue) std::exit(1);
+    std::vector<float> forced(mtp.num_experts,-1e6f);
+    std::fill_n(forced.begin(),TOPK_EXPERTS,0.f);
+    check(cudaMemcpy(bias,forced.data(),forced.size()*sizeof(float),cudaMemcpyHostToDevice));
+    mtp.gate_bias=bias;
+    for (int rows : {1,2,M}) for (bool pool : {false,true}) {
+        LayerMoeWeights ref=mtp;
+        if (pool && rows>1) ref.topk=TOPK_EXPERTS;
+        std::vector<float> expected(rows*H), actual(rows*H);
+        const size_t bytes=rows*H*sizeof(float);
+        check(ws.forward_tp3(x,ref,fp8,scratch,rows,nullptr));
+        check(cudaMemcpy(expected.data(),scratch,bytes,cudaMemcpyDeviceToHost));
+        check(cudaMemset(scratch,0xff,bytes));
+        check(ws.forward_mtp(x,mtp,fp8,scratch,rows,nullptr,pool));
+        check(cudaMemcpy(actual.data(),scratch,bytes,cudaMemcpyDeviceToHost));
+        if (std::memcmp(expected.data(),actual.data(),bytes)) {
+            fprintf(stderr,"MTP MoE mismatch rows=%d pool=%d\n",rows,pool);
+            std::exit(1);
         }
     }
-    impl_ = im;
-    bytes_ = b;
-    (void)max_n;
-    return cudaSuccess;
+    check(cudaFree(bias));
+    check(cudaFree(scratch));
+    printf("PASS MTP I=%d stock and shared routing M=1,2,%d, 0-diff, target guard\n",
+           mtp.routed.inter_dim,M);
 }
 
-void Fp8GemmWorkspace::shutdown() {
-    if (!impl_) return;
-    Fp8GemmWorkspace::Impl* im = impl_;
-    if (im->cublas) cublasDestroy(im->cublas);
-    cudaFree(im->fp8);
-    cudaFree(im->scale);
-    delete im;
-    impl_ = nullptr;
-    bytes_ = 0;
-}
+void check_tp4_sp(const LayerMoeWeights& source, const __nv_bfloat16* x, bool smoke) {
+    constexpr int H = HIDDEN_DIM, I = tp_moe_inter(4), E = NUM_ROUTED_EXPERTS, M = 16384;
+    static_assert(I == 576 && E == 384);
+    auto check = [](cudaError_t status) {
+        if (status != cudaSuccess) {
+            fprintf(stderr, "TP4 MoE error: %s\n", cudaGetErrorString(status));
+            std::exit(1);
+        }
+    };
+    setenv("DSV41_EP", "0", 1);
+    setenv("DSV41_SP4", "1", 1);
+    setenv("DSV41_SCALE3", "1", 1);
+    setenv("DSV41_W13_TP4", "1", 1);
+    setenv("DSV41_INVARIANT_FP8", "1", 1);
+    // The TP3 tests are finished. Reuse their larger random weight allocations.
+    ResidentModelWeights model{};
+    model.tp_size = 4;
+    auto& m = model.layers[0].moe;
+    m = source;
+    m.routed.inter_dim = I;
+    m.shared_w13.rows = 2 * I;
+    m.shared_w1.rows = I;
+    m.shared_w3 = {m.shared_w13.weight + I * H, m.shared_w13.scale + (I / 32) * (H / 32), nullptr, I, H};
+    m.shared_w2.cols = I;
+    for (auto* sc : {m.routed.w1_scale, m.routed.w3_scale, m.routed.w2_scale})
+        tp4_scales<<<E * I * (H / 32) / 256, 256>>>(
+            const_cast<uint8_t*>(sc), sc == m.routed.w2_scale ? I / 32 : H / 32);
+    check(cudaGetLastError());
+    Mxfp4MoeWorkspace moe;
+    Fp8GemmWorkspace fp8;
+    check(moe.init(M, 4));
+    check(fp8.init(M, H, H));
+    if (!smoke) check(fp8.prewarm_tp4(nullptr));
+    float* scratch;
+    uint8_t *q, *scales, *routes;
+    __nv_bfloat16* partial;
+    check(cudaMalloc(&scratch, M * H * sizeof(float)));
+    check(cudaMalloc(&q, M * H));
+    check(cudaMalloc(&scales, M * (H / 32)));
+    check(cudaMalloc(&routes, M * 48));
+    check(cudaMalloc(&partial, M * H * sizeof(*partial)));
 
-size_t Fp8GemmWorkspace::lt_packed_scale_bytes(int rows, int cols) {
-    return (size_t)((rows + 31) / 32) * ((cols + 31) / 32);
-}
-
-cudaError_t Fp8GemmWorkspace::pack_weight_scales_for_lt(
-    const uint8_t* raw_scales, uint8_t* dst_lt_scales, int rows, int cols, cudaStream_t s
-) {
-    size_t n = lt_packed_scale_bytes(rows, cols);
-    if (n == 0) return cudaSuccess;
-    return cudaMemcpyAsync(dst_lt_scales, raw_scales, n, cudaMemcpyDeviceToDevice, s);
-}
-
-cudaError_t Fp8GemmWorkspace::quantize_act(
-    const __nv_bfloat16* x_bf16, uint8_t* x_fp8, uint8_t* x_ue8m0,
-    int M, int K, cudaStream_t s
-) {
-    int total_blocks = M * (K / 32);
-    int blocks = (total_blocks + 7) / 8;
-    quant_act_ref_kernel<<<blocks, 256, 0, s>>>(x_bf16, x_fp8, x_ue8m0, M, K);
-    return cudaSuccess;
-}
-
-cudaError_t Fp8GemmWorkspace::quantize_inplace_fp8_grid(
-    __nv_bfloat16* x, int M, int K, cudaStream_t s
-) {
-    (void)x; (void)M; (void)K; (void)s;
-    return cudaSuccess;
-}
-
-cudaError_t Fp8GemmWorkspace::gemm_bf16_out(
-    const __nv_bfloat16* x, const Fp8Block32Mat& w, __nv_bfloat16* y, int M, cudaStream_t s
-) {
-    (void)x; (void)w; (void)y; (void)M; (void)s;
-    return cudaErrorNotSupported;
-}
-
-cudaError_t Fp8GemmWorkspace::gemm_f32_out(
-    const __nv_bfloat16* x, const Fp8Block32Mat& w, float* y, int M, cudaStream_t s
-) {
-    if (!impl_) return cudaErrorInvalidValue;
-    Fp8GemmWorkspace::Impl* im = impl_;
-    int K = w.cols;
-    int N = w.rows;
-    int total_blocks = M * (K / 32);
-    int qb = (total_blocks + 7) / 8;
-    quant_act_ref_kernel<<<qb, 256, 0, s>>>(x, im->fp8, im->scale, M, K);
-    if (M <= 16 && (N % 64) == 0 && K % 256 == 0) {
-        int splitk = 1;
-        if (K == 5120) splitk = 8;
-        else if (K == 768) splitk = 3;
-        else if (K % 512 == 0) splitk = 4;
-        int kpart = K / splitk;
-        if (kpart % 128 != 0) { splitk = 1; kpart = K; }
-        if (splitk > 1) cudaMemsetAsync(y, 0, (size_t)M * N * sizeof(float), s);
-        int blocks = (N / 64) * splitk;
-        size_t smem = (size_t)16 * (128 + 16) + 64 * (128 + 16) + 16 * 4;
-        tc_fp8_gemm_small_m_kernel<<<blocks, 256, smem, s>>>(
-            im->fp8, im->scale, w.weight, w.scale, y, M, N, K, splitk, kpart);
-    } else {
-        int total_out = M * N;
-        int blocks = (total_out + 255) / 256;
-        naive_fp8_gemm_kernel<<<blocks, 256, 0, s>>>(
-            im->fp8, im->scale, w.weight, w.scale, y, M, N, K);
+    auto release = [&] {
+        check(cudaFree(partial));
+        check(cudaFree(routes));
+        check(cudaFree(scales));
+        check(cudaFree(q));
+        check(cudaFree(scratch));
+    };
+    if (smoke) {
+        // Small production launch for compute-sanitizer. Check the wide
+        // queue against the original 256-column queue on the same routes.
+        constexpr int rows = 512;
+        check(pack_tp3_routed(model, nullptr));
+        check(fp8.quantize_act(x,q,scales,rows,H,nullptr));
+        check(moe.route_sp(x,m,routes,rows,nullptr));
+        std::vector<__nv_bfloat16> baseline(rows*H), result(rows*H);
+        for (int band : {256,512,1024}) {
+            check(moe.forward_tp3(nullptr,m,fp8,scratch,rows,nullptr,nullptr,partial,
+                                  rows,0,q,scales,routes,nullptr,false,nullptr,nullptr,band));
+            check(cudaMemcpy(result.data(),partial,rows*H*sizeof(*partial),cudaMemcpyDeviceToHost));
+            if (band==256) baseline=result;
+            else if (std::memcmp(baseline.data(),result.data(),rows*H*sizeof(*partial))) std::exit(1);
+        }
+        puts("PASS TP4 W13 and W2 256/512/1024 smoke, 0 differences");
+        release();
+        return;
     }
-    return cudaSuccess;
+
+    // Unpacked, internally routed FP32 reference uses narrow per-pair W2
+    // slots, independent of the packed prefill queue.
+    for (int off = 0; off < M; off += MAX_VERIFY_ROWS) {
+        const int n = std::min(MAX_VERIFY_ROWS, M - off);
+        wide_verify_dispatch = n > 16;
+        check(moe.forward_tp3(x + off * H, m, fp8, scratch + off * H, n, nullptr));
+    }
+    wide_verify_dispatch = false;
+    std::vector<float> ref(M * H);
+    check(cudaMemcpy(ref.data(), scratch, M * H * sizeof(float), cudaMemcpyDeviceToHost));
+    auto compare_float = [&](int n, const char* layout) {
+        check(moe.forward_tp3(x, m, fp8, scratch, n, nullptr));
+        std::vector<float> f(n*H);
+        check(cudaMemcpy(f.data(),scratch,n*H*sizeof(float),cudaMemcpyDeviceToHost));
+        if (std::memcmp(f.data(),ref.data(),n*H*sizeof(float))) {
+            fprintf(stderr,"TP4 %s FP32 mismatch M=%d\n",layout,n);
+            std::exit(1);
+        }
+        printf("PASS TP4 %s FP32 M=%d vs raw slots\n",layout,n);
+    };
+    compare_float(769,"raw");
+    check(pack_tp3_routed(model, nullptr));
+    if (!m.routed.k_major || !m.routed.scale3) {
+        fprintf(stderr, "TP4 three-mode packing failed\n");
+        std::exit(1);
+    }
+    check_mtp_routes(moe,fp8,m,x);
+    compare_float(769,"k_major+scale3");
+    compare_float(16384,"k_major+scale3");
+    check(fp8.quantize_act(x, q, scales, M, H, nullptr));
+    check(moe.route_sp(x, m, routes, M, nullptr));
+    std::vector<__nv_bfloat16> result(M * H), repeat(M * H);
+    auto compare = [&](int rows) {
+        check(cudaMemcpy(result.data(), partial, rows * H * sizeof(*partial), cudaMemcpyDeviceToHost));
+        double xy=0,xx=0,yy=0;
+        for (int i = 0; i < rows * H; ++i) {
+            const double a = float(result[i]), b = ref[i];
+            xy+=a*b; xx+=a*a; yy+=b*b;
+            const auto expected = host_f2bf(ref[i]);
+            if (!std::isfinite(ref[i]) || std::memcmp(&result[i], &expected, sizeof(expected))) {
+                fprintf(stderr, "TP4 M=%d i=%d got=%g ref=%g\n", rows, i, float(result[i]), ref[i]);
+                std::exit(1);
+            }
+        }
+        return xy / std::sqrt(xx*yy);
+    };
+    for (int n = 1; n <= MAX_VERIFY_ROWS; ++n) {
+        wide_verify_dispatch = n > 16;
+        if (n >= 4) check(cudaMemset(partial, 0xff, n * H * sizeof(*partial)));
+        check(moe.forward_tp3(x, m, fp8, scratch, n, nullptr, nullptr, n >= 4 ? partial : nullptr));
+        if (n >= 4) compare(n);
+        else {
+            std::vector<float> small(n * H);
+            check(cudaMemcpy(small.data(), scratch, n * H * sizeof(float), cudaMemcpyDeviceToHost));
+            if (std::memcmp(small.data(), ref.data(), n * H * sizeof(float))) {
+                fprintf(stderr, "TP4 M=%d packed FP32 mismatch\n", n);
+                std::exit(1);
+            }
+        }
+    }
+    wide_verify_dispatch = false;
+    // With SP inputs the router weights and original BF16 rows are unused.
+    m.gate_weight = nullptr;
+    m.gate_bias = nullptr;
+    printf("PASS TP4 E=%d I=%d SCALE3 decode/verify 1..64\n", E, I);
+    // Use the same high-priority nonblocking stream as prefill_sp.
+    cudaStream_t compute;
+    int least, greatest;
+    check(cudaDeviceGetStreamPriorityRange(&least,&greatest));
+    check(cudaStreamCreateWithPriority(&compute,cudaStreamNonBlocking,greatest));
+    cudaEvent_t begin, routed, w2, end;
+    check(cudaEventCreate(&begin));
+    check(cudaEventCreate(&routed));
+    check(cudaEventCreate(&w2));
+    check(cudaEventCreate(&end));
+    for (int n : {512,769,4096,8192,8193,16384}) {
+        auto forward = [&](cudaEvent_t start, cudaStream_t stream = nullptr, int band = 0) {
+            check(moe.forward_tp3(nullptr,m,fp8,scratch,n,stream,nullptr,partial,
+                                  n,0,q,scales,routes,nullptr,false,start,start ? w2 : nullptr,band));
+        };
+        check(cudaMemset(partial,0xff,n*H*sizeof(*partial)));
+        forward(nullptr);
+        double cosine = compare(n);
+        check(cudaMemset(partial,0xa5,n*H*sizeof(*partial)));
+        forward(nullptr);
+        check(cudaMemcpy(repeat.data(),partial,n*H*sizeof(*partial),cudaMemcpyDeviceToHost));
+        if (!(cosine >= 0.99999) || std::memcmp(result.data(),repeat.data(),n*H*sizeof(*partial))) {
+            fprintf(stderr,"TP4 SP M=%d repeat or cosine failure (%.10f)\n",n,cosine);
+            std::exit(1);
+        }
+        printf("PASS TP4 k_major+scale3 SP M=%d 0-ULP repeat, BF16 exact, cosine=%.10f vs FP32 slots\n",
+               n,cosine);
+        if (n != 8192 && n != 16384) continue;
+        // Consume each completed quarter on a separate stream. Poison
+        // the input first so that an early event cannot pass by reuse.
+        cudaEvent_t ready[4];
+        for (auto& ev:ready) check(cudaEventCreateWithFlags(&ev,cudaEventDisableTiming));
+        cudaStream_t wire;
+        check(cudaStreamCreateWithFlags(&wire,cudaStreamNonBlocking));
+        __nv_bfloat16* snapshot;
+        check(cudaMalloc(&snapshot,n*H*sizeof(*partial)));
+        check(cudaMemsetAsync(partial,0xff,n*H*sizeof(*partial),compute));
+        check(moe.forward_tp3(nullptr,m,fp8,scratch,n,compute,nullptr,partial,
+                              n,0,q,scales,routes,nullptr,false,nullptr,nullptr,0,ready));
+        for (int j=0; j<4; ++j) {
+            check(cudaStreamWaitEvent(wire,ready[j],0));
+            check(cudaMemcpy2DAsync(snapshot+j*H/4,H*2,partial+j*H/4,H*2,H/2,n,
+                                    cudaMemcpyDeviceToDevice,wire));
+        }
+        check(cudaStreamSynchronize(wire));
+        check(cudaMemcpy(repeat.data(),snapshot,n*H*sizeof(*partial),cudaMemcpyDeviceToHost));
+        if (std::memcmp(result.data(),repeat.data(),n*H*sizeof(*partial))) std::exit(1);
+        printf("PASS W2 quarter events M=%d vs full W2, 0-diff\n",n);
+        check(cudaFree(snapshot));
+        check(cudaStreamDestroy(wire));
+        for (auto ev:ready) check(cudaEventDestroy(ev));
+        // Measure the actual A+B schedule with offsets into each gathered
+        // plane, including the W2 output. Alternate order on every run.
+        std::vector<float> panel_ms[2];
+        for (int i=-2;i<25;++i) {
+            for (int j=0;j<2;++j) {
+                const int parts=1+(i+j+2)%2, rows=n/parts;
+                check(cudaEventRecord(begin,compute));
+                for (int off=0;off<n;off+=rows)
+                    check(moe.forward_tp3(nullptr,m,fp8,scratch+off*H,rows,compute,nullptr,partial+off*H,
+                                          rows,0,q+off*H,scales+off*(H/32),routes+off*48));
+                check(cudaEventRecord(end,compute));
+                check(cudaEventSynchronize(end));
+                if (i==-2 || i==24) {
+                    check(cudaMemcpy(repeat.data(),partial,n*H*sizeof(*partial),cudaMemcpyDeviceToHost));
+                    if (std::memcmp(result.data(),repeat.data(),n*H*sizeof(*partial))) {
+                        fprintf(stderr,"TP4 split mismatch M=%d parts=%d\n",n,parts);
+                        std::exit(1);
+                    }
+                }
+                float ms;
+                check(cudaEventElapsedTime(&ms,begin,end));
+                if (i>=0) panel_ms[parts-1].push_back(ms);
+            }
+        }
+        for (auto& v:panel_ms) std::sort(v.begin(),v.end());
+        printf("BENCH TP4 M=%d full SP forward 25-run median 1x%d=%.3f ms 2x%d=%.3f ms 0-diff\n",
+               n,n,panel_ms[0][12],n/2,panel_ms[1][12]);
+        // Rotate bands on every sample to distribute clock and display
+        // effects. The reference above checks every BF16 output element.
+        constexpr int runs=75, bands[]={256,512,1024};
+        struct Times { std::vector<float> core, total, down; } times[3];
+        for (int i=-2; i<runs; ++i) {
+            for (int j=0; j<3; ++j) {
+                int ix=(i+3+j)%3;
+                check(cudaEventRecord(begin,compute));
+                forward(routed,compute,bands[ix]);
+                check(cudaEventRecord(end,compute));
+                check(cudaEventSynchronize(end));
+                if (i==-2 || i==runs-1) {
+                    check(cudaMemcpy(repeat.data(),partial,n*H*sizeof(*partial),cudaMemcpyDeviceToHost));
+                    if (std::memcmp(result.data(),repeat.data(),n*H*sizeof(*partial))) {
+                        fprintf(stderr,"TP4 band mismatch M=%d band=%d\n",n,bands[ix]);
+                        std::exit(1);
+                    }
+                }
+                if (i<0) continue;
+                float a,b,c;
+                check(cudaEventElapsedTime(&a,routed,end));
+                check(cudaEventElapsedTime(&b,begin,end));
+                check(cudaEventElapsedTime(&c,w2,end));
+                times[ix].core.push_back(a);
+                times[ix].total.push_back(b);
+                times[ix].down.push_back(c);
+            }
+        }
+        for (int j=0; j<3; ++j) {
+            auto& t=times[j];
+            for (auto* v : {&t.core,&t.total,&t.down}) std::sort(v->begin(),v->end());
+            printf("BENCH TP4 k_major+scale3 M=%d N_BAND=%d 0-diff %d runs median W13+W2=%.3f ms "
+                   "(p10 %.3f p90 %.3f) W2=%.3f ms full_SP_forward=%.3f ms\n",
+                   n,bands[j],runs,t.core[runs/2],t.core[runs/10],t.core[runs*9/10],
+                   t.down[runs/2],t.total[runs/2]);
+        }
+    }
+    check(cudaEventDestroy(w2));
+    check(cudaEventDestroy(begin));
+    check(cudaEventDestroy(routed));
+    check(cudaEventDestroy(end));
+    check(cudaStreamDestroy(compute));
+    // Recreate the original bytes in place to exercise the second packed layout.
+    m.gate_weight=source.gate_weight;
+    m.gate_bias=source.gate_bias;
+    m.routed.k_major=m.routed.scale3=false;
+    const int vectors = E*I*(H/32);
+    auto restore = [&](const uint8_t* w, const uint8_t* z, unsigned seed, int len) {
+        fill_fp4_kernel<<<vectors/256,256>>>(const_cast<uint8_t*>(w),const_cast<uint8_t*>(z),vectors,seed);
+        tp4_scales<<<vectors/256,256>>>(const_cast<uint8_t*>(z),len);
+    };
+    restore(m.routed.w1_weight,m.routed.w1_scale,0x11111111u,H/32);
+    restore(m.routed.w3_weight,m.routed.w3_scale,0x22222222u,H/32);
+    restore(m.routed.w2_weight,m.routed.w2_scale,0x33333333u,I/32);
+    setenv("DSV41_SCALE3","0",1);
+    check(pack_tp3_routed(model,nullptr));
+    if (!m.routed.k_major || m.routed.scale3) std::exit(1);
+    compare_float(769,"k_major");
+    release();
 }
 
-cudaError_t Fp8GemmWorkspace::grouped_woa_bf16(
-    const __nv_bfloat16* x, const Fp8Block32Mat& wo_a, __nv_bfloat16* y,
-    int M, int g_local, cudaStream_t s
-) {
-    (void)x; (void)wo_a; (void)y; (void)M; (void)g_local; (void)s;
-    return cudaErrorNotSupported;
-}
-
-cudaError_t Fp8GemmWorkspace::head_top1(
-    const __nv_bfloat16* x, const Fp8Block32Mat& head_tp, float* logits_scratch,
-    Top1Pair* out_local_top1, int M, int vocab_offset, int valid_rows_in_shard, cudaStream_t s
-) {
-    (void)x; (void)head_tp; (void)logits_scratch; (void)out_local_top1;
-    (void)M; (void)vocab_offset; (void)valid_rows_in_shard; (void)s;
-    return cudaErrorNotSupported;
-}
-
-cublasHandle_t Fp8GemmWorkspace::cublas() const {
-    if (!impl_) return nullptr;
-    return reinterpret_cast<const Fp8GemmWorkspace::Impl*>(impl_)->cublas;
-}
+} // namespace
 
 static double cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
     double dot = 0.0;
@@ -645,8 +727,11 @@ int main(int argc, char** argv) {
         m.cols = cols;
         return m;
     };
-    Fp8Block32Mat sh_w1 = make_fp8_mat(I, H, 0x44440001u);
-    Fp8Block32Mat sh_w3 = make_fp8_mat(I, H, 0x44440002u);
+    // Keep the same fused allocation and subviews as the checkpoint loader.
+    auto sh_w13 = make_fp8_mat(2 * I, H, 0x44440001u);
+    Fp8Block32Mat sh_w1{sh_w13.weight, sh_w13.scale, nullptr, I, H};
+    Fp8Block32Mat sh_w3{sh_w13.weight + size_t(I) * H,
+                        sh_w13.scale + size_t(I / 32) * (H / 32), nullptr, I, H};
     Fp8Block32Mat sh_w2 = make_fp8_mat(H, I, 0x44440003u);
 
     std::mt19937 rng(1234567u);
@@ -663,11 +748,12 @@ int main(int argc, char** argv) {
     cudaMemcpy(d_gate_w, h_gate_w.data(), (size_t)E * H * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
     cudaMemcpy(d_bias, h_bias.data(), (size_t)E * sizeof(float), cudaMemcpyHostToDevice);
 
-    std::vector<__nv_bfloat16> h_x((size_t)MAX_M * H);
+    const int input_rows = bench_only ? MAX_M : 16384;
+    std::vector<__nv_bfloat16> h_x((size_t)input_rows * H);
     for (auto& v : h_x) v = host_f2bf(nd(rng));
     __nv_bfloat16* d_x = nullptr;
-    cudaMalloc(&d_x, (size_t)MAX_M * H * sizeof(__nv_bfloat16));
-    cudaMemcpy(d_x, h_x.data(), (size_t)MAX_M * H * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    cudaMalloc(&d_x, (size_t)input_rows * H * sizeof(__nv_bfloat16));
+    cudaMemcpy(d_x, h_x.data(), (size_t)input_rows * H * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
 
     LayerMoeWeights moe;
     moe.gate_weight = d_gate_w;
@@ -675,6 +761,7 @@ int main(int argc, char** argv) {
     moe.gate_bias_vl = nullptr;
     moe.num_experts = E;
     moe.topk = Ktopk;
+    moe.shared_w13 = sh_w13;
     moe.shared_w1 = sh_w1;
     moe.shared_w3 = sh_w3;
     moe.shared_w2 = sh_w2;
@@ -688,6 +775,19 @@ int main(int argc, char** argv) {
     moe.routed.inter_dim = I;
     moe.routed.hidden_dim = H;
 
+    auto cleanup = [&] {
+        cudaFree(d_w1); cudaFree(d_w1s);
+        cudaFree(d_w3); cudaFree(d_w3s);
+        cudaFree(d_w2); cudaFree(d_w2s);
+        cudaFree((void*)sh_w13.weight); cudaFree((void*)sh_w13.scale);
+        cudaFree((void*)sh_w2.weight); cudaFree((void*)sh_w2.scale);
+        cudaFree(d_gate_w); cudaFree(d_bias); cudaFree(d_x);
+    };
+    if (argc > 1 && !std::strcmp(argv[1],"--tp4-smoke")) {
+        check_tp4_sp(moe,d_x,true);
+        cleanup();
+        return 0;
+    }
     Mxfp4MoeWorkspace moe_ws;
     Fp8GemmWorkspace fp8_ws;
     if (moe_ws.init(MAX_M) != cudaSuccess) { printf("moe init fail\n"); return 1; }
@@ -696,10 +796,9 @@ int main(int argc, char** argv) {
     cublasHandle_t ref_cublas = nullptr;
     cublasCreate(&ref_cublas);
 
-    if (!bench_only) {
-    int Ms[4] = {1, 6, 64, 1024};
-    for (int mi = 0; mi < 4; ++mi) {
-        int M = Ms[mi];
+    constexpr int widths[] = {1, 6, 16, 17, 32, 33, 64, 767, 768, 1024};
+    for (int M : widths) {
+        if (bench_only) break;
         int pairs = M * Ktopk;
         float* d_out_mod = nullptr;
         cudaMalloc(&d_out_mod, (size_t)M * H * sizeof(float));
@@ -756,6 +855,13 @@ int main(int argc, char** argv) {
             float sum = 0.0f;
             for (int k = 0; k < Ktopk; ++k) sum += chosen_s[k];
             float inv = ROUTED_SCALE_FACTOR / (sum + 1e-20f);
+            // Preserve the router's normalization, then combine by expert ID.
+            for (int a = 0; a < Ktopk; a++) for(int b=a+1;b<Ktopk;b++) {
+                if(chosen_e[a]>chosen_e[b]){
+                    std::swap(chosen_e[a],chosen_e[b]);
+                    std::swap(chosen_s[a],chosen_s[b]);
+                }
+            }
             for (int k = 0; k < Ktopk; ++k) {
                 h_idx[m * Ktopk + k] = chosen_e[k];
                 h_w[m * Ktopk + k] = chosen_s[k] * inv;
@@ -772,7 +878,7 @@ int main(int argc, char** argv) {
         uint8_t* d_xsc = nullptr;
         cudaMalloc(&d_xfp8, (size_t)M * H);
         cudaMalloc(&d_xsc, (size_t)M * (H / 32));
-        fp8_ws.quantize_act(d_x, d_xfp8, d_xsc, M, H, 0);
+        quant_act_ref_kernel<<<(M * (H / 32) + 7) / 8, 256>>>(d_x, d_xfp8, d_xsc, M, H);
 
         float *d_gate = nullptr, *d_up = nullptr;
         cudaMalloc(&d_gate, (size_t)pairs * I * sizeof(float));
@@ -804,15 +910,21 @@ int main(int argc, char** argv) {
         cudaMalloc(&d_sh_gate, (size_t)M * I * sizeof(float));
         cudaMalloc(&d_sh_up, (size_t)M * I * sizeof(float));
         cudaMalloc(&d_sh_inter, (size_t)M * I * sizeof(__nv_bfloat16));
-        fp8_ws.gemm_f32_out(d_x, moe.shared_w1, d_sh_gate, M, 0);
-        fp8_ws.gemm_f32_out(d_x, moe.shared_w3, d_sh_up, M, 0);
+        // Independent scalar GEMMs share the loader's raw FP8 and UE8M0 layout.
+        auto ref_proj = [&](const Fp8Block32Mat& mat, float* out) {
+            naive_fp8_gemm_kernel<<<(M * mat.rows + 255) / 256, 256>>>(
+                d_xfp8, d_xsc, mat.weight, mat.scale, out, M, mat.rows, mat.cols);
+        };
+        ref_proj(moe.shared_w1, d_sh_gate);
+        ref_proj(moe.shared_w3, d_sh_up);
         int shw_blocks = (M * I + 255) / 256;
         ref_shared_swiglu_kernel<<<shw_blocks, 256>>>(d_sh_gate, d_sh_up, d_sh_inter, M * I);
-        fp8_ws.gemm_f32_out(d_sh_inter, moe.shared_w2, d_ref, M, 0);
+        quant_act_ref_kernel<<<(M * (I / 32) + 7) / 8, 256>>>(d_sh_inter, d_xfp8, d_xsc, M, I);
+        ref_proj(moe.shared_w2, d_ref);
         int add_blocks = (M * H + 255) / 256;
         ref_add_routed_kernel<<<add_blocks, 256>>>(d_pair_out, d_ref, M, Ktopk);
-        cudaDeviceSynchronize();
-        cudaError_t rerr = cudaGetLastError();
+        cudaError_t rerr = cudaDeviceSynchronize();
+        if (rerr == cudaSuccess) rerr = cudaGetLastError();
         if (rerr != cudaSuccess) {
             printf("M=%d ref error %s\n", M, cudaGetErrorString(rerr));
             return 1;
@@ -829,6 +941,8 @@ int main(int argc, char** argv) {
             if (d > max_abs) max_abs = d;
         }
         printf("M=%4d cos_sim=%.8f max_abs_diff=%.6g\n", M, cos, max_abs);
+        // The reference uses scalar accumulators with different reduction trees.
+        if (!std::isfinite(cos) || cos < 0.9999) return 1;
         cudaFree(d_out_mod);
         cudaFree(d_idx);
         cudaFree(d_w);
@@ -845,46 +959,46 @@ int main(int argc, char** argv) {
         cudaFree(d_sh_inter);
     }
 
-    }
-
     {
-        int graph_Ms[2] = {6, 16};
-        for (int gi = 0; gi < 2; ++gi) {
-            const int M = graph_Ms[gi];
+        for (int M : widths) {
             float* d_eager = nullptr;
             float* d_graph = nullptr;
             cudaMalloc(&d_eager, (size_t)M * H * sizeof(float));
             cudaMalloc(&d_graph, (size_t)M * H * sizeof(float));
             cudaMemset(d_eager, 0, (size_t)M * H * sizeof(float));
             cudaMemset(d_graph, 0, (size_t)M * H * sizeof(float));
-            moe_ws.forward_tp3(d_x, moe, fp8_ws, d_eager, M, 0);
-            cudaDeviceSynchronize();
+            if (moe_ws.forward_tp3(d_x, moe, fp8_ws, d_eager, M, 0) != cudaSuccess) return 1;
+            if (cudaDeviceSynchronize() != cudaSuccess) return 1;
 
             cudaStream_t cap_stream = nullptr;
             cudaStreamCreate(&cap_stream);
-            moe_ws.forward_tp3(d_x, moe, fp8_ws, d_graph, M, cap_stream);
-            cudaStreamSynchronize(cap_stream);
+            if (moe_ws.forward_tp3(d_x, moe, fp8_ws, d_graph, M, cap_stream) != cudaSuccess) return 1;
+            if (cudaStreamSynchronize(cap_stream) != cudaSuccess) return 1;
             cudaMemset(d_graph, 0, (size_t)M * H * sizeof(float));
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t graph_exec = nullptr;
             cudaError_t ce = cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal);
             if (ce != cudaSuccess) { printf("begin capture fail %s\n", cudaGetErrorString(ce)); return 1; }
-            moe_ws.forward_tp3(d_x, moe, fp8_ws, d_graph, M, cap_stream);
+            if (moe_ws.forward_tp3(d_x, moe, fp8_ws, d_graph, M, cap_stream) != cudaSuccess) return 1;
             ce = cudaStreamEndCapture(cap_stream, &graph);
             if (ce != cudaSuccess) { printf("end capture fail %s\n", cudaGetErrorString(ce)); return 1; }
             ce = cudaGraphInstantiate(&graph_exec, graph, 0);
             if (ce != cudaSuccess) { printf("instantiate fail %s\n", cudaGetErrorString(ce)); return 1; }
             ce = cudaGraphLaunch(graph_exec, cap_stream);
             if (ce != cudaSuccess) { printf("graph launch fail %s\n", cudaGetErrorString(ce)); return 1; }
-            cudaStreamSynchronize(cap_stream);
-            cudaError_t ge = cudaGetLastError();
+            cudaError_t ge = cudaStreamSynchronize(cap_stream);
+            if (ge == cudaSuccess) ge = cudaGetLastError();
             if (ge != cudaSuccess) { printf("graph replay error %s\n", cudaGetErrorString(ge)); return 1; }
             std::vector<float> he((size_t)M * H), hg((size_t)M * H);
             cudaMemcpy(he.data(), d_eager, (size_t)M * H * sizeof(float), cudaMemcpyDeviceToHost);
             cudaMemcpy(hg.data(), d_graph, (size_t)M * H * sizeof(float), cudaMemcpyDeviceToHost);
             double cos = cosine_sim(he, hg);
             printf("GRAPH M=%d replay cos_sim=%.8f\n", M, cos);
-            if (cos < 0.9999) { printf("graph parity fail\n"); return 1; }
+            if (!std::isfinite(cos) || cos < 0.9999 ||
+                std::memcmp(he.data(), hg.data(), he.size() * sizeof(float))) {
+                printf("graph parity fail\n");
+                return 1;
+            }
             cudaGraphExecDestroy(graph_exec);
             cudaGraphDestroy(graph);
             cudaStreamDestroy(cap_stream);
@@ -981,16 +1095,10 @@ int main(int argc, char** argv) {
     }
 
     cublasDestroy(ref_cublas);
+    if (!bench_only) check_mtp_routes(moe_ws,fp8_ws,moe,d_x);
     moe_ws.shutdown();
     fp8_ws.shutdown();
-    cudaFree(d_w1); cudaFree(d_w1s);
-    cudaFree(d_w3); cudaFree(d_w3s);
-    cudaFree(d_w2); cudaFree(d_w2s);
-    cudaFree((void*)sh_w1.weight); cudaFree((void*)sh_w1.scale);
-    cudaFree((void*)sh_w3.weight); cudaFree((void*)sh_w3.scale);
-    cudaFree((void*)sh_w2.weight); cudaFree((void*)sh_w2.scale);
-    cudaFree(d_gate_w);
-    cudaFree(d_bias);
-    cudaFree(d_x);
+    if (!bench_only) check_tp4_sp(moe, d_x, false);
+    cleanup();
     return 0;
 }

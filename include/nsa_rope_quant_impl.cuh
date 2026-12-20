@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "v2_rank_map.cuh"
 
 namespace aldrise_dsv41::nsa_detail {
 
@@ -93,10 +94,21 @@ inline void launch_rmsnorm_inplace(__nv_bfloat16* x, const __nv_bfloat16* w,
     nsa_rmsnorm_inplace_kernel<kBlock><<<rows, kBlock, 0, s>>>(x, w, dim);
 }
 
+// Keep the two rounding modes common to the standalone and register paths.
+static __device__ __forceinline__ __nv_bfloat162 rope_pair(float re, float im, float c, float sn, bool precise) {
+    // Pin the original standalone kernel's two contraction orders. Otherwise
+    // inlining into the unrolled Q load can change a BF16 halfway decision.
+    const float real = __fmaf_rn(re,c,-__fmul_rn(im,sn));
+    const float imag = precise ? __fmaf_rn(im,c,__fmul_rn(re,sn))
+                               : __fmaf_rn(re,sn,__fmul_rn(im,c));
+    return __floats2bfloat162_rn(real,imag);
+}
+
 static __global__ void nsa_rope_tail64_kernel(
     __nv_bfloat16* __restrict__ x, const float* __restrict__ table,
     long long total_pairs, int heads, int head_dim, int start_pos,
-    int pos_stride, const int32_t* __restrict__ d_positions, bool inverse) {
+    int pos_stride, const int32_t* __restrict__ d_positions, bool inverse, bool precise,
+    aldrise_dsv41::V2RowPos rp) {
     const int pairs_per_row = heads * 32;
     for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
          idx < total_pairs;
@@ -105,8 +117,7 @@ static __global__ void nsa_rope_tail64_kernel(
         const int rem = (int)(idx - (long long)r * pairs_per_row);
         const int h = rem >> 5;
         const int i = rem & 31;
-        const int pos = d_positions ? d_positions[r]
-                                    : (start_pos + r * pos_stride);
+        const int pos = d_positions ? d_positions[r] : rp.pos(r);
         const float* t = table + (size_t)pos * 64;
         const float c = t[2 * i];
         const float sn = t[2 * i + 1];
@@ -116,8 +127,9 @@ static __global__ void nsa_rope_tail64_kernel(
         __nv_bfloat16* p = x + base + 2 * i;
         const float re = __bfloat162float(p[0]);
         const float im = __bfloat162float(p[1]);
-        p[0] = __float2bfloat16(re * c - im * s_val);
-        p[1] = __float2bfloat16(re * s_val + im * c);
+        const auto z = rope_pair(re,im,c,s_val,precise);
+        p[0] = z.x;
+        p[1] = z.y;
     }
 }
 
@@ -125,15 +137,18 @@ inline void launch_rope_tail64(__nv_bfloat16* x, const float* cos_sin_table,
                                int rows, int heads, int head_dim,
                                int start_pos, int pos_stride,
                                const int32_t* d_positions, bool inverse,
-                               cudaStream_t s) {
+                               cudaStream_t s, bool precise=false,
+                               const aldrise_dsv41::V2RowPos* rp = nullptr) {
     if (rows <= 0 || heads <= 0 || head_dim < 64) return;
     const long long total_pairs = (long long)rows * heads * 32;
     constexpr int kThreads = 256;
     long long blocks = (total_pairs + kThreads - 1) / kThreads;
     if (blocks > 65535) blocks = 65535;
+    aldrise_dsv41::V2RowPos rowpos = rp ? *rp
+        : aldrise_dsv41::V2RowPos::linear(start_pos, pos_stride);
     nsa_rope_tail64_kernel<<<(int)blocks, kThreads, 0, s>>>(
         x, cos_sin_table, total_pairs, heads, head_dim, start_pos, pos_stride,
-        d_positions, inverse);
+        d_positions, inverse, precise, rowpos);
 }
 
 static __device__ __forceinline__ float nsa_e2m1_round(float v) {
@@ -190,7 +205,7 @@ static __global__ void nsa_fp4_inplace_kernel(
     float scale;
     if (e4m3_scale) {
         amax = fmaxf(amax, 6.0f * ldexpf(1.0f, -9));
-        const uint8_t sb = __nv_cvt_float_to_fp8(amax / 6.0f,
+        const uint8_t sb = __nv_cvt_float_to_fp8(__fdiv_rn(amax, 6.0f),
                                                  __NV_SATFINITE, __NV_E4M3);
         const __half_raw hr = __nv_cvt_fp8_to_halfraw(sb, __NV_E4M3);
         scale = __half2float(*reinterpret_cast<const __half*>(&hr));
@@ -199,7 +214,10 @@ static __global__ void nsa_fp4_inplace_kernel(
         scale = nsa_ue8m0_ceil_scale(amax);
     }
     const float v = __bfloat162float(x[idx]);
-    x[idx] = __float2bfloat16(nsa_e2m1_round(v / scale) * scale);
+    // Reciprocal multiplication can cross an E2M1 midpoint when the E4M3
+    // scale has a nonzero mantissa. Retain the original power-of-two path.
+    const float normalized = e4m3_scale ? __fdiv_rn(v, scale) : v / scale;
+    x[idx] = __float2bfloat16(nsa_e2m1_round(normalized) * scale);
 }
 
 inline void launch_fp4_inplace_grid(__nv_bfloat16* x, int rows, int dim,
