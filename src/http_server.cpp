@@ -561,6 +561,44 @@ static size_t valid_utf8_prefix(const std::string& s) {
     return i;
 }
 
+static int apply_think_budget_cap(int req_cap, bool starts_in_think, int max_tokens) {
+    const auto& cfg = dsv41_think_guard_env_cfg();
+    int cap = req_cap;
+    if (cfg.budget_cap && starts_in_think && max_tokens >= 2048) {
+        const int bcap = (max_tokens >= 4096) ? (max_tokens / 2) : (max_tokens * 3 / 4);
+        if (cap <= 0 || bcap < cap) cap = bcap;
+    }
+    return cap;
+}
+
+static bool req_log_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_REQ_LOG");
+        return !e || (std::strcmp(e, "0") != 0 && std::atoi(e) != 0);
+    }();
+    return on;
+}
+
+static void log_req_start(const std::string& id, const char* path, bool stream,
+                          int ptok, int max_tok, float temp, bool tools,
+                          bool think, int think_cap) {
+    if (!req_log_enabled()) return;
+    std::fprintf(stderr,
+                 "[dsv41-req] id=%s path=%s stream=%d ptok=%d max_tok=%d T=%.2f tools=%d think=%d think_cap=%d\n",
+                 id.c_str(), path, (int)stream, ptok, max_tok, temp, (int)tools, (int)think, think_cap);
+    std::fflush(stderr);
+}
+
+static void log_req_done(const std::string& id, const char* fin, const GenerationMetrics& gm) {
+    if (!req_log_enabled()) return;
+    const double tps = gm.decode_ms > 1e-6 ? (gm.output_tokens * 1000.0 / gm.decode_ms) : 0.0;
+    std::fprintf(stderr,
+                 "[dsv41-done] id=%s fin=%s ptok=%d cached=%d ctok=%d pf=%.1fms dec=%.1fms tok/s=%.1f\n",
+                 id.c_str(), fin ? fin : "done", gm.prompt_tokens, gm.prefix_cached_tokens,
+                 gm.output_tokens, gm.prefill_ms, gm.decode_ms, tps);
+    std::fflush(stderr);
+}
+
 static std::string timings_json(const aldrise_dsv41::GenerationMetrics& m) {
     double prefill_tok_s = m.prefill_ms > 1e-6 ? ((m.prompt_tokens - m.prefix_cached_tokens) * 1000.0 / m.prefill_ms) : 0.0;
     double decode_tok_s = m.decode_ms > 1e-6 ? (m.output_tokens * 1000.0 / m.decode_ms) : 0.0;
@@ -1173,6 +1211,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             if (max_seq > 0 && gp.max_tokens > max_seq - prompt_len) {
                 gp.max_tokens = std::max(1, max_seq - prompt_len);
             }
+            gp.max_think_tokens = apply_think_budget_cap(gp.max_think_tokens, gp.starts_in_think, gp.max_tokens);
 
             std::string msg_id;
             {
@@ -1182,6 +1221,8 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                               aseq.fetch_add(1, std::memory_order_relaxed));
                 msg_id = buf;
             }
+            log_req_start(msg_id, "/v1/messages", conv.stream, prompt_len, gp.max_tokens,
+                          gp.temperature, conv.has_tools, gp.starts_in_think, gp.max_think_tokens);
 
             SseContext ctx;
             ctx.fd = cfd;
@@ -1274,6 +1315,12 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                                 stop_reason, ctx.stopped_by_seq, ctx.matched_stop,
                                 gm.output_tokens, std::min(gm.prompt_tokens, std::max(0, gm.prefix_cached_tokens))));
                         }
+                        log_req_done(msg_id, stop_reason.c_str(), gm);
+                    } else {
+                        while (!breq->is_finished()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        GenerationMetrics gm;
+                        batch_metrics_to_gen(breq->metrics, gm);
+                        log_req_done(msg_id, "cancelled", gm);
                     }
                 } else {
                     while (!breq->is_finished()) {
@@ -1288,6 +1335,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                             GenerationMetrics gm;
                             batch_metrics_to_gen(breq->metrics, gm);
                             g_metrics.record(gm, active_guard.saw_concurrent);
+                            log_req_done(msg_id, breq->finish_reason.c_str(), gm);
                             std::string raw = tokenizer.decode(breq->emitted_tokens);
                             send_json(cfd, 200, "OK",
                                       build_anthropic_json(msg_id, model, conv.want_thinking,
@@ -1540,6 +1588,13 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                               created, sequence.fetch_add(1, std::memory_order_relaxed));
                 id = buf;
             }
+            {
+                const int eff_room = max_seq > 0 ? std::max(0, max_seq - (int)prompt_ids.size()) : gp.max_tokens;
+                const int eff_mt = std::min(gp.max_tokens, eff_room);
+                gp.max_think_tokens = apply_think_budget_cap(gp.max_think_tokens, gp.starts_in_think, eff_mt);
+                log_req_start(id, req.path.c_str(), stream, (int)prompt_ids.size(), eff_mt,
+                              gp.temperature, has_tools, gp.starts_in_think, gp.max_think_tokens);
+            }
 
             std::vector<int32_t> out_ids;
             std::vector<float> prompt_logprobs;
@@ -1653,7 +1708,13 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                                 sse_emit_openai_chunk(ctx, "", false, nullptr, nullptr, nullptr);
                             if (sse_emit_openai_chunk(ctx, "", false, nullptr, finish, &gm))
                                 send_str(cfd, "data: [DONE]\n\n");
+                            log_req_done(id, finish, gm);
                         }
+                    } else {
+                        while (!breq->is_finished()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        GenerationMetrics gm;
+                        batch_metrics_to_gen(breq->metrics, gm);
+                        log_req_done(id, "cancelled", gm);
                     }
                 } else {
                     while (!breq->is_finished()) {
@@ -1668,6 +1729,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                             GenerationMetrics gm;
                             batch_metrics_to_gen(breq->metrics, gm);
                             g_metrics.record(gm, active_guard.saw_concurrent);
+                            log_req_done(id, breq->finish_reason.c_str(), gm);
                             std::vector<int32_t> btok;
                             breq->drain_tokens(btok);
                             btok = breq->emitted_tokens;

@@ -4541,6 +4541,11 @@ struct AldriseDsv41Engine::Impl {
                           think_st.breaks_cnt, params.max_think_tokens)
                     : nullptr;
                 if (brk_why && next_anchor != THINK_CLOSE_TOKEN_ID) {
+                    if (cfg.tp_rank == 0) {
+                        fprintf(stderr, "[dsv41-think-guard] break=%s cur=%d total=%d cap=%d\n",
+                                brk_why, think_st.toks_cur, think_st.toks_total, think_eff_cap);
+                        std::fflush(stderr);
+                    }
                     next_anchor = THINK_CLOSE_TOKEN_ID;
                     carry_valid = false;
                     carry_n = 0;

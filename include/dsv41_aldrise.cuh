@@ -146,6 +146,7 @@ struct ThinkGuardConfig {
     int  max_think_toks  = 0;     // DSV41_MAX_THINK_TOKS (default 0 = disabled)
     bool loop_break      = false; // DSV41_THINK_LOOP_BREAK (default 0 = disabled)
     int  min_think_break = 640;   // DSV41_MIN_THINK_BREAK (default 640, min 128)
+    bool budget_cap      = false; // DSV41_THINK_BUDGET_CAP (default 0 = disabled; 50% of max_tokens >= 4096)
 };
 
 inline const ThinkGuardConfig& dsv41_think_guard_env_cfg() {
@@ -159,6 +160,9 @@ inline const ThinkGuardConfig& dsv41_think_guard_env_cfg() {
         }
         if (const char* e = std::getenv("DSV41_MIN_THINK_BREAK"); e && *e) {
             c.min_think_break = std::max(128, std::atoi(e));
+        }
+        if (const char* e = std::getenv("DSV41_THINK_BUDGET_CAP"); e && *e) {
+            c.budget_cap = (std::strcmp(e, "0") != 0 && std::atoi(e) != 0);
         }
         return c;
     }();
@@ -284,6 +288,10 @@ inline const char* detect_dsv41_think_guard(
     }
     if (max4 >= 24 && uniq4 * 100 < n_g * 38) return "tight_4g";
     if (max4 >= 12 && rep_pos * 100 >= W * 62) return "cycle_4g";
+    if (think_toks_cur >= 1024 && W >= 512 &&
+        ((max4 >= 8 && rep_pos * 100 >= W * 55) || uniq4 * 100 < n_g * 45)) {
+        return "osc_4g";
+    }
     if (W >= 256) {
         uint64_t h2[256];
         const int32_t* w2 = gen_ids + (gn - 256);

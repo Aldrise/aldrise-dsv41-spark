@@ -2283,6 +2283,11 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
                 const bool bonus_is_eos = !(a.flags & batch::kPlanFlagIgnoreEos) &&
                                           o.bonus_token == EOS_TOKEN_ID;
                 if (why && !bonus_is_eos && o.bonus_token != THINK_CLOSE_TOKEN_ID) {
+                    if (cfg.tp_rank == 0) {
+                        fprintf(stderr, "[dsv41-think-guard] bank=%d break=%s cur=%d total=%d cap=%d\n",
+                                a.bank, why, bc_tg.think_st.toks_cur, bc_tg.think_st.toks_total, req_mt);
+                        std::fflush(stderr);
+                    }
                     o.bonus_token = THINK_CLOSE_TOKEN_ID;
                     bc_tg.think_st.breaks_cnt++;
                 }
