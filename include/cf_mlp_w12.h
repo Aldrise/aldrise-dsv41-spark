@@ -104,6 +104,8 @@ struct CfMlpW12 {
     // Loads from DSV41_CF_MLP (fallback DSGB10_CF_MLP). Returns loaded flag.
     // Numeric "1" resolves $HOME/cfmlp_1214_w1g.bin for numeric-only env filters.
     bool load_env() {
+        const char* hot = std::getenv("DSV41_CF_MLP_HOT");
+        if (hot && *hot) return load_file(hot);
         const char* path = std::getenv("DSV41_CF_MLP");
         if (!path || !*path) path = std::getenv("DSGB10_CF_MLP");
         if (!path || !*path) return false;

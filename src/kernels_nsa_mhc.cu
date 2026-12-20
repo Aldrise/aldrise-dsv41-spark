@@ -257,6 +257,7 @@ struct NsaMhcState::Impl {
     __nv_bfloat16 *d_attn_out_ = nullptr, *d_og_ = nullptr;
     float *d_cval_ = nullptr, *d_cgate_ = nullptr, *d_iw_ = nullptr, *d_scores_ = nullptr;
     float *d_mhc_rms_ = nullptr, *d_mhc_mix_ = nullptr;
+    int *d_mhc_sink_ctr_ = nullptr;
     float *d_attn_partial_m_ = nullptr, *d_attn_partial_l_ = nullptr, *d_attn_partial_acc_ = nullptr;
     uint8_t *d_cand_mask_ = nullptr;
     int32_t *d_topk_idxs_ = nullptr;
@@ -880,6 +881,14 @@ static bool w54_attn_fast() {
     return enabled;
 }
 
+static bool w55_attn_kill() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("DSV41_W55_ATTN_KILL");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return enabled;
+}
+
 namespace w54 {
 using BF = __nv_bfloat16;
 
@@ -1217,7 +1226,7 @@ void k_sparse_attn_mma_w54(const BF* q, const BF* ring, const BF* prov_win_kv,
                 const unsigned mask = __ballot_sync(0xffffffffu, visible);
                 if (visible) s_prov[vis_total + __popc(mask & ((1u << lane) - 1u))] = i;
                 vis_total += __popc(mask);
-                if (active && (ratio == 1 || (pc & 1))) {
+                if (active && ratio > 0 && (ratio == 1 || (pc & 1))) {
                     int dg = (pc / ratio) - committed_g;
                     if (dg >= 0 && dg < MAX_VERIFY_ROWS) s_g2row[dg] = i;
                 }
@@ -1228,15 +1237,20 @@ void k_sparse_attn_mma_w54(const BF* q, const BF* ring, const BF* prov_win_kv,
         wcount = min(WINDOW_SIZE, ring_n + s_vis_rows);
     }
 
-    const int total_keys = wcount + INDEX_TOPK;
-    for (int j = tid; j < 640; j += 256) {
+    const int total_keys = wcount + (ratio > 0 ? INDEX_TOPK : 0);
+    // In the single-slot kernel, this CTA only reads chunks whose index
+    // modulo gridDim.y equals blockIdx.y. Four groups of 64 lanes map
+    // exactly those chunks. Keep the original key indices and MMA order.
+    const int key0 = MS ? tid : 64 * (int(blockIdx.y) + (tid / 64) * int(gridDim.y)) + (tid % 64);
+    const int key_stride = MS ? 256 : 256 * int(gridDim.y);
+    for (int j = key0; j < total_keys; j += key_stride) {
         const BF* ptr = nullptr;
         if (j < wcount) {
             const int p = lo + j;
             ptr = (j < ring_n)
                 ? ring_v + (size_t)(p & (WINDOW_SIZE - 1)) * HEAD_DIM
                 : prov_win_v + (size_t)s_prov[j - ring_n] * HEAD_DIM;
-        } else if (j < total_keys) {
+        } else {
             const int32_t g = topk_v[(size_t)lr * INDEX_TOPK + (j - wcount)];
             if (g >= 0) {
                 if (!step_v || g < committed_g) ptr = comp_v + (size_t)g * HEAD_DIM;
@@ -1279,14 +1293,14 @@ void k_sparse_attn_mma_w54(const BF* q, const BF* ring, const BF* prov_win_kv,
 
     for (int c = sid; c < nchunks; c += gridDim.y) {
         const int cbase = c * 64;
-        const bool live = __syncthreads_or(tid < 64 && s_kptr[cbase + tid] != nullptr);
+        const bool live = __syncthreads_or(tid < 64 && (cbase + tid) < total_keys && s_kptr[cbase + tid] != nullptr);
         if (!live) continue;
         any_live = true;
         #pragma unroll
         for (int rd = 0; rd < 4; ++rd) {
             const int kl = rd * 16 + (tid >> 4);
             const int jg = cbase + kl;
-            const BF* ptr = (jg < 640) ? s_kptr[jg] : nullptr;
+            const BF* ptr = (jg < total_keys) ? s_kptr[jg] : nullptr;
             const int off = (tid & 15) * 32;
             uint4* dst = reinterpret_cast<uint4*>(sKV + (size_t)kl * SKV_S + off);
             if (ptr) {
@@ -1333,8 +1347,8 @@ void k_sparse_attn_mma_w54(const BF* q, const BF* ring, const BF* prov_win_kv,
                 : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
         }
         const int kj0 = cbase + warp * 8 + 2 * t4, kj1 = kj0 + 1;
-        const bool ok0 = (kj0 < 640) && (s_kptr[kj0] != nullptr);
-        const bool ok1 = (kj1 < 640) && (s_kptr[kj1] != nullptr);
+        const bool ok0 = (kj0 < total_keys) && (s_kptr[kj0] != nullptr);
+        const bool ok1 = (kj1 < total_keys) && (s_kptr[kj1] != nullptr);
         float v0 = (validA && ok0) ? s0 * scale : -CUDART_INF_F;
         float v1 = (validA && ok1) ? s1 * scale : -CUDART_INF_F;
         float v2 = (validB && ok0) ? s2 * scale : -CUDART_INF_F;
@@ -3642,6 +3656,18 @@ static inline bool launch_sparse_attn(const __nv_bfloat16 *q, const __nv_bfloat1
                                       uint8_t *fp8_out, uint8_t *quant_scale,
                                       const float *freq, bool allow_fuse, cudaError_t& status) {
     status = cudaSuccess;
+    // Wave 55-A: route L0 & L1 (ratio == 0, WINDOW_SIZE == 128) through
+    // w54::k_sparse_attn_mma_w54 (split=2) + fused forward/inverse RoPE + FP8 quant!
+    // Eliminates the ~160 us scalar k_sparse_attn cliff across the 2 ratio=0 layers.
+    if (ratio == 0 && step && w55_attn_kill() && w44_sparse_mma_on() && w54_attn_fast() &&
+        allow_fuse && fp8_out && quant_scale && freq && sink &&
+        M <= MAX_VERIFY_ROWS && heads > 0 && heads <= 16 && pm && pl && pacc) {
+        status = w54::sparse_single(
+            q, ring, prov_win_kv, comp_kv, prov_comp_kv, nullptr, sink,
+            M, heads, start_pos, 0, step, freq, fp8_out, quant_scale,
+            pm, pl, pacc, 2, s);
+        return true;
+    }
     if ((M <= 16 || step) && M <= MAX_VERIFY_ROWS && ratio > 0 && pm && pl && pacc) {
         // Wave 17: decode split-KV adaptive 32 (M<=4) / 16 (M>4) for higher
         // SM occupancy and latency hiding; prefill small-M stays at 8. The
@@ -4550,7 +4576,7 @@ static cudaError_t run_attention(ImplT *im, int layer_id, const __nv_bfloat16 *x
     if (sp_projected && (step || !x || qkv_fp8 || !attn.wqkv_a.weight || checkpoint_prefill || row_offset%4))
         return cudaErrorInvalidValue;
     if ((qkv_fp8 != nullptr) != (qkv_scale != nullptr) ||
-        (qkv_fp8 && (step || !attn.wqkv_a.weight)) ||
+        (qkv_fp8 && !attn.wqkv_a.weight) ||
         (!x && (!qkv_fp8 || attn.has_indexer || attn.has_compressor)))
         return cudaErrorInvalidValue;
     if (keys_only && (step || early_attn || layer_id < CANDIDATE_SOURCE_L))
@@ -4597,7 +4623,8 @@ static cudaError_t run_attention(ImplT *im, int layer_id, const __nv_bfloat16 *x
     // Wave 18: decode ratio>0 layers fuse forward Q rotary into split and
     // inverse rotary + block-32 FP8 quant into merge (38 layers/step).
     const bool decode_fuse = (step != nullptr) && !im->canonical_attn && !checkpoint_prefill &&
-        ratio > 0 && M <= MAX_VERIFY_ROWS && im->d_attn_partial_m_ &&
+        (ratio > 0 || (w55_attn_kill() && w44_sparse_mma_on() && w54_attn_fast())) &&
+        M <= MAX_VERIFY_ROWS && im->d_attn_partial_m_ &&
         im->d_attn_partial_l_ && im->d_attn_partial_acc_;
     int32_t *grp_pos = reinterpret_cast<int32_t *>(im->d_og_);
     cudaError_t e;
@@ -6119,6 +6146,10 @@ cudaError_t NsaMhcState::init(int tp_rank, int max_seq_len, int max_rows, int tp
     if (e != cudaSuccess) return e;
     e = alloc((void **)&impl_->d_mhc_mix_, mhc_rows * HC_MIX_DIM * sizeof(float));
     if (e != cudaSuccess) return e;
+    e = alloc((void **)&impl_->d_mhc_sink_ctr_, sizeof(int));
+    if (e != cudaSuccess) return e;
+    e = cudaMemset(impl_->d_mhc_sink_ctr_, 0, sizeof(int));
+    if (e != cudaSuccess) return e;
     cudaFuncSetAttribute(k_sparse_attn_tc_prefill<16, true>,
                          cudaFuncAttributePreferredSharedMemoryCarveout,
                          cudaSharedmemCarveoutMaxShared);
@@ -6196,7 +6227,7 @@ void NsaMhcState::shutdown() {
     freep(impl_->d_attn_out_); freep(impl_->d_og_);
     freep(impl_->d_attn_partial_m_); freep(impl_->d_attn_partial_l_); freep(impl_->d_attn_partial_acc_);
     freep(impl_->d_cval_); freep(impl_->d_cgate_); freep(impl_->d_iw_); freep(impl_->d_scores_);
-    freep(impl_->d_mhc_rms_); freep(impl_->d_mhc_mix_);
+    freep(impl_->d_mhc_rms_); freep(impl_->d_mhc_mix_); freep(impl_->d_mhc_sink_ctr_);
     freep(impl_->d_cand_mask_); freep(impl_->d_topk_idxs_);
     freep(impl_->v2.kv_full); freep(impl_->v2.win);
     freep(impl_->v2.ag_local); freep(impl_->v2.ag_full);
@@ -6301,7 +6332,7 @@ cudaError_t NsaMhcState::mhc_compute_coeffs(const __nv_bfloat16 *x, const float 
         return cudaGetLastError();
     }
     mhc_detail::launch_mhc_compute_coeffs(x, fn, base, scale, impl_->d_mhc_rms_, impl_->d_mhc_mix_, nullptr,
-                                          a, b, c, rows, s);
+                                          a, b, c, rows, s, impl_->d_mhc_sink_ctr_);
     return cudaGetLastError();
 }
 cudaError_t NsaMhcState::mhc_coeffs_and_collapse(const __nv_bfloat16 *x, const float *fn, const float *hc_scale,
@@ -6407,7 +6438,7 @@ cudaError_t NsaMhcState::mhc_post_and_next_coeffs(
     mhc_detail::launch_mhc_compute_coeffs(
         out_h, next_hc_fn, next_hc_scale, next_hc_base,
         impl_->d_mhc_rms_, impl_->d_mhc_mix_, nullptr,
-        out_next_pre, out_next_post, out_next_comb, rows, s);
+        out_next_pre, out_next_post, out_next_comb, rows, s, impl_->d_mhc_sink_ctr_);
     return cudaGetLastError();
 }
 cudaError_t NsaMhcState::extract_dspark_tap(const __nv_bfloat16 *x, __nv_bfloat16 *out, int rows, int tap,
@@ -7488,8 +7519,10 @@ cudaError_t NsaMhcState::attention_prefill(int layer_id, const __nv_bfloat16 *x,
 }
 cudaError_t NsaMhcState::attention_decode_graph(int layer_id, const __nv_bfloat16 *x, const LayerAttnWeights &attn,
                                                 Fp8GemmWorkspace &ws, const DeviceStepState *d_step, int M,
-                                                __nv_bfloat16 *out_partial, cudaStream_t s) {
-    return run_attention(impl_, layer_id, x, attn, ws, 0, M, d_step, out_partial, s);
+                                                __nv_bfloat16 *out_partial, cudaStream_t s,
+                                                const uint8_t *qkv_fp8, const uint8_t *qkv_scale) {
+    return run_attention(impl_, layer_id, x, attn, ws, 0, M, d_step, out_partial, s,
+                         nullptr, 0, false, qkv_fp8, qkv_scale);
 }
 cudaError_t NsaMhcState::attention_decode_qkv_batch(int layer_id, const __nv_bfloat16 *x_packed,
         const LayerAttnWeights &attn, Fp8GemmWorkspace &ws, const DeviceStepState *packed_step,

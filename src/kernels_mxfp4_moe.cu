@@ -3242,7 +3242,9 @@ static cudaError_t pack_routed_layers(ResidentModelWeights& model, cudaStream_t 
     constexpr int expert_cap = ITP == MOE_INTER_DIM ? MAX_EXPERTS_CAP / 4 : MAX_EXPERTS_CAP;
     static_assert(sbytes / 2 <= w2_scale_bytes && w2_scale_bytes <= sbytes);
     static_assert(batch * wbytes % (16 * 256) == 0 && batch * sbytes % (4 * 256) == 0);
-    if (v2pc::load_mode()) {
+    const char* hot_ov = std::getenv("DSV41_MTP_OVERLAY_HOT");
+    const bool hot_mtp = (hot_ov && hot_ov[0]) && (layer_begin >= NUM_LAYERS);
+    if (v2pc::load_mode() && !hot_mtp) {
         int packed = 0;
         for (int li = 0; li < TOTAL_LAYERS; ++li) {
             if (li < layer_begin || li >= layer_end) continue;

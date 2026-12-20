@@ -20,6 +20,7 @@
 
 #include "dsv41_aldrise.cuh"
 #include <poll.h>
+#include <sys/time.h>
 #include "prefill_plan.h"
 
 #include <infiniband/verbs.h>
@@ -2189,15 +2190,17 @@ static int tcp_open_and_exchange_catalog(
             int conn = accept(lfd, nullptr, nullptr);
             if (conn < 0) { perror("accept"); ::close(lfd); return -1; }
             set_tcp_nodelay(conn);
+            { timeval tv{5, 0}; setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); }  // a client that connects and sends nothing cannot stall startup
             NodeNicCatalog cat{};
             if (tcp_recv_all(conn, &cat, sizeof(cat)) != 0 ||
                 cat.rank == 0 || cat.rank >= static_cast<uint32_t>(W) ||
                 cat.world_size != static_cast<uint32_t>(W) ||
                 (got & (1u << cat.rank)) != 0u) {
-                fprintf(stderr, "[DSV41_RDMA] invalid worker catalog (rank=%u world=%u/%d)\n",
+                fprintf(stderr, "[DSV41_RDMA] ignoring non-worker connection on control port (rank=%u world=%u/%d)\n",
                         cat.rank, cat.world_size, W);
-                ::close(conn); ::close(lfd); return -1;
+                ::close(conn); --c; continue;  // port scanners and health probes must not abort startup
             }
+            { timeval tv0{0, 0}; setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0)); }
             got |= (1u << cat.rank);
             all_cats[cat.rank] = cat;
             im->worker_fds[cat.rank] = conn;
@@ -2633,7 +2636,10 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
         }
     }
 
-    (void)cudaSetDeviceFlags(cudaDeviceMapHost);
+    const char* spin_env = getenv("DSV41_W57_SPIN_SYNC");
+    const unsigned dev_flags = (spin_env && spin_env[0] == '1' && !spin_env[1])
+        ? (cudaDeviceMapHost | cudaDeviceScheduleSpin) : cudaDeviceMapHost;
+    (void)cudaSetDeviceFlags(dev_flags);
     void* rh = nullptr;
     cudaError_t ce = cudaHostAlloc(&rh, total, cudaHostAllocMapped | cudaHostAllocPortable);
     if (ce != cudaSuccess) {

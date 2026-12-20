@@ -719,9 +719,11 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             const bool echo_flag = root.bool_or("echo", false);
             const bool echo_logprobs = echo_flag && logprobs_requested && !is_chat;
             gp.echo_logprobs = echo_logprobs;
-            gp.max_tokens = (int)root.num_or("max_tokens", root.num_or("max_completion_tokens", 256.0));
-            if (gp.max_tokens < 0) gp.max_tokens = 0;
-            if (gp.max_tokens > 65536) gp.max_tokens = 65536;
+            const double raw_max_tok = root.num_or("max_tokens", root.num_or("max_completion_tokens", 256.0));
+            const int max_out_cap = engine.max_seq_len() > 0 ? engine.max_seq_len() : 1048576;
+            if (!std::isfinite(raw_max_tok) || raw_max_tok <= 0.0) gp.max_tokens = 0;
+            else if (raw_max_tok >= static_cast<double>(max_out_cap)) gp.max_tokens = max_out_cap;
+            else gp.max_tokens = static_cast<int>(raw_max_tok);
             gp.temperature = (float)root.num_or("temperature", 0.0);
             double seed=root.num_or("seed",0);
             double depth=root.num_or("fork_depth",gp.fork_depth);
@@ -841,9 +843,17 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 continue;
             }
 
-            if (prompt_ids.size() > static_cast<size_t>(engine.max_seq_len())) {
-                send_json(cfd, 400, "Bad Request",
-                          R"({"error":{"message":"prompt exceeds the context limit","type":"invalid_request_error"}})");
+            const int max_seq = engine.max_seq_len();
+            if (max_seq > 0 &&
+                (prompt_ids.size() > static_cast<size_t>(max_seq) ||
+                 (gp.max_tokens > 0 && prompt_ids.size() >= static_cast<size_t>(max_seq)))) {
+                char msg[320];
+                std::snprintf(msg, sizeof(msg),
+                              "{\"error\":{\"message\":\"prompt is %zu tokens; this server's limit is %d tokens "
+                              "including the reply (start the server with a larger --max-seq-len)\","
+                              "\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+                              prompt_ids.size(), max_seq);
+                send_json(cfd, 400, "Bad Request", msg);
                 ::close(cfd);
                 continue;
             }

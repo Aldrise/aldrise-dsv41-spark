@@ -434,6 +434,7 @@ struct VirtualTask {
 struct LoadCtx {
     bool dry = true;
     bool layout_only = false;
+    int hot_ov_sid = -1;
     bool ok = true;
     std::string err;
     int rank = 0;
@@ -519,7 +520,7 @@ static const uint64_t kMaxTaskBytes = 4ull << 20; // 4 MiB per linear/strided ta
 
 static void emit_linear_task(LoadCtx& c, const TensorInfo& ti, uint8_t* dst,
                              uint64_t src_rel, uint64_t nbytes) {
-    if (c.dry || c.layout_only) return;
+    if (c.dry || (c.layout_only && ti.shard != c.hot_ov_sid)) return;
     uint64_t done = 0;
     while (done < nbytes) {
         uint64_t chunk = std::min<uint64_t>(kMaxTaskBytes, nbytes - done);
@@ -538,7 +539,7 @@ static void emit_linear_task(LoadCtx& c, const TensorInfo& ti, uint8_t* dst,
 static void emit_strided_task(LoadCtx& c, const TensorInfo& ti, uint8_t* dst,
                               uint64_t src_rel, uint32_t src_stride,
                               uint32_t row_bytes, uint32_t rows) {
-    if (c.dry || c.layout_only) return;
+    if (c.dry || (c.layout_only && ti.shard != c.hot_ov_sid)) return;
     if (row_bytes == 0 || rows == 0) return;
     uint32_t max_rows = (uint32_t)(kMaxTaskBytes / row_bytes);
     if (max_rows < 1) max_rows = 1;
@@ -561,7 +562,7 @@ static void emit_strided_task(LoadCtx& c, const TensorInfo& ti, uint8_t* dst,
 
 static bool copy_full_tensor(LoadCtx& c, const std::string& name, uint8_t* dst,
                              uint64_t expected_bytes) {
-    if (c.dry || c.layout_only) return true;
+    if (c.dry || (c.layout_only && !(c.hot_ov_sid >= 0 && name.rfind("mtp.", 0) == 0))) return true;
     if (auto vit = c.virt.find(name); vit != c.virt.end()) {
         if (vit->second.size() != expected_bytes) {
             set_ctx_error(c, "virtual shape/size mismatch for " + name);
@@ -589,7 +590,7 @@ static bool copy_full_tensor(LoadCtx& c, const std::string& name, uint8_t* dst,
 static bool copy_linear_slice(LoadCtx& c, const std::string& name,
                               uint64_t expected_total, uint64_t src_rel,
                               uint64_t nbytes, uint8_t* dst) {
-    if (c.dry || c.layout_only) return true;
+    if (c.dry || (c.layout_only && !(c.hot_ov_sid >= 0 && name.rfind("mtp.", 0) == 0))) return true;
     if (auto vit = c.virt.find(name); vit != c.virt.end()) {
         if (vit->second.size() != expected_total || src_rel + nbytes > expected_total) {
             set_ctx_error(c, "virtual linear slice mismatch for " + name);
@@ -617,7 +618,7 @@ static bool copy_strided_slice(LoadCtx& c, const std::string& name,
                                uint64_t expected_total, uint64_t src_rel,
                                uint32_t src_stride, uint32_t row_bytes,
                                uint32_t rows, uint8_t* dst) {
-    if (c.dry || c.layout_only) return true;
+    if (c.dry || (c.layout_only && !(c.hot_ov_sid >= 0 && name.rfind("mtp.", 0) == 0))) return true;
     if (auto vit = c.virt.find(name); vit != c.virt.end()) {
         const uint64_t max_end = uint64_t(src_rel) +
             uint64_t(rows ? rows - 1 : 0) * uint64_t(src_stride) + uint64_t(row_bytes);
@@ -1964,10 +1965,17 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
         return false;
     }
     // Wave 29: optional MTP-only safetensors overlay (e.g. B15 trained mtp.0..2).
-    if (const char* ov_env = std::getenv("DSV41_MTP_OVERLAY")) {
-        if (ov_env[0]) {
+    // Wave 55: DSV41_MTP_OVERLAY_HOT applies a new MTP overlay on top of the
+    // existing FASTBOOT packed slab in ~2s without invalidating the 80 GiB cache.
+    const char* hot_ov_env = std::getenv("DSV41_MTP_OVERLAY_HOT");
+    const bool hot_ov_active = (hot_ov_env && hot_ov_env[0]);
+    const char* ov_env = hot_ov_active ? hot_ov_env : std::getenv("DSV41_MTP_OVERLAY");
+    int hot_ov_sid = -1;
+    if (ov_env && ov_env[0]) {
+        {
             const std::string ov_path(ov_env);
             const int sid = (int)idx.shard_files.size();
+            if (hot_ov_active) hot_ov_sid = sid;
             auto ov_hdr = std::unique_ptr<ShardHeader>(new ShardHeader());
             if (!parse_shard_header_file(ov_path, sid, *ov_hdr)) {
                 fprintf(stderr, "[Tp3WeightLoader] failed to parse --mtp-overlay header: %s\n",
@@ -2119,6 +2127,7 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
 
     // Pass 2: real layout + task emission.
     c.dry = false;
+    c.hot_ov_sid = hot_ov_sid;
     c.ok = true;
     c.err.clear();
     c.failed.store(false);
@@ -2162,6 +2171,113 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
         out_weights->total_device_bytes = total_bytes;
         fprintf(stderr, "[Tp3WeightLoader] FASTBOOT restored %.2f GiB rank slab from packed cache\n",
                 (double)total_bytes / kBytesPerGiB);
+        if (hot_ov_sid >= 0) {
+            size_t hot_tasks = 0;
+            uint64_t hot_bytes = 0;
+            for (int si = 0; si < (int)c.tasks.size(); ++si) {
+                if (si != hot_ov_sid) c.tasks[size_t(si)].clear();
+                else {
+                    hot_tasks = c.tasks[size_t(si)].size();
+                    for (const auto& t : c.tasks[size_t(si)]) hot_bytes += t.read_span;
+                }
+            }
+            if (hot_tasks == 0 && c.vtasks.empty()) {
+                fprintf(stderr, "[Tp3WeightLoader] HOT-OVERLAY rank=%d ERROR: 0 tasks emitted for %s\n",
+                        tp_rank, hot_ov_env);
+                free_all();
+                *out_weights = ResidentModelWeights();
+                return false;
+            }
+            c.slab_bytes = total_bytes;
+            c.min_free_gib = min_free_gib;
+            if (!process_all_shards(c)) {
+                fprintf(stderr, "[Tp3WeightLoader] hot overlay shard processing failed: %s\n", c.err.c_str());
+                free_all();
+                *out_weights = ResidentModelWeights();
+                return false;
+            }
+            for (const auto& vt : c.vtasks) {
+                if (vt.strided) {
+                    for (uint32_t r = 0; r < vt.rows; ++r) {
+                        ce = cudaMemcpyAsync(vt.dst + (size_t)r * vt.row_bytes,
+                                             vt.src + vt.src_off + (uint64_t)r * vt.src_stride,
+                                             vt.row_bytes, cudaMemcpyHostToDevice, upload_stream);
+                        if (ce != cudaSuccess) {
+                            fprintf(stderr, "[Tp3WeightLoader] hot overlay virtual copy failed: %s\n",
+                                    cudaGetErrorString(ce));
+                            free_all();
+                            *out_weights = ResidentModelWeights();
+                            return false;
+                        }
+                    }
+                } else {
+                    ce = cudaMemcpyAsync(vt.dst, vt.src + vt.src_off, vt.nbytes,
+                                         cudaMemcpyHostToDevice, upload_stream);
+                    if (ce != cudaSuccess) {
+                        fprintf(stderr, "[Tp3WeightLoader] hot overlay virtual copy failed: %s\n",
+                                cudaGetErrorString(ce));
+                        free_all();
+                        *out_weights = ResidentModelWeights();
+                        return false;
+                    }
+                }
+            }
+            for (const auto& zf : c.zero_fills) {
+                ce = cudaMemsetAsync(zf.dst, 0, zf.nbytes, upload_stream);
+                if (ce != cudaSuccess) {
+                    fprintf(stderr, "[Tp3WeightLoader] hot overlay zero-fill failed: %s\n",
+                            cudaGetErrorString(ce));
+                    free_all();
+                    *out_weights = ResidentModelWeights();
+                    return false;
+                }
+            }
+            for (const auto& j : c.mx_jobs) {
+                ce = dsv41_launch_fp8_to_mxfp4(j.fp8, j.sc, j.packed, j.mxs,
+                                               j.rows, j.cols, upload_stream);
+                if (ce != cudaSuccess) {
+                    fprintf(stderr, "[Tp3WeightLoader] hot overlay fp8_to_mxfp4 failed: %s\n",
+                            cudaGetErrorString(ce));
+                    free_all();
+                    *out_weights = ResidentModelWeights();
+                    return false;
+                }
+            }
+            for (const auto& j : c.mx_bf16_jobs) {
+                ce = dsv41_launch_bf16_to_mxfp4(j.src, j.packed, j.mxs,
+                                                j.rows, j.cols, upload_stream);
+                if (ce != cudaSuccess) {
+                    fprintf(stderr, "[Tp3WeightLoader] hot overlay bf16_to_mxfp4 failed: %s\n",
+                            cudaGetErrorString(ce));
+                    free_all();
+                    *out_weights = ResidentModelWeights();
+                    return false;
+                }
+            }
+            for (const auto& j : c.lt_jobs) {
+                if (!j.lt) continue;
+                ce = Fp8GemmWorkspace::pack_weight_scales_for_lt(j.raw, j.lt, j.rows, j.cols,
+                                                                 upload_stream);
+                if (ce != cudaSuccess) {
+                    fprintf(stderr, "[Tp3WeightLoader] hot overlay pack_weight_scales_for_lt failed: %s\n",
+                            cudaGetErrorString(ce));
+                    free_all();
+                    *out_weights = ResidentModelWeights();
+                    return false;
+                }
+            }
+            cudaError_t hse = upload_stream ? cudaStreamSynchronize(upload_stream)
+                                            : cudaDeviceSynchronize();
+            if (hse != cudaSuccess) {
+                fprintf(stderr, "[Tp3WeightLoader] hot overlay sync failed: %s\n",
+                        cudaGetErrorString(hse));
+                free_all();
+                *out_weights = ResidentModelWeights();
+                return false;
+            }
+            fprintf(stderr, "[Tp3WeightLoader] HOT-OVERLAY rank=%d: applied %s (%zu tasks, %.2f GiB, %zu lt_jobs) on top of FASTBOOT slab\n",
+                    tp_rank, hot_ov_env, hot_tasks, (double)hot_bytes / kBytesPerGiB, c.lt_jobs.size());
+        }
         return true;
     }
 

@@ -1329,7 +1329,8 @@ struct EngramTp3Runtime::Impl {
         }
     }
 
-    void compute_hash_provisional(int slot, const int32_t* host_tokens, int start_pos, int M, uint32_t* out) const {
+    void compute_hash_provisional(int slot, const int32_t* host_tokens, int start_pos, int M,
+                                  uint32_t* out, const int32_t* prev3 = nullptr) const {
         for (int r = 0; r < M; ++r) {
             int32_t pos = int32_t(start_pos + r);
             int32_t t[4];
@@ -1339,7 +1340,12 @@ struct EngramTp3Runtime::Impl {
                 int32_t c = -1;
                 if (p >= 0) {
                     if (p < start_pos) {
-                        if (p < hist_cap) c = hist_ptr()[size_t(p)];
+                        if (prev3) {
+                            const int back = start_pos - p; // 1..3
+                            if (back >= 1 && back <= 3) c = prev3[3 - back];
+                        } else if (p < hist_cap) {
+                            c = hist_ptr()[size_t(p)];
+                        }
                     } else {
                         int idx = p - start_pos;
                         if (idx >= 0 && idx < M) c = map_token(host_tokens[idx]);
@@ -1843,14 +1849,15 @@ struct EngramTp3Runtime::Impl {
     }
 
     bool prepare_slot_bulk_in(int slot, int b, const int32_t* host_tokens, int start_pos,
-                              int M, bool provisional, size_t& out_n, uint64_t ticket) {
+                              int M, bool provisional, size_t& out_n, uint64_t ticket,
+                              const int32_t* prev3 = nullptr) {
         pf_wait_turn(ticket);
         struct Guard {
             Impl* self; uint64_t ticket;
             ~Guard() { self->pf_release_turn(ticket); }
         } guard{this, ticket};
         PrefetchBuf& p = pfb[slot][b];
-        if (provisional) compute_hash_provisional(slot, host_tokens, start_pos, M, p.h_hash);
+        if (provisional) compute_hash_provisional(slot, host_tokens, start_pos, M, p.h_hash, prev3);
         else compute_hash_from_hist(slot, start_pos, M, p.h_hash);
         {
             std::lock_guard<std::mutex> lk(shadow_mu[slot]);
@@ -1892,10 +1899,27 @@ struct EngramTp3Runtime::Impl {
         p.n = 0;
         p.unpublished = false;
         const uint64_t ticket = new_pf_ticket();
+        // Copy next-chunk tokens and the 3-token compressed prefix lookback
+        // by value before spawning async work: callers (e.g. follower ranks
+        // receiving broadcast_prefetch_tokens into a stack vector) may free
+        // host_tokens or switch active_hist_slot before the ticket runs.
+        std::vector<int32_t> owned_tokens;
+        std::array<int32_t, 3> prev3 = {-1, -1, -1};
+        if (provisional && host_tokens && M > 0) {
+            owned_tokens.assign(host_tokens, host_tokens + M);
+            const int32_t* h = hist_ptr();
+            for (int back = 1; back <= 3; ++back) {
+                const int pp = start_pos - back;
+                if (pp >= 0 && pp < hist_cap) prev3[3 - back] = h[size_t(pp)];
+            }
+        }
         p.fut = std::async(std::launch::async,
-                           [this, slot, b, host_tokens, start_pos, M, provisional, ticket]() -> bool {
+                           [this, slot, b, owned = std::move(owned_tokens), prev3,
+                            start_pos, M, provisional, ticket]() -> bool {
             size_t n = 0;
-            bool ok = prepare_slot_bulk_in(slot, b, host_tokens, start_pos, M, provisional, n, ticket);
+            const int32_t* tok_ptr = provisional ? owned.data() : nullptr;
+            const int32_t* prev_ptr = provisional ? prev3.data() : nullptr;
+            bool ok = prepare_slot_bulk_in(slot, b, tok_ptr, start_pos, M, provisional, n, ticket, prev_ptr);
             pfb[slot][b].n = n;
             return ok;
         });

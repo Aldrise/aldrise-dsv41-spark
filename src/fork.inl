@@ -36,6 +36,7 @@ for(int i=0;i<slots_n;i++){
         gain[i]=raw;
         if(alt>=0){
             parent[i]=alt;depth[i]=1;++forks;
+            if (alt < 64) fork_mask |= 1ull << alt;
             const double p_cal=raw*fork_gain_scale;
             expected+=p_cal;fork_pred_step+=p_cal;
         }

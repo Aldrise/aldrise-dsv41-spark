@@ -84,6 +84,12 @@ static constexpr int DSPARK_MAX_BLOCK      = 16; // compile-time workspace upper
 static constexpr int DSPARK_MAX_DRAFT      = DSPARK_MAX_BLOCK - 1; // 15 active slots max
 static constexpr int DSPARK_BLOCK_SIZE     = 7;  // stock 1214 default active block size
 inline int dspark_resolve_block_size(int requested = 0) {
+    // Wave 58: zero-cache-rebuild hot override (does not affect .pack cache hash).
+    const char* hot = std::getenv("DSV41_DSPARK_BLOCK_SIZE_HOT");
+    if (hot && *hot) {
+        const int h = std::atoi(hot);
+        if (h != 0) return h;
+    }
     int b = requested;
     if (b <= 0) {
         const char* v = std::getenv("DSV41_DSPARK_BLOCK_SIZE");
@@ -837,7 +843,9 @@ public:
     cudaError_t attention_decode_graph(int layer_id, const __nv_bfloat16* x_norm,
                                        const LayerAttnWeights& attn, Fp8GemmWorkspace& fp8_ws,
                                        const DeviceStepState* d_step, int M_graph,
-                                       __nv_bfloat16* out_partial_bf16, cudaStream_t s);
+                                       __nv_bfloat16* out_partial_bf16, cudaStream_t s,
+                                       const uint8_t* qkv_fp8 = nullptr,
+                                       const uint8_t* qkv_scale = nullptr);
 
     // Wave 35 (BUG 5): hoisted batched dense attention for B>=2 continuous
     // batching. All per-row dense projections (wqkv_a, q/kv norm+RoPE+quant,

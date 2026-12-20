@@ -483,7 +483,7 @@ cudaError_t head_gemm_bf16_f32(const __nv_bfloat16* x, const __nv_bfloat16* head
 // Fused Stock BF16 LM head MMA + CTA-local 64-col Top-1 reduction for M <= 16:
 // Eliminates all 86,272 172KB-strided uncoalesced global logit writes (2.76 MB DRAM bounce) and uses __ldcs
 // so streaming the 441.7 MB BF16 LM head never evicts L2-resident activations, KV rings, or DSpark Markov head!
-template<bool Indexed=false, int MT=1>
+template<bool Indexed=false, int MT=1, bool AllowEmpty=false>
 __global__ __launch_bounds__(256)
 void bf16_head_mma_top1_kernel(const __nv_bfloat16* __restrict__ A,
                                const __nv_bfloat16* __restrict__ B,
@@ -502,6 +502,14 @@ void bf16_head_mma_top1_kernel(const __nv_bfloat16* __restrict__ A,
     const int nbase = blockIdx.x * 64;
     const int ntiles = K / 64;
     const int candidates = Indexed ? *count : valid;
+    // Wave 57: with a provable global lower bound across TP ranks, count==0
+    // means no row in this shard can beat the winning rank -> exit immediately.
+    if constexpr (Indexed && AllowEmpty) {
+        if (candidates == 0) {
+            if (tid < M) partials[tid * num_blocks + blockIdx.x] = Top1Pair{-CUDART_INF_F, vocab_offset};
+            return;
+        }
+    }
     // Fall back to the exhaustive order on an empty or very wide union.
     const bool gather = Indexed && candidates > 0 && candidates < valid / 2;
     const int limit = gather ? candidates : valid;
@@ -706,22 +714,26 @@ void top1_reduce_blocks_kernel(const Top1Pair* __restrict__ partials, int num_bl
 
 cudaError_t indexed_top1_bf16(const __nv_bfloat16* x, const __nv_bfloat16* head,
                               int n, int valid, int offset, int m, const int* ids, const int* count,
-                              Top1Pair* partials, Top1Pair* out, cudaStream_t s) {
+                              Top1Pair* partials, Top1Pair* out, cudaStream_t s, bool allow_empty) {
     const int blocks = (n + 63) / 64;
-    if (m <= 16) {
-        bf16_head_mma_top1_kernel<true, 1><<<blocks, 256, 0, s>>>(
-            x, head, partials, m, n, valid, HIDDEN_DIM, blocks, offset, ids, count);
-    } else if (m <= 32) {
-        bf16_head_mma_top1_kernel<true, 2><<<blocks, 256, 0, s>>>(
-            x, head, partials, m, n, valid, HIDDEN_DIM, blocks, offset, ids, count);
-    } else if (m <= 48) {
-        bf16_head_mma_top1_kernel<true, 3><<<blocks, 256, 0, s>>>(
-            x, head, partials, m, n, valid, HIDDEN_DIM, blocks, offset, ids, count);
-    } else {
-        return cudaErrorInvalidValue;
-    }
-    top1_reduce_blocks_kernel<<<m, 256, 0, s>>>(partials, blocks, out, m, offset);
-    return cudaGetLastError();
+    auto launch = [&](auto ae) -> cudaError_t {
+        constexpr bool AE = decltype(ae)::value;
+        if (m <= 16) {
+            bf16_head_mma_top1_kernel<true, 1, AE><<<blocks, 256, 0, s>>>(
+                x, head, partials, m, n, valid, HIDDEN_DIM, blocks, offset, ids, count);
+        } else if (m <= 32) {
+            bf16_head_mma_top1_kernel<true, 2, AE><<<blocks, 256, 0, s>>>(
+                x, head, partials, m, n, valid, HIDDEN_DIM, blocks, offset, ids, count);
+        } else if (m <= 48) {
+            bf16_head_mma_top1_kernel<true, 3, AE><<<blocks, 256, 0, s>>>(
+                x, head, partials, m, n, valid, HIDDEN_DIM, blocks, offset, ids, count);
+        } else {
+            return cudaErrorInvalidValue;
+        }
+        top1_reduce_blocks_kernel<<<m, 256, 0, s>>>(partials, blocks, out, m, offset);
+        return cudaGetLastError();
+    };
+    return allow_empty ? launch(std::true_type{}) : launch(std::false_type{});
 }
 
 cudaError_t head_top1_bf16(const __nv_bfloat16* x, const __nv_bfloat16* head_bf16,
@@ -1842,6 +1854,221 @@ static bool try_fp8_w54(const uint8_t* x, const uint8_t* xs, const Fp8Block32Mat
     else              return dispatch(std::integral_constant<int, 4>{}, std::false_type{});
 }
 
+// Wave 55-A: zero-A/B-SMEM register-shuffle FP8 decode GEMV (M = 1..8) with
+// high Split-K (count = K/SK = 128 or 256 -> 1-2 v8.u32 loads per lane),
+// prefetched scales, and L1::no_allocate.L2::256B.L2::evict_first.v8.u32 streaming.
+static inline bool w55_attn_kill_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W55_ATTN_KILL");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+
+template <typename OutT, int SK, int NSTEPS, int W_HINT, bool MX>
+__global__ void fp8_decode_w55_reg_kernel(
+        const uint8_t* __restrict__ A, const uint8_t* __restrict__ sA,
+        const uint8_t* __restrict__ B, const uint8_t* __restrict__ sB,
+        OutT* __restrict__ C, int M, int N, int K, int groups,
+        const DeviceStepState* skip_step, int skip_max_sp, int ldb, int ldsb) {
+    if (!ldb) ldb = K;
+    if (!ldsb) ldsb = K / 32;
+    if (skip_step && skip_step->start_pos <= skip_max_sp) return;
+    constexpr int KT = 128;
+    constexpr int COLS = 8;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r = lane >> 2, t = lane & 3;
+    const int g = blockIdx.y;
+    const int col = blockIdx.x * COLS;
+    if (col >= N) return;
+    const int count = NSTEPS * KT;
+    const int k0 = warp * count;
+    const int lda = K * groups, ldc = N * groups;
+    const int row = r < M ? r : 0;
+    const uint8_t* Ap = A + size_t(row) * lda + g * K + k0;
+    const uint8_t* sAp = sA + (size_t(row) * lda + g * K + k0) / 32;
+    const uint8_t* Bp = B + size_t(g * N + col + r) * ldb + k0;
+    const uint8_t* sBp = sB + size_t((g * N + col) / 32) * ldsb + k0 / 32;
+
+    struct Frag { uint4 lo, hi; };
+    auto fetch_w = [](const uint8_t* ptr) -> Frag {
+        Frag v;
+#if __CUDA_ARCH__ >= 1000 && __CUDACC_VER_MAJOR__ >= 13
+        if constexpr (W_HINT == 1) {
+            asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                : "=r"(v.lo.x), "=r"(v.lo.y), "=r"(v.lo.z), "=r"(v.lo.w),
+                  "=r"(v.hi.x), "=r"(v.hi.y), "=r"(v.hi.z), "=r"(v.hi.w) : "l"(ptr));
+        } else {
+            asm volatile("ld.global.nc.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                : "=r"(v.lo.x), "=r"(v.lo.y), "=r"(v.lo.z), "=r"(v.lo.w),
+                  "=r"(v.hi.x), "=r"(v.hi.y), "=r"(v.hi.z), "=r"(v.hi.w) : "l"(ptr));
+        }
+#else
+        v.lo = __ldcs(reinterpret_cast<const uint4*>(ptr));
+        v.hi = __ldcs(reinterpret_cast<const uint4*>(ptr + 16));
+#endif
+        return v;
+    };
+    auto fetch_a = [](const uint8_t* ptr) -> Frag {
+        Frag v;
+#if __CUDA_ARCH__ >= 1000 && __CUDACC_VER_MAJOR__ >= 13
+        asm volatile("ld.global.nc.L2::evict_last.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=r"(v.lo.x), "=r"(v.lo.y), "=r"(v.lo.z), "=r"(v.lo.w),
+              "=r"(v.hi.x), "=r"(v.hi.y), "=r"(v.hi.z), "=r"(v.hi.w) : "l"(ptr));
+#else
+        v.lo = __ldg(reinterpret_cast<const uint4*>(ptr));
+        v.hi = __ldg(reinterpret_cast<const uint4*>(ptr + 16));
+#endif
+        return v;
+    };
+
+    const int start = t * 32;
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+
+    auto transpose4x4 = [&](unsigned x[4]) {
+        // Transposes M[t][u] -> M[u][t] across the 4 lanes t=0..3 sharing row r.
+        const bool odd = (t & 1) != 0;
+        const unsigned s1 = __shfl_xor_sync(0xffffffffu, odd ? x[0] : x[1], 1);
+        const unsigned s3 = __shfl_xor_sync(0xffffffffu, odd ? x[2] : x[3], 1);
+        if (odd) { x[0] = s1; x[2] = s3; }
+        else     { x[1] = s1; x[3] = s3; }
+        const bool hi = (t & 2) != 0;
+        const unsigned q2 = __shfl_xor_sync(0xffffffffu, hi ? x[0] : x[2], 2);
+        const unsigned q3 = __shfl_xor_sync(0xffffffffu, hi ? x[1] : x[3], 2);
+        if (hi) { x[0] = q2; x[1] = q3; }
+        else    { x[2] = q2; x[3] = q3; }
+    };
+
+    auto mma_chunk = [&](const Frag& wc, const Frag& xc, unsigned swc, unsigned sxc) {
+        unsigned b_lo[4] = {wc.lo.x, wc.lo.y, wc.lo.z, wc.lo.w};
+        unsigned b_hi[4] = {wc.hi.x, wc.hi.y, wc.hi.z, wc.hi.w};
+        unsigned a_lo[4] = {xc.lo.x, xc.lo.y, xc.lo.z, xc.lo.w};
+        unsigned a_hi[4] = {xc.hi.x, xc.hi.y, xc.hi.z, xc.hi.w};
+        transpose4x4(b_lo);
+        transpose4x4(b_hi);
+        transpose4x4(a_lo);
+        transpose4x4(a_hi);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned b0 = b_lo[j];
+            const unsigned b4 = b_hi[j];
+            const unsigned a0 = a_lo[j];
+            const unsigned a4 = a_hi[j];
+            if constexpr (MX) {
+                asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
+                    "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
+                    "%10, {%11,%11}, %12, {%11,%11};"
+                    : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                    : "r"(a0), "r"(0u), "r"(a4), "r"(0u), "r"(b0), "r"(b4),
+                      "r"(unsigned(uint8_t(sxc >> (8 * j)))), "h"(uint16_t(0)),
+                      "r"(unsigned(uint8_t(swc >> (8 * j)))));
+            } else {
+                float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(v0), "+f"(v1), "+f"(v2), "+f"(v3)
+                    : "r"(a0), "r"(0u), "r"(a4), "r"(0u), "r"(b0), "r"(b4));
+#endif
+                const float sc = ue8m0_to_float(uint8_t(sxc >> (j * 8))) *
+                                 ue8m0_to_float(uint8_t(swc >> (j * 8)));
+                c0 = fmaf(v0, sc, c0);
+                c1 = fmaf(v1, sc, c1);
+            }
+        }
+    };
+
+    if constexpr (NSTEPS == 1) {
+        const Frag w0 = fetch_w(Bp + start);
+        const Frag x0 = fetch_a(Ap + start);
+        const unsigned sw0 = __ldg(reinterpret_cast<const unsigned*>(sBp));
+        const unsigned sx0 = __ldg(reinterpret_cast<const unsigned*>(sAp));
+        mma_chunk(w0, x0, sw0, sx0);
+    } else {
+        Frag wc = fetch_w(Bp + start);
+        Frag xc = fetch_a(Ap + start);
+        unsigned swc = __ldg(reinterpret_cast<const unsigned*>(sBp));
+        unsigned sxc = __ldg(reinterpret_cast<const unsigned*>(sAp));
+        #pragma unroll
+        for (int s = 0; s < NSTEPS; ++s) {
+            Frag wn{}, xn{};
+            unsigned swn = 0, sxn = 0;
+            if (s + 1 < NSTEPS) {
+                const int noff = (s + 1) * KT;
+                wn = fetch_w(Bp + start + noff);
+                xn = fetch_a(Ap + start + noff);
+                swn = __ldg(reinterpret_cast<const unsigned*>(sBp + (s + 1) * 4));
+                sxn = __ldg(reinterpret_cast<const unsigned*>(sAp + (s + 1) * 4));
+            }
+            mma_chunk(wc, xc, swc, sxc);
+            wc = wn; xc = xn; swc = swn; sxc = sxn;
+        }
+    }
+
+    __shared__ float2 partial[SK > 1 ? SK : 1][32];
+    if constexpr (SK > 1) {
+        partial[warp][lane] = make_float2(c0, c1);
+        __syncthreads();
+        if (warp != 0) return;
+        c0 = c1 = 0.f;
+        #pragma unroll
+        for (int sk = 0; sk < SK; ++sk) {
+            const float2 p = partial[sk][lane];
+            c0 += p.x;
+            c1 += p.y;
+        }
+    }
+    if (t < COLS / 2 && r < M) {
+        OutT* out = C + g * N + col + t * 2 + r * ldc;
+        if constexpr (std::is_same_v<OutT, float>)
+            *reinterpret_cast<float2*>(out) = make_float2(c0, c1);
+        else
+            *reinterpret_cast<__nv_bfloat162*>(out) = __floats2bfloat162_rn(c0, c1);
+    }
+}
+
+template <typename OutT, bool MX>
+static bool try_fp8_w55(const uint8_t* x, const uint8_t* xs, const Fp8Block32Mat& w, OutT* y,
+        int M, int groups, cudaStream_t s, const DeviceStepState* step, int skip_max_sp,
+        int n, int k, int ldb, int ldsb) {
+    if (!w55_attn_kill_enabled() || M < 1 || M > 8 || (n & 7)) return false;
+    if (groups == 1) {
+        if (k == 5120 && (n == 1792 || n == 1152 || n == 1536)) {
+            fp8_decode_w55_reg_kernel<OutT, 20, 2, 1, MX><<<dim3(n / 8, 1), 20 * 32, 0, s>>>(
+                x, xs, w.weight, w.scale, y, M, n, k, 1, step, skip_max_sp, ldb, ldsb);
+            return true;
+        }
+        if (k == 1280 && (n == 8192 || n == 4096 || n == 12288)) {
+            fp8_decode_w55_reg_kernel<OutT, 10, 1, 0, MX><<<dim3(n / 8, 1), 10 * 32, 0, s>>>(
+                x, xs, w.weight, w.scale, y, M, n, k, 1, step, skip_max_sp, ldb, ldsb);
+            return true;
+        }
+        if (k == 2048 && n == 5120) {
+            fp8_decode_w55_reg_kernel<OutT, 16, 1, 1, MX><<<dim3(n / 8, 1), 16 * 32, 0, s>>>(
+                x, xs, w.weight, w.scale, y, M, n, k, 1, step, skip_max_sp, ldb, ldsb);
+            return true;
+        }
+        if (k == 3072 && n == 5120) {
+            fp8_decode_w55_reg_kernel<OutT, 12, 2, 1, MX><<<dim3(n / 8, 1), 12 * 32, 0, s>>>(
+                x, xs, w.weight, w.scale, y, M, n, k, 1, step, skip_max_sp, ldb, ldsb);
+            return true;
+        }
+        if (k == 768 && n == 5120) {
+            fp8_decode_w55_reg_kernel<OutT, 6, 1, 1, MX><<<dim3(n / 8, 1), 6 * 32, 0, s>>>(
+                x, xs, w.weight, w.scale, y, M, n, k, 1, step, skip_max_sp, ldb, ldsb);
+            return true;
+        }
+        return false;
+    }
+    if (n == 1024 && k == 4096 && groups >= 2 && groups <= 8) {
+        fp8_decode_w55_reg_kernel<OutT, 16, 2, 1, MX><<<dim3(n / 8, groups), 16 * 32, 0, s>>>(
+            x, xs, w.weight, w.scale, y, M, n, k, groups, step, skip_max_sp, ldb, ldsb);
+        return true;
+    }
+    return false;
+}
+
 template <typename OutT, bool MX>
 static bool try_fp8_w53(const uint8_t* x, const uint8_t* xs, const Fp8Block32Mat& w, OutT* y,
         int M, int groups, cudaStream_t s, const DeviceStepState* step, int skip_max_sp) {
@@ -1853,6 +2080,8 @@ static bool try_fp8_w53(const uint8_t* x, const uint8_t* xs, const Fp8Block32Mat
     const int ldb = w.ld ? w.ld : k;
     const int ldsb = w.ld_scale ? w.ld_scale : k / 32;
     if ((ldb & 31) || (ldsb & 1)) return false;
+    if (M <= 8 && try_fp8_w55<OutT, MX>(x, xs, w, y, M, groups, s, step, skip_max_sp, n, k, ldb, ldsb))
+        return true;
     if (M > 8)
         return try_fp8_w54<OutT, MX>(x, xs, w, y, M, groups, s, step, skip_max_sp, n, k, ldb, ldsb);
     if (groups == 1) {
@@ -1937,7 +2166,11 @@ static bool try_mx_decode(const uint8_t* x, const uint8_t* xs, const Fp8Block32M
                           int m, int groups, cudaStream_t s, const DeviceStepState* step=nullptr,
                           int skip_max_sp=-1) {
     if (try_fp8_w53<T, true>(x, xs, w, y, m, groups, s, step, skip_max_sp)) return true;
-    const int mx_cap = w53_dense_fast_enabled() ? 64 : 48;
+    // launch_fp8_columns_wide below instantiates at most TILES=3 (48 rows).
+    // Shapes not handled by try_fp8_w53 (e.g. wo_b_full k=8192, wq_b_full
+    // n=32768, engram.wkv k=6144) must never exceed 48 rows here; returning
+    // false for m=49..64 cleanly falls through to exact cuBLASLt.
+    constexpr int mx_cap = 48;
     if (m > mx_cap && w49_short_pack) {
         // Apply the native MX kernel to contiguous, non-overlapping row
         // panels. It never reduces between panels or different sequences.

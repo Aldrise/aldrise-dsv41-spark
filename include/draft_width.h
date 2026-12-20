@@ -119,7 +119,7 @@ inline Shape choose(const float* confidence, const int32_t* first,
 // while a conflicting third choice sharply limits the expected gain.
 inline int extension_n(int length, int match, int room, const Shape& shape,
                        const int32_t* suffix, const int32_t* first, const int32_t* second,
-                       int n_slots) {
+                       int n_slots, const float* step_ms = nullptr) {
     const int used = shape.primary + int(shape.branch >= 0);
     const int n = std::min({length, room, 15 - used});
     double reach = shape.reach;
@@ -133,7 +133,9 @@ inline int extension_n(int length, int match, int room, const Shape& shape,
             else q = std::min(q, .22);
         }
         reach *= q;
-        const double delta_ms = extra_ms[used + j + 1] - extra_ms[used + j];
+        const double delta_ms = step_ms
+            ? double(step_ms[used + j + 1]) - double(step_ms[used + j])
+            : (extra_ms[used + j + 1] - extra_ms[used + j]);
         if (reach < delta_ms * shape.rate) break;
     }
     return j;

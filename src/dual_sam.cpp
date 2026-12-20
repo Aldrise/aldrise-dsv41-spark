@@ -176,6 +176,7 @@ int DualSamDrafter::propose(const int32_t* history_plus_anchor, int total_len,
     // Walk reverse chain over committed history from newest occurrence backward (cap scan at 512 hits).
     int32_t scanned = 0;
     for (int32_t p = it->second; p >= 3 && scanned < 512; p = s.prev_same[static_cast<size_t>(p)]) {
+        if (p + 1 < best_ml) break;
         if (p >= committed_len - 1 || p >= end_i) continue;
         ++scanned;
         if (s.toks[p] != history_plus_anchor[end_i] ||

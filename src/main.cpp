@@ -59,7 +59,8 @@ static void print_usage(const char* argv0) {
         "  DSV41_PREFIX_POOL_MIB=N  Cap total prefix slot storage (MiB, optional)\n"
         "  DSV41_PACKED_CACHE=1     Enable --packed-cache-dir read/write (cache miss writes)\n"
         "  DSV41_MTP_OVERLAY=PATH   Same as --mtp-overlay (env form)\n"
-        "  DSV41_DSPARK_BLOCK_SIZE=N Same as --dspark-block-size (env form)\n"
+        "  DSV41_DSPARK_BLOCK_SIZE=N     Same as --dspark-block-size (env form)\n"
+        "  DSV41_DSPARK_BLOCK_SIZE_HOT=N Hot override 1..15 without invalidating .pack cache\n"
         "  DSV41_V2=0|1             TP=4 V2 token-owner SP-64 prefill (default 1)\n"
         "  --engram-hot-mib N       Engram GPU hot cache MiB (default 1536)\n"
         "  --layers N               Backbone layers to load (default 40)\n"
@@ -206,6 +207,14 @@ int main(int argc, char** argv) {
     if (cfg.dspark_block_size < 0 || cfg.dspark_block_size > DSPARK_MAX_DRAFT) {
         std::fprintf(stderr, "Error: dspark block size must be 1..%d\n", DSPARK_MAX_DRAFT);
         return 2;
+    }
+    if (const char* bsh = std::getenv("DSV41_DSPARK_BLOCK_SIZE_HOT"); bsh && *bsh) {
+        const int h = std::atoi(bsh);
+        if (h != 0 && (h < 1 || h > DSPARK_MAX_DRAFT)) {
+            std::fprintf(stderr, "Error: DSV41_DSPARK_BLOCK_SIZE_HOT=%d must be 1..%d\n",
+                         h, DSPARK_MAX_DRAFT);
+            return 2;
+        }
     }
     if (slice) {
         const char* end = slice + std::strlen(slice);

@@ -2771,13 +2771,15 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
             };
             int rows_mtp = 1;
             if (wf_active) {
+                const int wf_max_rows = std::min(batch::kMaxDraftPerSlot,
+                    std::max(1, env_int("DSV41_WF_DRAFT_ROWS_MAX", DSPARK_BLOCK_SIZE)));
                 int want = wf_adaptive
-                    ? std::max(1, dspark.block_size())
+                    ? std::min(std::max(1, dspark.block_size()), wf_max_rows)
                     : ((plan.n_slots <= 4)
                         ? env_int("DSV41_WF_DRAFT_ROWS_B4", 7)
                         : env_int("DSV41_WF_DRAFT_ROWS_B8", 2));
                 want = std::max(1, want);
-                rows_mtp = std::min(want, std::max(1, dspark.block_size()));
+                rows_mtp = std::min({want, std::max(1, dspark.block_size()), batch::kMaxDraftPerSlot});
                 rows_mtp = std::min(rows_mtp, std::max(1, 64 / n_elig));
                 while (rows_mtp > 1 && n_elig * rows_mtp > 64) --rows_mtp;
             }
@@ -3053,15 +3055,20 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                 float wf_min_p_live = wf_min_p;
                 if (wf_adaptive) {
                     M_budget = scfg.max_packed_rows;
+                    const bool prefill_busy = sched.prefilling_count() > 0 ||
+                        (batch_queue_ && batch_queue_->has_pending());
+                    const bool b4_steady = (B == 4) && !prefill_busy;
                     const auto& st = wf_adapt_st[size_t(std::clamp(B, 1, batch::kMaxBatch))];
                     if (st.n >= 3 && st.t_ema > 5.0) {
                         // Marginal tok/s early-out: add a row iff p_surv > (acc/T) * dT_row.
-                        // At B<=4, M=12..16 has near-flat step time (~56 ms), so cap threshold at 0.14.
+                        // Keep staggered prefill admission lean (0.08..0.14); only allow deeper
+                        // B==4 steady-state decode (0.06..0.12) when zero prefills are active/pending.
                         const float be = float((st.acc_ema / st.t_ema) * st.slope_ms);
-                        const float hi_cap = (B <= 4) ? 0.14f : 0.24f;
-                        wf_min_p_live = std::clamp(be, 0.08f, hi_cap);
+                        const float lo_cap = b4_steady ? 0.06f : 0.08f;
+                        const float hi_cap = b4_steady ? 0.12f : ((B <= 4) ? 0.14f : 0.24f);
+                        wf_min_p_live = std::clamp(be, lo_cap, hi_cap);
                     } else {
-                        wf_min_p_live = std::min(wf_min_p, 0.14f);
+                        wf_min_p_live = b4_steady ? std::min(wf_min_p, 0.10f) : std::min(wf_min_p, 0.14f);
                     }
                 }
                 M_budget = std::max(B, std::min(M_budget, scfg.max_packed_rows));

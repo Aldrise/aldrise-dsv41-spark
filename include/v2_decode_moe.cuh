@@ -250,6 +250,22 @@ __device__ __forceinline__ Vec stream_weight(const void *p) {
         : "l"(p));
     return v;
 }
+__device__ __forceinline__ Vec stream_weight_256b_ef(const void *p) {
+    Vec v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=r"(v.a[0]), "=r"(v.a[1]), "=r"(v.a[2]), "=r"(v.a[3]), "=r"(v.a[4]), "=r"(v.a[5]),
+          "=r"(v.a[6]), "=r"(v.a[7])
+        : "l"(p));
+    return v;
+}
+__device__ __forceinline__ Vec stream_weight_256b_norm(const void *p) {
+    Vec v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=r"(v.a[0]), "=r"(v.a[1]), "=r"(v.a[2]), "=r"(v.a[3]), "=r"(v.a[4]), "=r"(v.a[5]),
+          "=r"(v.a[6]), "=r"(v.a[7])
+        : "l"(p));
+    return v;
+}
 __device__ __forceinline__ float scale(unsigned e) {
     u32 v = e << 23;
     asm("{ .reg .pred t; setp.eq.u32 t,%1,0; selp.u32 %0,0x00400000,%0,t; "
@@ -298,9 +314,11 @@ template <int Half> __device__ __forceinline__ int channel(int lane) {
 
 // Each lane accumulates a complete column in increasing K order.
 // Only the weight loads are split across pairs of lanes.
-template <int T, bool First, bool SharedAct = true>
+// L2Mode: 0 = original evict_first.v8, 1 = L1::no_allocate.L2::256B.evict_first.v8,
+//         2 = L2::256B with normal retention on split experts (retain_l2) and evict_first otherwise.
+template <int T, bool First, bool SharedAct = true, int L2Mode = 0>
 __device__ __forceinline__ void project(const Params &p, int e, int col, int start, float (&g)[T],
-                                        int count = T) {
+                                        int count = T, bool retain_l2 = false) {
     constexpr int N = First ? N13 : N2;
     using C = Codec<N>;
     int lane = threadIdx.x % 32;
@@ -322,7 +340,10 @@ __device__ __forceinline__ void project(const Params &p, int e, int col, int sta
         const u8* addr = tail
             ? base + E * (I / 128) * H * 64 + (e * H + col + ch) * 32
             : ptr + (k / 4) * R * 64 + sector * 32;
-        Vec out = stream_weight(addr);
+        Vec out;
+        if constexpr (L2Mode == 0) out = stream_weight(addr);
+        else if constexpr (L2Mode == 1) out = stream_weight_256b_ef(addr);
+        else out = retain_l2 ? stream_weight_256b_norm(addr) : stream_weight_256b_ef(addr);
         if (p.pf_dist > 0) {
             const int ka = k + p.pf_dist;
             if (ka < N && (l & 3) == 0) {
@@ -460,13 +481,13 @@ __device__ __forceinline__ void project(const Params &p, int e, int col, int sta
     }
 }
 
-template <int T, bool SharedAct = true>
-__device__ __forceinline__ void stage1(const Params &p, int e, int block, int start) {
+template <int T, bool SharedAct = true, int L2Mode = 0>
+__device__ __forceinline__ void stage1(const Params &p, int e, int block, int start, bool retain_l2 = false) {
     float g[T];
     // Warp 0 owns the gate, warp 1 the up projection. Only the
     // completed up values cross warps, with one rendezvous per CTA.
     __shared__ float up[T][32];
-    project<T, true, SharedAct>(p, e, block * 32 + (threadIdx.x / 32) * I, start, g);
+    project<T, true, SharedAct, L2Mode>(p, e, block * 32 + (threadIdx.x / 32) * I, start, g, T, retain_l2);
     if (threadIdx.x >= 32) {
 #pragma unroll
         for (int t = 0; t < T; t++) up[t][threadIdx.x % 32] = g[t];
@@ -659,12 +680,20 @@ inline bool w53_b1_moe_enabled() {
     return on;
 }
 
-template <int Limit = 4>
+template <int Limit = 4, bool Adaptive = false, int L2Mode = 0>
 static __global__ void gate_up_w53_compact(Params p) {
     if (p.pdl) aldrise_dsv41::pdl::trigger();
     const int ntiles = p.plan->tiles();
     const int total = ntiles * N2;
-    for (int idx = blockIdx.x; idx < total; idx += gridDim.x) {
+    int blocks = gridDim.x;
+    if constexpr (Adaptive) {
+        // A 144-block grid needs a third pass for 17 experts. Choose the
+        // smaller padded work count on device so the graph can reuse its
+        // fixed grid across route changes. Ties retain the W53 schedule.
+        blocks = ((total + 143) / 144) * 3 <= ((total + 191) / 192) * 4 ? 144 : 192;
+        if (int(blockIdx.x) >= blocks) return;
+    }
+    for (int idx = blockIdx.x; idx < total; idx += blocks) {
         const int id = idx / N2, b = idx - id * N2;
         const Group a = p.plan->groups[p.plan->order[id]];
         switch (a.count) {
@@ -674,15 +703,15 @@ static __global__ void gate_up_w53_compact(Params p) {
         case 7: if constexpr (Limit >= 7) stage1<7>(p, a.expert, b, a.begin); break;
         case 6: if constexpr (Limit >= 6) stage1<6>(p, a.expert, b, a.begin); break;
         case 5: if constexpr (Limit >= 5) stage1<5>(p, a.expert, b, a.begin); break;
-        case 4: stage1<4>(p, a.expert, b, a.begin); break;
+        case 4: stage1<4, true, L2Mode>(p, a.expert, b, a.begin); break;
         case 3:
-            if (ntiles * 2 < p.m * TopK) stage1<3>(p, a.expert, b, a.begin);
-            else stage1<3, false>(p, a.expert, b, a.begin);
+            if (ntiles * 2 < p.m * TopK) stage1<3, true, L2Mode>(p, a.expert, b, a.begin);
+            else stage1<3, false, L2Mode>(p, a.expert, b, a.begin);
             break;
-        case 2: stage1<2>(p, a.expert, b, a.begin); break;
-        case 1: stage1<1>(p, a.expert, b, a.begin); break;
+        case 2: stage1<2, true, L2Mode>(p, a.expert, b, a.begin); break;
+        case 1: stage1<1, true, L2Mode>(p, a.expert, b, a.begin); break;
         }
-        if (idx + gridDim.x < total) __syncthreads();
+        if (idx + blocks < total) __syncthreads();
     }
 }
 
@@ -750,15 +779,191 @@ static __global__ void down_w53_smem(Params p) {
     }
 }
 
+inline bool w55_moe_b1_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W55_MOE_B1");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return on;
+}
+
+// One lane owns two adjacent BF16s. A half warp spans the block-32 scale.
+static __global__ void quantize_b1(const bf16* __restrict__ x, u8* __restrict__ xf,
+                                   u8* __restrict__ xs) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float2 v = __bfloat1622float2(((const __nv_bfloat162*)x)[i]);
+    float a = fmaxf(fabsf(v.x), fabsf(v.y));
+    #pragma unroll
+    for (int d=8; d; d>>=1) a = fmaxf(a, __shfl_xor_sync(~0u,a,d,16));
+    const u32 bits = __float_as_uint(fmaxf(a, 1.e-4f) * (1.f/448.f));
+    const u32 e = min(254u, (bits + 0x7fffffu) >> 23);
+    const float inv = 1.f / __uint_as_float(e << 23);
+    v.x = fminf(fmaxf(v.x * inv,-448.f),448.f);
+    v.y = fminf(fmaxf(v.y * inv,-448.f),448.f);
+    ((uint16_t*)xf)[i] = __nv_cvt_float2_to_fp8x2(v,__NV_SATFINITE,__NV_E4M3);
+    if (!(i & 15)) xs[i/16] = e;
+}
+inline bool w58_moe_m511_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W58_MOE_M511");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return on;
+}
+
+// Wave 58: self-resetting persistent dynamic work-queue gate_up for M=5..16 (Limit=4).
+// Eliminates static-grid wave quantization and heterogeneous count=1..4 load imbalance
+// while preserving exact order[] L2 locality, L1::no_allocate.L2::256B streaming, pf=2,
+// 0 byte diffs, and 0 register spills. Uses zero-atomic direct path when total <= gridDim.x.
+static __device__ int g_w58_gu_ctr[2] = {0, 0};
+
+template <int Limit = 4>
+static __global__ void gate_up_w58_dynq(Params p) {
+    const int ntiles = p.plan->tiles();
+    const int total = ntiles * N2;
+    if (total == 0) return;
+    auto run_task = [&](int idx) {
+        const int id = idx / N2, b = idx - id * N2;
+        const Group a = p.plan->groups[p.plan->order[id]];
+        switch (a.count) {
+        case 4: stage1<4, true, 1>(p, a.expert, b, a.begin); break;
+        case 3:
+            if (ntiles * 2 < p.m * TopK) stage1<3, true, 1>(p, a.expert, b, a.begin);
+            else stage1<3, false, 1>(p, a.expert, b, a.begin);
+            break;
+        case 2: stage1<2, true, 1>(p, a.expert, b, a.begin); break;
+        case 1: stage1<1, true, 1>(p, a.expert, b, a.begin); break;
+        }
+    };
+    if (total <= int(gridDim.x)) {
+        if (int(blockIdx.x) < total) run_task(int(blockIdx.x));
+        return;
+    }
+    __shared__ int s_idx;
+    while (true) {
+        if (threadIdx.x == 0) s_idx = atomicAdd(&g_w58_gu_ctr[0], 1);
+        __syncthreads();
+        const int idx = s_idx;
+        if (idx >= total) break;
+        run_task(idx);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        __threadfence();
+        if (atomicAdd(&g_w58_gu_ctr[1], 1) == int(gridDim.x) - 1) {
+            atomicExch(&g_w58_gu_ctr[0], 0);
+            atomicExch(&g_w58_gu_ctr[1], 0);
+        }
+    }
+}
+
+// Wave 58: exact expert-order single-warp down with L1::no_allocate.L2::256B,
+// split-expert L2 retention, and pf=2 (0 byte diffs vs canonical down<M,4>, 0 spills).
+template <int M, int Limit = 4>
+static __global__ void down_w58_single(Params p) {
+    int col = blockIdx.x * 16, h = col + channel<8>(threadIdx.x);
+    float sum[M] = {};
+    const int ntiles = p.plan->tiles();
+    for (int id = 0; id < ntiles; id += 2) {
+        const Group a = p.plan->groups[id];
+        const Group b = (id + 1 < ntiles) ? p.plan->groups[id + 1] : Group{a.expert, a.begin, 0, 0};
+        const bool retain = (threadIdx.x < 16)
+            ? (id + 1 < ntiles && b.expert == a.expert)
+            : (id + 2 < ntiles && p.plan->groups[id + 2].expert == b.expert);
+        auto step2 = [&](auto tag) {
+            constexpr int T = decltype(tag)::value;
+            const Group cur = (threadIdx.x < 16 ? a : b);
+            float g[T];
+            project<T, false, true, 2>(p, cur.expert, col, cur.begin, g, cur.count, retain);
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                const int tok = t < a.count ? p.plan->token[a.begin + t] : -1;
+#pragma unroll
+                for (int j = 0; j < M; j++)
+                    if (j == tok) sum[j] = __fadd_rn(sum[j], g[t]);
+            }
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                const int tok = t < b.count ? p.plan->token[b.begin + t] : -1;
+                const float v = __shfl_down_sync(~0u, g[t], 16);
+#pragma unroll
+                for (int j = 0; j < M; j++)
+                    if (j == tok) sum[j] = __fadd_rn(sum[j], v);
+            }
+        };
+        switch (max(a.count, b.count)) {
+        case 4: step2(std::integral_constant<int, 4>{}); break;
+        case 3: step2(std::integral_constant<int, 3>{}); break;
+        case 2: step2(std::integral_constant<int, 2>{}); break;
+        case 1: step2(std::integral_constant<int, 1>{}); break;
+        }
+    }
+    if (threadIdx.x >= 16) return;
+#pragma unroll
+    for (int t = 0; t < M; t++)
+        if (t < p.m) {
+            const int idx = t * H + h;
+            p.out[idx] = __float2bfloat16_rn(__fadd_rn(sum[t], p.shared ? p.shared[idx] : 0.f));
+        }
+}
+
+template<class Workspace>
+inline cudaError_t quantize_decode(Workspace& ws, const bf16* x, u8* q, u8* scales,
+                                   int m, int k, cudaStream_t s) {
+    const int max_m = w58_moe_m511_enabled() ? 16 : 7;
+    if (m < 1 || m > max_m || k != H || !(w55_moe_b1_enabled() || w58_moe_m511_enabled()) ||
+        !x || !q || !scales || (uintptr_t(x) & 3) || (uintptr_t(q) & 1))
+        return ws.quantize_act(x, q, scales, m, k, s);
+    static_assert(H % 256 == 0);
+    quantize_b1<<<m * (H / 256),128,0,s>>>(x, q, scales);
+    return cudaGetLastError();
+}
+
+inline int w56_moe_m8_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("DSV41_W56_MOE_M8");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    return v;
+}
+
 inline cudaError_t launch_v2_decode_moe_gate_up(Params p, cudaStream_t stream = nullptr, bool limit4 = false) {
     if (p.m < 1 || p.m > MaxM) return cudaErrorInvalidValue;
-    if (w53_b1_moe_enabled() && p.m <= 8 && limit4) {
-        if (p.pf_dist <= 0) p.pf_dist = (p.m <= 7 ? 2 : 0);
+    if (w58_moe_m511_enabled() && p.m >= 5 && p.m <= 12 && limit4 && !decode_moe_pdl_enabled()) {
+        if (p.pf_dist <= 0) {
+            const int pf_ov = decode_moe_pf_env();
+            p.pf_dist = pf_ov >= 0 ? pf_ov : 2;
+        }
         p.pdl = 0;
-        if (p.m == 8) {
+        const int g = (p.m <= 6) ? 192 : ((p.m == 7) ? 240 : 288);
+        gate_up_w58_dynq<4><<<g, 64, 0, stream>>>(p);
+        return cudaGetLastError();
+    }
+    if (w53_b1_moe_enabled() && p.m <= 8 && limit4) {
+        const bool m8_fast = (p.m == 8 && w56_moe_m8_mode() >= 1);
+        if (p.pf_dist <= 0) {
+            const int pf_ov = decode_moe_pf_env();
+            p.pf_dist = pf_ov >= 0 ? pf_ov : ((p.m <= 7 || m8_fast) ? 2 : 0);
+        }
+        p.pdl = 0;
+        // Keep the r3 grid, math, prefetch distance and activation policy.
+        static const bool test_gu_256 = [] {
+            const char* v = std::getenv("DSV41_TEST_GU_256");
+            return v && v[0] == '1' && !v[1];
+        }();
+        if (test_gu_256 && p.m >= 2 && p.m <= 4) {
+            if (p.m >= 3 && w55_moe_b1_enabled())
+                gate_up_w53_compact<4, true, 1><<<192, 64, 0, stream>>>(p);
+            else
+                gate_up_w53_compact<4, false, 1><<<144, 64, 0, stream>>>(p);
+            return cudaGetLastError();
+        }
+        if (p.m == 8 && !m8_fast) {
             gate_up<4><<<p.m * TopK * N2, 64, 0, stream>>>(p);
+        } else if ((p.m == 3 || p.m == 4) && w55_moe_b1_enabled()) {
+            gate_up_w53_compact<4, true><<<192, 64, 0, stream>>>(p);
         } else {
-            const int g = (p.m == 1) ? 240 : ((p.m == 5 || p.m == 6) ? 192 : 144);
+            const int g = (p.m == 1) ? 240 : ((p.m == 5 || p.m == 6 || p.m == 8) ? 192 : 144);
             gate_up_w53_compact<4><<<g, 64, 0, stream>>>(p);
         }
         return cudaGetLastError();
@@ -789,7 +994,27 @@ inline cudaError_t launch_v2_decode_moe_down_cfg(Params p, cudaStream_t stream, 
 
 inline cudaError_t launch_v2_decode_moe_down(Params p, cudaStream_t stream = nullptr, bool limit4 = false) {
     if (p.m < 1 || p.m > MaxM) return cudaErrorInvalidValue;
-    if (w53_b1_moe_enabled() && p.m <= 7 && limit4 && !decode_moe_pdl_enabled()) {
+    if (w58_moe_m511_enabled() && p.m >= 5 && p.m <= 16 && limit4 && !decode_moe_pdl_enabled()) {
+        if (p.pf_dist <= 0) {
+            const int pf_ov = decode_moe_pf_env();
+            p.pf_dist = pf_ov >= 0 ? pf_ov : 2;
+        }
+        p.pdl = 0;
+        switch (p.m) {
+        case 5:  down_w58_single<5, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        case 6:  down_w58_single<6, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        case 7:  down_w58_single<7, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        case 8:  down_w58_single<8, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        case 9:  down_w58_single<9, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        case 10: down_w58_single<10, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        case 11: down_w58_single<11, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        case 12: down_w58_single<12, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        default: down_w58_single<16, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        }
+        return cudaGetLastError();
+    }
+    const bool m8_smem = (p.m == 8 && w56_moe_m8_mode() >= 2);
+    if (w53_b1_moe_enabled() && (p.m <= 7 || m8_smem) && limit4 && !decode_moe_pdl_enabled()) {
         p.pf_dist = 0;
         p.pdl = 0;
         const size_t smem = size_t(3) * p.m * 16 * sizeof(float);
@@ -907,12 +1132,64 @@ static __global__ void build_small_plan(Plan* __restrict__ plan,
     }
 }
 
+// With <=30 routes, each of 4 warps can rank eight targets in registers.
+// The low 9 bits of each key are the expert id, ties use lane order.
+template<class Route>
+static __global__ void build_w55_plan(Plan* __restrict__ plan,
+                                     const Route* __restrict__ routes, int m) {
+    static_assert(TopK == 6 && E == 384);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row = lane / TopK, j = lane % TopK;
+    if (warp * 8 >= m * TopK) return;
+    const unsigned id = row < m ? routes[row].ids[j] : E;
+    const float weight = row < m ? routes[row].w[j] : 0.f;
+    const unsigned e = min(id, unsigned(E));
+    const unsigned same = __match_any_sync(~0u, e);
+    const int count = __popc(same);
+    const unsigned prev = same & ((1u << lane) - 1);
+    const bool leader = e < E && !prev;
+    const unsigned leaders = __ballot_sync(~0u, leader);
+    const unsigned extra = __ballot_sync(~0u, leader && count > 4);
+    // A five-row expert contributes two adjacent tiles before any singleton.
+    const unsigned key = (32 - count) * 512 + e;
+    unsigned before = 0, ahead = 0;
+    #pragma unroll
+    for (int b=0; b<8; ++b) {
+        const unsigned target = __shfl_sync(~0u, key, warp*8+b);
+        const unsigned rows = __ballot_sync(~0u, e < (target & 511u));
+        const unsigned tiles = __ballot_sync(~0u, key < target);
+        if ((lane & 7) == b) { before = rows; ahead = tiles; }
+    }
+    if (!threadIdx.x) {
+        plan->active = __popc(leaders);
+        plan->tile_count = __popc(leaders) + __popc(extra);
+        plan->max_tile_rows = 4;
+    }
+    if ((lane >> 3) != warp || e == E) return;
+    const int pos = __popc(before);
+    const int slot = pos + __popc(prev);
+    plan->token[slot] = row;
+    plan->route[slot] = weight;
+    if (leader) {
+        const int tile = __popc(before & leaders) + __popc(before & extra);
+        const int rank = __popc(ahead & leaders) + __popc(ahead & extra);
+        const int len = tile_rows(count, 4);
+        plan->groups[tile] = {int(e), pos, len, 0};
+        plan->order[rank] = tile;
+        if (len < count) {
+            plan->groups[tile+1] = {int(e), pos+len, count-len, 0};
+            plan->order[rank+1] = tile+1;
+        }
+    }
+}
+
 template<class Route>
 inline auto plan_builder(int m, void (*legacy)(Plan*, const Route*, int)) {
     static const bool enabled = [] {
         const char* v = std::getenv("DSV41_W54_PLAN_FAST");
         return v && v[0] == '1' && !v[1];
     }();
+    if (m >= 1 && m <= 5 && w55_moe_b1_enabled()) return build_w55_plan<Route>;
     if (!enabled || m < 1 || m > 16) return legacy;
     // At 33+ pairs two warps can claim slots in a different order.
     // W53 interleaves the two tiles in each pair and reduces across

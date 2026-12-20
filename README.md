@@ -1,45 +1,54 @@
-# ALDRISE Engine DSV41 V2 (`v2.0.0-w54-checkpoint`)
+# ALDRISE Engine DSV41 V2 (`v2.0.0-w60-checkpoint`)
 
 Pure C++17 / CUDA 13 inference engine and OpenAI-compatible HTTP/SSE server for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** across **`4×` (`--tp-size 4`) NVIDIA DGX Spark (`GB10 sm_121a`)** nodes connected over switchless Dual-Rail `400G` ConnectX-7 RoCE v2.
 
-> **Private Checkpoint (`v2.0.0-w54-checkpoint`):** Verified strictly offline against stock unmodified `DeepSeek-V4.1-Flash-1214` target weights (native routed MXFP4, native FP8 dense decode `DEC_FP4=0`, native BF16 `lm_head`, exact KV cache).
+> **Private Checkpoint (`v2.0.0-w60-checkpoint`):** Verified strictly offline against 100% unmodified stock `DeepSeek-V4.1-Flash-1214` target weights — Pure-FP8 dense prefill & decode (`DEC_FP4=0`, `W50_PF_DENSE_FP4=0`, `W50_PF_SHARED_FP4=0`), native routed MXFP4, native BF16 `lm_head`, exact NSA KV cache, and full `1M` (`1,048,576`) context & output support.
 
 ---
 
-## Verified Offline Performance (`4× Headless DGX Spark GB10`, `TP = 4`, Pure Native FP8 Decode)
+## Verified Strictly-Offline Performance (`4× Headless DGX Spark GB10`, `TP = 4`, Pure Native FP8)
 
-All numbers below were measured strictly offline on `4×` headless NVIDIA DGX Sparks (`GB10 sm_121a`, `128 GiB` unified memory each) with `configs/golden_w54_flags.json` (`DEC_FP4=0`, `FastBoot` packed cache ready in `38.1 s`):
+All numbers below were measured strictly offline on `4×` headless NVIDIA DGX Sparks (`GB10 sm_121a`, `128 GiB` unified LPDDR5X each) with `configs/golden_w60_flags.json` (`DEC_FP4=0`, `FastBoot` packed cache ready in `40.1 s`, `4/4` pack hits):
 
 | Benchmark | Measured Result | Notes |
 |---|---:|---|
-| **32K Cold Prefill** | **`18,436 tok/s`** (`1.777 s`) | Peak `18,485 tok/s`; warm replay **`10–12 ms`** (`2.69M–3.37M tok/s`) |
-| **64K Cold Prefill** | **`19,293 tok/s`** (`3.397 s`) | Peak `19,449 tok/s`; warm replay **`23 ms`** (`2.88M tok/s`) |
-| **128K Cold Prefill** | **`19,479 tok/s`** (`6.729 s`) | Peak `19,507 tok/s`; warm replay **`41 ms`** (`3.20M tok/s`) |
-| **262K Cold Prefill** | **`18,832 tok/s`** (`13.92 s`) | Warm replay **`59–63 ms`** (`4.17M–4.46M tok/s`) |
-| **Staggered C4 (`4× 15.5K` in, `400` out)** | **`12.55 s`** median wall | Rounds `12.09 / 12.55 / 14.39 s`; **`max_gap = 0.693–0.715 s`**; `100%` complete |
-| **C8 Concurrent Code (`8×` streams)** | **`317.1 tok/s`** median agg | Rounds `317.1 / 328.1 / 299.7 tok/s`; median stream **`49.65 tok/s`** |
-| **B=1 Structured Decode** | **`162.7 tok/s`** median | Range `153.9–163.9 tok/s`, **`5/5` output gates PASS** |
-| **B=1 Code Decode** | **`107.9 tok/s`** median | Range `103.7–114.4 tok/s`, **`5/5` output gates PASS** |
-| **B=1 Prose Decode** | **`69.7 tok/s`** median | Range `68.5–78.8 tok/s`, **`5/5` output gates PASS** |
-| **Basic Output Gates** | **`15 / 15 PASS`** | Zero non-finite outputs |
-| **Exact Prompt NLL Fidelity** | **`short 1.3438` / `32K 0.5823`** | `55,014` scored tokens, **`0` non-finite** |
-| **Cold Boot Time (`FastBoot`)** | **`38.1 s`** | `4/4` per-rank packed weight cache hits |
+| **B=1 Code Decode (`T=0.0`)** | **`118.1 tok/s`** median | Range `115.1–123.1 tok/s` (`125.2–127.3` peak), **`5/5` output gates PASS** |
+| **B=1 Prose Decode (`T=0.0`)** | **`76.1–78.1 tok/s`** median | Range `70.0–102.5 tok/s`, **`5/5` output gates PASS** |
+| **B=1 Structured Decode (`T=0.0`)** | **`161.5–165.2 tok/s`** median | Range `155.8–209.8 tok/s` (`198.7` med on `w59_r1`), **`5/5` output gates PASS** |
+| **Cold Prefill (`32K`)** | **`17,640 tok/s`** (`1.858 s`) | Warm replay **`10–14 ms`** (`2.40M–3.43M tok/s`) |
+| **Cold Prefill (`64K`)** | **`18,483 tok/s`** (`3.546 s`) | Warm replay **`21–25 ms`** (`2.88M–3.19M tok/s`) |
+| **Cold Prefill (`131K`)** | **`18,493 tok/s`** (`7.087 s`) | Warm replay **`44–47 ms`** (`2.90M–2.95M tok/s`) |
+| **Cold Prefill (`262K`)** | **`17,864 tok/s`** (`14.67 s`) | Warm replay **`55–78 ms`** (`3.92M–4.79M tok/s`) |
+| **Staggered C4 (`4× 15.5K` in, `400` out)** | **`13.21–14.66 s`** wall (`12.56 s` best med) | **`max_gap = 0.72–0.74 s`**; `100%` complete |
+| **C8 Concurrent Code (`8×` streams)** | **`283.2 tok/s`** median agg (`311.3` peak) | Median stream **`46.3 tok/s`** (`317.1` med / `328.1` peak on `w54`) |
+| **2-Hop Needles (`16K–128K`)** | **`24 / 24`** (`100%`, `79.6 s`) | Exact retrieval across all 4 depths |
+| **Exact Prompt NLL Fidelity** | **`short 1.333273` / `32K 0.558886`** | `55,014` scored tokens, **`0` non-finite**, `0.000000 Δ` |
+| **Basic Output Gates** | **`15 / 15 PASS`** | Zero non-finite outputs, `0-ULP` HeadScreen parity |
+| **Cold Boot Time (`FastBoot`)** | **`40.1 s`** | `4/4` per-rank packed weight cache hits |
+
+### Realistic 5-Tier Cold Code-Edit Throughput (`100` to `5,000` Lines, `DSV41_COPY_WIDE_MAX=4096`)
+
+| Tier | File Size | Output Tokens | Decode Throughput | E2E Throughput |
+|---|---:|---:|---:|---:|
+| **Tiny** | `100` lines | `897` (`stop`) | **`173.5 tok/s`** | `124.2 tok/s` |
+| **Small** | `300` lines | `3,876` (`stop`) | **`381.3 tok/s`** | `303.6 tok/s` |
+| **Medium** | `700` lines | `32,768` | **`268.6 tok/s`** | `248.4 tok/s` |
+| **Large** | `1,500` lines | `15,418` (`stop`) | **`363.6 tok/s`** | `315.4 tok/s` |
+| **Huge** | `5,000` lines | `32,768` | **`5,013.1 tok/s`** | `3,411.8 tok/s` |
 
 ---
 
-## Architecture Highlights (V2 Wave 54)
+## Architecture Highlights (V2 Waves 55–60)
 
-- **Native Blackwell `sm_121a` Prefill & Decode Compute:**
-  - `evict_first.v8.u32` streaming FP8 dense decode kernels (`M = 1..64`) saturating `242–247 GB/s` of GB10 LPDDR5X bandwidth (`src/kernels_fp8_sm12x.cu`).
-  - L2-friendly streaming MXFP4 Tensor Core MoE (`mma.sync.aligned.m16n8k64...kind::mxf8f6f4`) with `GroupN=1` (`235–239 GB/s` at `M = 28..64`), fused `W53` `B=1` MoE (`224–234 GB/s`), and cuBLAS/fast router (`0.86 ms` across `M = 4..64`) (`include/v2_decode_moe_tc.cuh`, `include/v2_decode_moe.cuh`, `src/kernels_mxfp4_moe.cu`).
-  - `W54` zero-spill NSA decode attention (`k_sparse_attn_mma_w54`, `w54_bf16_mma_gemv` for compressor/indexer projections, fused `k_split_norm_qkv_quant` removing 48 launches/step) (`src/kernels_nsa_mhc.cu`).
-  - Native TMA MXFP4 prefill MoE with multi-band 64B-aligned wire padding (`DSV41_W54_PREFILL_ALIGN=1`) and overlapped `kv_ag` / `wq_b_full` / 2-slice `fp8_ag` (`src/v2_prefill.inl`, `include/v2_tma_moe.cuh`).
-- **Switchless Dual-Rail `400G` ConnectX-7 RoCE v2 Collectives (`include/v2_lean_rdma.cuh`):**
-  - Lockless ConnectX-7 Thread Domains (`ibv_alloc_td` + `ibv_create_qp_ex` + `912 B` inline), amortized send-CQ draining, batch CQ polling, 2-phase Reduce-Scatter + AllGather `decode_owner` for `M = 16..64`, and pipelined multi-band Scatter/Gather.
-  - Compact shard-only Engram GPU exchange (`DSV41_W54_ENG_GPU=1`, cutting per-rank wire traffic `3.65×` from `63,488 → 17,408 B/tok/L`) + async background `decode_worker` (`DSV41_W53_ENGRAM_FAST=1`, cutting cold NVMe Engram exposure `16–30×`) (`src/engram_tp3.cu`).
-- **Continuous Batching, Adaptive Speculative Trees & FastBoot:**
-  - Chunked prefill interleaving (`8192`-row chunks), `kMaxPackedRows = 64`, `128`-entry CUDA graph cache, closed-loop online marginal-`tok/s` batch controller (`DSV41_WF_ADAPTIVE=1`), shared-SAM cross-stream drafting, and 3-layer MTP speculative tree drafting with MMA-lane-ordered FP8 Markov piggybacking (`src/batch_engine.inl`, `include/v2_batch_scheduler.h`, `src/dspark_drafter.cu`).
-  - Per-rank `.pack` cache (`include/v2_packed_cache.h`) cutting cluster startup from minutes to `~38 s` (`1M` KV bank + warm prefix replay pool).
+- **`0-ULP` 4-Bit Empirical-Cubic `g16` HeadScreen (`DSV41_W60_HEAD_PCA=1`, `src/head_screen.cu`):**
+  - Replaces the `170.9 MiB` INT8 screen with a `95.3 MiB` (`-75.6 MiB` VRAM) 4-bit Empirical-Cubic `g16` FP16-MMA screen + 16-segment outward-rounded Cauchy-Schwarz bounds + cross-rank global lower bound (`v2_allmax_top1`) + warp-granular `0-ULP` BF16 refiner (`12.7 ms` GPU init, zero `.pack` rebuild).
+  - Cuts live decode head latency from `0.87 ms → 0.51 ms` (`-360` to `-382 µs/step`) with verified `0` token / `0` ULP diffs across `18,304` single-rank + `4,576` full-vocab checks and `15/15` bit-exact RigMark outputs.
+- **3-Tier `B=5/7/15` Dynamic Drafting & Hot-Swappable Overlays (`src/dspark_drafter.cu`, `src/engine_tp3.cu`, `src/weight_loader_tp3.cpp`):**
+  - 4-bucket per-slot CUDA graph cache (`kRowGraphCache=4`) supporting `DSV41_DRAFT_DYN_TIERS=5,7,15`, `DSV41_DRAFT_DYN_THR=2,4`, `DSV41_DRAFT_DYN_PATHS=1,0,0`, plus `FastBoot`-invariant hot overrides (`DSV41_MTP_OVERLAY_HOT`, `DSV41_CF_MLP_HOT`, `DSV41_DSPARK_BLOCK_SIZE_HOT`).
+  - `W56–W58` unified Blackwell decode MoE (`DSV41_W58_MOE_M511=1` dynamic work-queue `gate_up_w58_dynq` + exact-`M` `down_w58_single` for `M=5..16`), `W57` RDMA spin-sync + cancel (`DSV41_W57_SPIN_SYNC=1`, `DSV41_W57_RDMA_CANCEL=1`), and `W57` SAM pricing.
+- **Correctness, Context & Hardening Fixes:**
+  - Full **`1M` (`1,048,576`) output context** support (`src/http_server.cpp` removes legacy `65,536` output clamp; respects `engine.max_seq_len()`).
+  - `active_tags` Engram hot-table pinning (`src/engram_tp3.cu`), wide `mx_cap = 48` fix, `Dual-SAM` early-exit (`14.1 ms → 28.7 µs`), `should_take_copy_fastpath` `copy_hit_ema` & wide-copy pricing guard, `fork_mask` pre-existing runner-up credit, per-width `B1_LAYER_PROF`, sparse key CTA setup pruning (`src/kernels_nsa_mhc.cu`), stray TCP control-port startup hardening (PR `#7`), and HTTP `400` validation for oversized prompts (PR `#8`).
 
 ---
 
@@ -69,7 +78,7 @@ DSV41_V2_RING_LOOPBACK=1 ./bin/w2b_ring_test
 
 ## Launch (`TP = 4`)
 
-Use the cluster helper with `configs/golden_w54_flags.json`:
+Use the cluster helper with `configs/golden_w60_flags.json`:
 
 ```bash
 ./scripts/aldrise_cluster.sh start \
@@ -77,7 +86,7 @@ Use the cluster helper with `configs/golden_w54_flags.json`:
   --head-ip 10.77.0.1 \
   --model-dir /path/to/DeepSeek-V4.1-Flash-1214 \
   --engram-dir /path/to/local/engram \
-  --preset-json configs/golden_w54_flags.json \
+  --preset-json configs/golden_w60_flags.json \
   --port 21888
 ```
 

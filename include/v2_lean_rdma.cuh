@@ -58,6 +58,7 @@ struct alignas(64) Control {
     // Dedicated handshake, disjoint from prefill's per-band tokens.
     alignas(64) u32 owner_done;
     alignas(64) u32 owner_ready;
+    alignas(64) u32 decode_received;
 };
 // Small-wire (Decode/Top1/Top2) TX is double-buffered in two dedicated slots
 // after the three large banks. Separate slots (never aliasing an RX bank) keep
@@ -69,6 +70,20 @@ static_assert(MaxSmallF32 >= 256 && 4 * SmallTxBytes <= Bank);
 inline bool w51_ar_fast() {
     static const bool on = [] {
         const char* v = std::getenv("DSV41_W51_AR_FAST");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return on;
+}
+inline bool w55_ar_b1() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W55_AR_B1");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return on;
+}
+inline bool w57_pipe_fence() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W57_PIPE_FENCE");
         return v && v[0] == '1' && !v[1];
     }();
     return on;
@@ -817,7 +832,21 @@ __device__ inline const Byte* small_source(const View& v, u32 seq, const Byte* t
     if (r == v.rank) return ((const void*)local != out) ? (const Byte*)local : txb;
     return v.rx(seq) + size_t(r) * stride;
 }
-template<int K, bool PUBLISH_ONLY = false, bool Fast = false>
+// Width 1 is an internal Decode protocol selector. All ranks must use the
+// same W55 settings at graph capture. The second wait still fences all sends.
+constexpr u32 B1DecodeWidth = 1;
+template<bool PipeFence = false>
+__device__ inline bool b1_exchange(Control* c, u32 bytes, u32 seq) {
+    c->op = Decode;
+    c->bytes = bytes;
+    c->bands = 1;
+    c->width = B1DecodeWidth;
+    if constexpr (!PipeFence) c->decode_received = seq - 1;  // also works across sequence wrap
+    store_sys(&c->seq, seq);
+    return wait_done(c, seq, PipeFence ? &c->done : &c->decode_received);
+}
+
+template<int K, bool PUBLISH_ONLY = false, bool Fast = false, bool B1 = false, bool PipeFence = false>
 static __global__ void small(View v, const void* local, void* out, u32 m) {
     __shared__ int bank;
     __shared__ u32 sh_seq;
@@ -840,15 +869,20 @@ static __global__ void small(View v, const void* local, void* out, u32 m) {
         __syncthreads();
     }
     if (!tid) {
-        if constexpr (Fast) {
-            static_assert(K == 0);
-            v.ctrl->op = Decode;
-            v.ctrl->bytes = n;
-            v.ctrl->bands = 1;
-            v.ctrl->width = 0;
-            store_sys(&v.ctrl->seq, seq);
-        } else publish(v.ctrl, K == 0 ? Decode : K == 1 ? Top1 : Top2, n);
-        bank = wait_done(v.ctrl, seq) ? int(seq & 1) : -1;
+        if constexpr (B1) {
+            static_assert(K == 0 && Fast && !PUBLISH_ONLY);
+            bank = b1_exchange<PipeFence>(v.ctrl, n, seq) ? int(seq & 1) : -1;
+        } else {
+            if constexpr (Fast) {
+                static_assert(K == 0);
+                v.ctrl->op = Decode;
+                v.ctrl->bytes = n;
+                v.ctrl->bands = 1;
+                v.ctrl->width = 0;
+                store_sys(&v.ctrl->seq, seq);
+            } else publish(v.ctrl, K == 0 ? Decode : K == 1 ? Top1 : Top2, n);
+            bank = wait_done(v.ctrl, seq) ? int(seq & 1) : -1;
+        }
     }
     __syncthreads();
     if (bank < 0) return;
@@ -859,6 +893,10 @@ static __global__ void small(View v, const void* local, void* out, u32 m) {
                                             : __ldcg((const uint4*)local + i);
             ((uint4*)out)[i] = sum8_local((const uint4*)v.rx(seq) + i, n / 16, v.rank, self);
         }
+        // All RX bytes are stable. Let the sum hide the send CQ drain.
+        // Keep the kernel on stream until the normal lifetime fence passes
+        // unless W57 pipelines wait_fence behind the next GPU layer.
+        if constexpr (B1 && !PipeFence) if (!tid) wait_done(v.ctrl, seq);
     } else if constexpr (!K) {
         const uint4* p[4];
         #pragma unroll
@@ -1149,6 +1187,7 @@ static __global__ void small_bf16_n(View v, const BF16* local, BF16* out, u32 m,
         ((uint4*)out)[i] = sum8(p[0] + i, p[1] + i, p[2] + i, p[3] + i);
 }
 
+template<bool B1 = false, bool PipeFence = false>
 static __global__ void small_f32_bf16(View v, const float* local, BF16* out, u32 m) {
     __shared__ int bank;
     __shared__ u32 sh_seq;
@@ -1159,13 +1198,18 @@ static __global__ void small_f32_bf16(View v, const float* local, BF16* out, u32
     const u32 seq = sh_seq;
     Byte* txb = v.tx_for(seq);
     if ((const void*)local != (const void*)txb) {
-        for (u32 i = tid; i < n / 16; i += blockDim.x)
-            ((uint4*)txb)[i] = ((const uint4*)local)[i];
+        for (u32 i = tid; i < n / 16; i += blockDim.x) {
+            if constexpr (B1) __stcs((uint4*)txb + i, __ldcg((const uint4*)local + i));
+            else ((uint4*)txb)[i] = ((const uint4*)local)[i];
+        }
         __syncthreads();
     }
     if (!tid) {
-        publish(v.ctrl, Decode, n);
-        bank = wait_done(v.ctrl, seq) ? int(seq & 1) : -1;
+        if constexpr (B1) bank = b1_exchange<PipeFence>(v.ctrl, n, seq) ? int(seq & 1) : -1;
+        else {
+            publish(v.ctrl, Decode, n);
+            bank = wait_done(v.ctrl, seq) ? int(seq & 1) : -1;
+        }
     }
     __syncthreads();
     if (bank < 0) return;
@@ -1186,6 +1230,7 @@ static __global__ void small_f32_bf16(View v, const float* local, BF16* out, u32
                    (u32(__bfloat16_as_ushort(__float2bfloat16_rn(x3))) << 16);
         ((uint2*)out)[i] = packed;
     }
+    if constexpr (B1 && !PipeFence) if (!tid) wait_done(v.ctrl, seq);
 }
 // Small FP32 all-gather-by-sum: each rank zeroes unused slots and writes
 // its own; adding the four ranks reproduces the all-gather bit-exactly.
@@ -1785,8 +1830,10 @@ struct Progress {
         const bool rs = owner ? !gather_owner : op == Scatter;
         const bool small_op = small_wire(op);
         const u32 n = stride / bands, half = n / 2, pos = b * n;
+        const bool b1 = op == Decode && width == B1DecodeWidth;
         const int lanes = owner ? 2 : wire_lanes(n);
-        const bool pair = rs || lanes == 2;
+        const bool compact = b1 && lanes == 2;
+        const bool pair = rs || (lanes == 2 && !compact);
         const u32 tag = (seq << 12) | (width_code(width) << 9) | (op << 6) |
                         ((gather_owner ? 1u : b & 15u) << 2);
         Byte* txbase = host.tx;
@@ -1810,7 +1857,7 @@ struct Progress {
         }
         // Forward each stripe as soon as its own CQE arrives. RC ordering on
         // each rail guarantees sub0 -> sub1 -> sub2; no cross-rail wait.
-        const bool fast_decode = owner || (op == Decode && w51_ar_fast());
+        const bool fast_decode = owner || b1 || (op == Decode && w51_ar_fast());
         int pending = (1 << (2 * lanes)) - 1;
         while (pending) {
             for (int k = 0; k < lanes; ++k) for (int d = 0; d < 2; ++d) {
@@ -1819,7 +1866,13 @@ struct Progress {
                 if (!completed(rails[1 - d][k], tag, (pair ? half : n) / u32(lanes))) continue;
                 const u32 src = route.peer[1 - d] * stride, h = pos + d * half;
                 Piece f{rx + (rs ? self : src) + h, rxoff + src + h, half};
-                rails[d][k].send(f, {}, k, lanes, tag + 2, true, seq);
+                if (compact) {
+                    // One full half per rail. Each direction relays a disjoint
+                    // quarter of that same half, only after its own CQE.
+                    const u32 off = pos + k * half + d * (half / 2);
+                    f = {rx + src + off, rxoff + src + off, half / 2};
+                    rails[d][k].send(f, {}, 0, 1, tag + 2, true, seq);
+                } else rails[d][k].send(f, {}, k, lanes, tag + 2, true, seq);
                 pending ^= bit;
             }
             // completed() already runs stall_check on each empty CQ poll.
@@ -1834,12 +1887,17 @@ struct Progress {
             if (pair) while (!completed(r, tag + 1, (rs ? n : half) / u32(lanes))) {}
             while (!completed(r, tag + 2, half / u32(lanes))) {}
         }
+        const bool pipe_small = small_op && w57_pipe_fence();
+        if (b1 && !pipe_small) release(&host.ctrl->decode_received, seq);
         // Wait for the current op's signaled forward on every active rail.
         // This proves both the forward and the earlier unsignaled first-hop
         // retired before TX/RX slots can be reused by the next sequence.
         // Owner scatter and AG use disjoint memory. Retire both sets of
         // signaled forwards together before releasing the parity slot.
-        if (!owner || gather_owner) wait_fence(fence_snapshot());
+        // W57 pipe_small defers wait_fence until right after release(c->done)
+        // in Progress::run(), overlapping send-CQ RTT with GPU sum + compute
+        // while still retiring before seq+1 can complete (tx_for/rx are double-buffered).
+        if ((!owner || gather_owner) && !pipe_small) wait_fence(fence_snapshot());
     }
     void exchange_gather_pipelined(u32 seq, Op op, u32 stride, u32 bands, u32 width) {
         const bool rs = op == Scatter;
@@ -2077,6 +2135,8 @@ struct Progress {
                 }
                 release(&c->done, seq);
                 if (trace.enabled) trace.record(host.rank, seq, op, bytes);
+                if (small_wire(op) && bands == 1 && w57_pipe_fence())
+                    wait_fence(fence_snapshot());
                 ++seq;
             }
         } catch (const std::exception& ex) {
@@ -2643,6 +2703,14 @@ public:
         aligned(local);
         aligned(out);
         detail::require(m > 0 && m <= 128, "decode M");
+        if (m <= 11 && detail::w55_ar_b1()) {
+            if (detail::w57_pipe_fence())
+                detail::small<0,false,true,true,true><<<1,m == 1 ? 640 : 1024,0,s>>>(gpu, local, out, m);
+            else
+                detail::small<0,false,true,true,false><<<1,m == 1 ? 640 : 1024,0,s>>>(gpu, local, out, m);
+            detail::cu(cudaGetLastError());
+            return;
+        }
         static const int split_min = [] {
             const char* v = std::getenv("DSV41_V2_ALLRED_SPLIT_MIN");
             return (v && *v) ? std::atoi(v) : 16;
@@ -2721,7 +2789,12 @@ public:
         const char* fast = std::getenv("DSV41_W52_DRAFT_FAST");
         if (fast && fast[0] == '1' && !fast[1] && m >= 12 && m <= 64)
             return owner_allreduce<true>(local, out, m, s);
-        detail::small_f32_bf16<<<1,1024,0,s>>>(gpu, local, out, m);
+        if ((m == 5 || m == 7) && detail::w55_ar_b1()) {
+            if (detail::w57_pipe_fence())
+                detail::small_f32_bf16<true,true><<<1,1024,0,s>>>(gpu, local, out, m);
+            else
+                detail::small_f32_bf16<true,false><<<1,1024,0,s>>>(gpu, local, out, m);
+        } else detail::small_f32_bf16<><<<1,1024,0,s>>>(gpu, local, out, m);
         detail::cu(cudaGetLastError());
     }
     void allreduce_f32(const float* local, float* out, int n_floats, cudaStream_t s) {
