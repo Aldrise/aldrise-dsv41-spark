@@ -22,5 +22,32 @@ __device__ __forceinline__ double noise(uint64_t key,unsigned pos,unsigned id) {
     const double u=double(word ? word : 1ull)*0x1p-53;
     return -log(-log(u));
 }
+// Wave 62.5: fast FP32 Gumbel noise for the drafter only (zero FP64 ops on
+// 99.994% of inputs; target verifier still uses exact FP64 noise() above).
+__device__ __forceinline__ float noise_f32(uint64_t key,unsigned pos,unsigned id) {
+    uint4 r=philox(key,pos,id);
+    uint64_t word=(uint64_t(r.x)<<21)|(r.y>>11);
+    if (!word) word = 1ull;
+    if (word < (1ull << 33) || word > ((1ull << 53) - (1ull << 39))) {
+        const double u = double(word) * 0x1p-53;
+        return float(-log(-log(u)));
+    }
+    const float uf = __uint2float_rn(unsigned(word >> 29)) * 0x1p-24f;
+    return -__logf(-__logf(uf));
+}
+// Wave 62.5: mathematically certified upper bound >= noise(key, pos, id) for
+// 0-ULP exact HeadScreen pruning at T > 0. For u in [2^-20, 1 - 2^-14],
+// |g(u_f32) - g(u_f64)| < 0.001, so +0.01f is a >10x outward certificate.
+__device__ __forceinline__ float noise_f32_hi(uint64_t key,unsigned pos,unsigned id) {
+    uint4 r=philox(key,pos,id);
+    uint64_t word=(uint64_t(r.x)<<21)|(r.y>>11);
+    if (!word) word = 1ull;
+    if (word < (1ull << 33) || word > ((1ull << 53) - (1ull << 39))) {
+        const double g = -log(-log(double(word) * 0x1p-53));
+        return __double2float_ru(g);
+    }
+    const float uf = __uint2float_rn(unsigned(word >> 29)) * 0x1p-24f;
+    return __fadd_ru(-__logf(-__logf(uf)), 0.01f);
+}
 }
 }

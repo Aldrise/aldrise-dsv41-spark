@@ -182,7 +182,7 @@ void k_sparse_attn_mma(const BF* q, const BF* ring, const BF* cat,
         wcount = min(WINDOW_SIZE, ring_n + s_vis_rows);
     }
 
-    const int total_keys = wcount + INDEX_TOPK; // <= 640
+    const int total_keys = wcount + (ratio > 0 ? INDEX_TOPK : 0); // <= 640
     for (int j = tid; j < 640; j += 256) s_kptr[j] = nullptr;
     __syncthreads();
     for (int j = tid; j < total_keys; j += 256) {
@@ -455,9 +455,27 @@ void k_sparse_attn_mma(const BF* q, const BF* ring, const BF* cat,
         }
         return;
     }
-    // Sink + normalization.
-    if (headA < heads) lA += expf(sink[headA] - mA);
-    if (headB < heads) lB += expf(sink[headB] - mB);
+    // Sink + normalization (safe even when sink > mA/mB, matching k_sparse_attn_mma_merge).
+    if (headA < heads) {
+        const float sk = sink[headA];
+        const float mm = fmaxf(mA, sk);
+        const float sc = expf(mA - mm);
+        lA = lA * sc + expf(sk - mm);
+        if (sc != 1.f) {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) { o[t][0] *= sc; o[t][1] *= sc; }
+        }
+    }
+    if (headB < heads) {
+        const float sk = sink[headB];
+        const float mm = fmaxf(mB, sk);
+        const float sc = expf(mB - mm);
+        lB = lB * sc + expf(sk - mm);
+        if (sc != 1.f) {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) { o[t][2] *= sc; o[t][3] *= sc; }
+        }
+    }
     const float invA = (headA < heads) ? (1.f / lA) : 0.f;
     const float invB = (headB < heads) ? (1.f / lB) : 0.f;
 
@@ -726,7 +744,7 @@ static inline cudaError_t launch_mma_internal(const BF* q, const BF* ring, const
             e = launch_mma_kernel<MS, true, false>(q, ring, cat, prov_win_kv, comp_kv,
                                                    prov_comp_kv, topk, sink, out, M, heads,
                                                    start_pos, ratio, step, freq, out_fp8,
-                                                   out_scale, pm, pl, pacc, 1, false, ms, s);
+                                                   out_scale, pm, pl, pacc, 1, rope, ms, s);
         else
             e = launch_mma_kernel<MS, false, false>(q, ring, cat, prov_win_kv, comp_kv,
                                                     prov_comp_kv, topk, sink, out, M, heads,

@@ -456,6 +456,21 @@ __global__ void k_wide_restore_tails(float* __restrict__ kv_tail,
     }
 }
 
+// Wave 62: promote slot 1 (saved P-1 ratio=2 compressor tail) -> slot 0 when
+// resuming a multi-turn chat prompt rolled back by 1 token (e.g. stripped <think>).
+__global__ void k_promote_tail_slot1(float* __restrict__ kv_tail,
+                                     float* __restrict__ sc_tail) {
+    const int bank = blockIdx.x;
+    const int d = blockIdx.y * blockDim.x + threadIdx.x;
+    if (bank >= 3 || d >= HEAD_DIM) return;
+    float* kt = kv_tail + (size_t)bank * 2 * HEAD_DIM;
+    float* st = sc_tail + (size_t)bank * 2 * HEAD_DIM;
+    kt[d] = kt[HEAD_DIM + d];
+    st[d] = st[HEAD_DIM + d];
+    kt[HEAD_DIM + d] = 0.f;
+    st[HEAD_DIM + d] = -1e30f;
+}
+
 // Only these arrays wrap or get overwritten. Compressed KV, index banks and
 // Engram's mapped token history are append-only below the committed position.
 struct PrefixSnapshot {
@@ -556,16 +571,97 @@ struct AldriseDsv41Engine::Impl {
     float* ballot=nullptr;
     cudaError_t sample_head(int count){
         if(!weights.lm_head_bf16_tp)return cudaErrorNotSupported;
+        if(count<=0 || count>MAX_VERIFY_ROWS)return cudaErrorInvalidValue;
         const int vocab=tp_vocab_shard(cfg.tp_size);
-        for(int i=0;i<count;i+=16){
-            auto e=head_gemm_bf16_f32(final_normed+i*HIDDEN_DIM,weights.lm_head_bf16_tp,
-                            vocab,logits_scratch+i*vocab,std::min(count-i,16),stream);
-            if(e!=cudaSuccess)return e;
+        cudaError_t e=cudaSuccess;
+        if(cfg.head_screen && head_screen.w60_active() && v2_enabled && v2.ring){
+            for(int off=0; off<count; off+=64){
+                const int rows=std::min(64, count-off);
+                e=head_screen.screen_gumbel_tighten(
+                    final_normed+(size_t)off*HIDDEN_DIM,
+                    d_step, nullptr, nullptr, nullptr, off,
+                    d_local_top1+off, rows, stream);
+                if(e!=cudaSuccess)return e;
+                e=v2_allmax_top1(d_local_top1+off, d_global_top1+off, rows, stream);
+                if(e!=cudaSuccess)return e;
+                e=head_screen.collect_refine_gumbel(
+                    final_normed+(size_t)off*HIDDEN_DIM,
+                    d_global_top1+off,
+                    ballot+(size_t)off*5*cfg.tp_size,
+                    cfg.tp_rank, cfg.tp_size, rows, stream);
+                if(e!=cudaSuccess)return e;
+            }
+        } else {
+            for(int i=0;i<count;i+=16){
+                e=head_gemm_bf16_f32(final_normed+(size_t)i*HIDDEN_DIM,weights.lm_head_bf16_tp,
+                                vocab,logits_scratch+(size_t)i*vocab,std::min(count-i,16),stream);
+                if(e!=cudaSuccess)return e;
+            }
+            coupled::gumbel<<<dim3(coupled::panels,count),256,0,stream>>>(d_step,logits_scratch,
+                             draws,vocab,valid_rows_shard,vocab_offset);
+            coupled::wire<<<count,256,0,stream>>>(draws,ballot,cfg.tp_rank,cfg.tp_size);
         }
-        coupled::gumbel<<<dim3(coupled::panels,count),256,0,stream>>>(d_step,logits_scratch,
-                         draws,vocab,valid_rows_shard,vocab_offset);
-        coupled::wire<<<count,256,0,stream>>>(draws,ballot,cfg.tp_rank,cfg.tp_size);
-        auto e=comm.allreduce_f32_inplace(ballot,count*5*cfg.tp_size,stream);
+        const int nf=count*5*cfg.tp_size;
+        if(v2_enabled && v2.ring && !(nf & 3)){
+            try {
+                v2.ring->allreduce_f32(ballot,ballot,nf,stream);
+                e=cudaGetLastError();
+            } catch(const std::exception& ex){
+                fprintf(stderr,"[dsv41-v2] sample_head allreduce_f32: %s\n",ex.what());
+                return cudaErrorUnknown;
+            }
+        } else {
+            e=comm.allreduce_f32_inplace(ballot,nf,stream);
+        }
+        if(e!=cudaSuccess)return e;
+        coupled::finish<<<count,1,0,stream>>>(ballot,cfg.tp_size,d_global_top1);
+        return cudaGetLastError();
+    }
+    cudaError_t sample_head_batch(int count){
+        if(!weights.lm_head_bf16_tp)return cudaErrorNotSupported;
+        if(count<=0 || count>MAX_VERIFY_ROWS)return cudaErrorInvalidValue;
+        const int vocab=tp_vocab_shard(cfg.tp_size);
+        cudaError_t e=cudaSuccess;
+        if(cfg.head_screen && head_screen.w60_active() && v2_enabled && v2.ring){
+            for(int off=0; off<count; off+=64){
+                const int rows=std::min(64, count-off);
+                e=head_screen.screen_gumbel_tighten(
+                    final_normed+(size_t)off*HIDDEN_DIM,
+                    nullptr, d_batch_steps_, d_batch_row_slot_, d_batch_row_local_, off,
+                    d_local_top1+off, rows, stream);
+                if(e!=cudaSuccess)return e;
+                e=v2_allmax_top1(d_local_top1+off, d_global_top1+off, rows, stream);
+                if(e!=cudaSuccess)return e;
+                e=head_screen.collect_refine_gumbel(
+                    final_normed+(size_t)off*HIDDEN_DIM,
+                    d_global_top1+off,
+                    ballot+(size_t)off*5*cfg.tp_size,
+                    cfg.tp_rank, cfg.tp_size, rows, stream);
+                if(e!=cudaSuccess)return e;
+            }
+        } else {
+            for(int i=0;i<count;i+=16){
+                e=head_gemm_bf16_f32(final_normed+(size_t)i*HIDDEN_DIM,weights.lm_head_bf16_tp,
+                                vocab,logits_scratch+(size_t)i*vocab,std::min(count-i,16),stream);
+                if(e!=cudaSuccess)return e;
+            }
+            coupled::gumbel_batch<<<dim3(coupled::panels,count),256,0,stream>>>(
+                d_batch_steps_,d_batch_row_slot_,d_batch_row_local_,
+                logits_scratch,draws,vocab,valid_rows_shard,vocab_offset);
+            coupled::wire<<<count,256,0,stream>>>(draws,ballot,cfg.tp_rank,cfg.tp_size);
+        }
+        const int nf=count*5*cfg.tp_size;
+        if(v2_enabled && v2.ring && !(nf & 3)){
+            try {
+                v2.ring->allreduce_f32(ballot,ballot,nf,stream);
+                e=cudaGetLastError();
+            } catch(const std::exception& ex){
+                fprintf(stderr,"[dsv41-v2] sample_head_batch allreduce_f32: %s\n",ex.what());
+                return cudaErrorUnknown;
+            }
+        } else {
+            e=comm.allreduce_f32_inplace(ballot,nf,stream);
+        }
         if(e!=cudaSuccess)return e;
         coupled::finish<<<count,1,0,stream>>>(ballot,cfg.tp_size,d_global_top1);
         return cudaGetLastError();
@@ -823,6 +919,11 @@ struct AldriseDsv41Engine::Impl {
     std::vector<int32_t> batch_warm_tokens_[batch::kMaxBatch];
     std::string batch_warm_salt_[batch::kMaxBatch];
     bool batch_warm_valid_[batch::kMaxBatch] = {};
+    // Wave 62: per-bank end-of-turn live prefix metadata (Rank 0 matching;
+    // inactive banks keep exact live rings/tails/KV/Engram at host_seq.size()).
+    std::vector<int32_t> batch_live_tokens_[batch::kMaxBatch];
+    std::string batch_live_salt_[batch::kMaxBatch];
+    bool batch_live_valid_[batch::kMaxBatch] = {};
     bool batch_prefill_save_ = false;
     DeviceStepState* d_batch_steps_ = nullptr;   // [batch_max_] indexed by bank
     int32_t* d_batch_row_slot_ = nullptr;        // [kMaxPackedRows]
@@ -1189,12 +1290,36 @@ struct AldriseDsv41Engine::Impl {
             if (!batch_mode_) return false;
             const int bank = cmd.tokens[4];
             if (bank < 0 || bank >= batch_max_) return false;
+            const int src = cmd.flags & ~batch::kCmdFlagBatchBegin;
+            const int keep = cmd.start_pos;
+            if (cmd.rows <= 0 || cmd.rows > cfg.max_seq_len || keep < 0 || keep >= cmd.rows)
+                return false;
             std::memcpy(&seed, cmd.tokens, sizeof(seed));
             std::memcpy(&temperature, cmd.tokens + 2, sizeof(temperature));
             auto& bc = batch_ctx_[size_t(bank)];
             auto keep_req = bc.request; // rank 0 scheduler request survives reset
+            std::vector<int32_t> keep_seq;
+            bool rollback_prompt_one = false;
+            if (src == prefix::live) {
+                if (keep < prefix::minimum || int(bc.host_seq.size()) != keep) return false;
+                keep_seq = std::move(bc.host_seq);
+            } else if (src == prefix::prompt) {
+                const int snap_len = batch_warm_snap_[bank].length;
+                const bool exact_p = (keep == snap_len);
+                const bool back_one = (keep == snap_len - 1);
+                if (keep < prefix::minimum || !batch_warm_valid_[bank] ||
+                    !batch_warm_snap_[bank].data || (!exact_p && !back_one) ||
+                    int(batch_warm_tokens_[bank].size()) != snap_len)
+                    return false;
+                rollback_prompt_one = back_one;
+                keep_seq.assign(batch_warm_tokens_[bank].begin(),
+                                batch_warm_tokens_[bank].begin() + keep);
+            } else if (src != prefix::cold || keep != 0) {
+                return false;
+            }
             bc = BatchBankCtx{};
             bc.request = keep_req;
+            bc.host_seq = std::move(keep_seq);
             bc.temperature = temperature;
             bc.seed = seed;
             bc.active = true;
@@ -1203,23 +1328,50 @@ struct AldriseDsv41Engine::Impl {
             bc.think_st.reset(bc.starts_in_think);
             chat_top_lp_k_ = -1;
             first_lp_host_ = FirstTokenLogprobs{};
-            // FIX C: resetting a bank destroys any warm prompt replay state.
+            // Starting a new request on `bank` invalidates prior live/warm
+            // metadata (warm snapshot is refreshed on the final chunk).
             batch_warm_valid_[bank] = false;
             batch_warm_tokens_[bank].clear();
             batch_warm_salt_[bank].clear();
+            batch_live_valid_[bank] = false;
+            batch_live_tokens_[bank].clear();
+            batch_live_salt_[bank].clear();
             batch_prefill_save_ = cmd.tokens[11] != 0;
             batch_bind_bank(bank);
-            host_seq.clear();
             anchor_token = -1;
             live_length = 0;
-            if (!cuda_ok(nsa_state.reset_slot(bank, stream), "batch nsa reset_slot")) {
-                batch_unbind_bank(bank);
-                return false;
-            }
-            engram.select_slot(bank);
-            if (!cuda_ok(engram.reset_slot_history(bank, stream), "batch engram reset")) {
-                batch_unbind_bank(bank);
-                return false;
+            if (src == prefix::cold) {
+                host_seq.clear();
+                if (!cuda_ok(nsa_state.reset_slot(bank, stream), "batch nsa reset_slot")) {
+                    batch_unbind_bank(bank);
+                    return false;
+                }
+                engram.select_slot(bank);
+                if (!cuda_ok(engram.reset_slot_history(bank, stream), "batch engram reset")) {
+                    batch_unbind_bank(bank);
+                    return false;
+                }
+            } else {
+                // Partial-prefix reuse (`prefix::prompt` or `prefix::live`):
+                // append-only comp_kv/index_k/engram comp_hist[0..keep) stay
+                // intact on `bank`. `prefix::prompt` restores rings+tails.
+                if (src == prefix::prompt) {
+                    if (!batch_warm_snap_[bank].transfer(nsa_state, final_normed, false, stream)) {
+                        batch_unbind_bank(bank);
+                        return false;
+                    }
+                    if (rollback_prompt_one) {
+                        auto pb = nsa_state.prefix_buffers();
+                        k_promote_tail_slot1<<<dim3(3, (HEAD_DIM + 255) / 256), 256, 0, stream>>>(
+                            pb.kv_tail, pb.score_tail);
+                        if (!cuda_ok(cudaGetLastError(), "batch prefix promote tail slot1")) {
+                            batch_unbind_bank(bank);
+                            return false;
+                        }
+                    }
+                }
+                engram.select_slot(bank);
+                engram.reset();
             }
             if (dspark_active && !cuda_ok(dspark.reset(stream), "batch dspark reset")) {
                 batch_unbind_bank(bank);
@@ -1231,6 +1383,14 @@ struct AldriseDsv41Engine::Impl {
                     return false;
                 }
                 dspark16_router_reset(bank);
+                if (!host_seq.empty())
+                    dspark16_router_observe(bank, host_seq.data(), int(host_seq.size()));
+            }
+            if (src != prefix::cold) {
+                if (!cuda_ok(cudaStreamSynchronize(stream), "batch prefix restore sync")) {
+                    batch_unbind_bank(bank);
+                    return false;
+                }
             }
             dual_sam.reset();
             sam_session.reset();
@@ -2883,7 +3043,7 @@ struct AldriseDsv41Engine::Impl {
             return m;
         }();
         static const decode_w12::CfMlpW12 cf_mlp_empty{};
-        const bool b1 = cfg.tp_size == 4 && temperature == 0.f && (B >= 7 && B <= DSPARK_MAX_DRAFT) && params.adaptive_draft;
+        const bool b1 = cfg.tp_size == 4 && (B >= 7 && B <= DSPARK_MAX_DRAFT) && params.adaptive_draft;
         auto b1_opt = [b1](const char* key, int fallback = 0) {
             const char* v = b1 ? std::getenv(key) : nullptr;
             return (v && *v) ? std::atoi(v) : fallback;
@@ -4057,7 +4217,7 @@ struct AldriseDsv41Engine::Impl {
                 // A batch-only sam_ready on rank zero must never enable solo grafts.
                 const auto* lex = tree_spec_enabled() && sam_ready ? &sam_corpus :
                     (b1 && params.use_dual_sam ? b1_corpus.get() : nullptr);
-                if (lex && temperature == 0.0f && M < MAX_VERIFY_ROWS) {
+                if (lex && M < MAX_VERIFY_ROWS) {
                     static const int slot_sam_merge = []() {
                         const char* v = std::getenv("DSV41_SLOT_SAM_MERGE");
                         return (v && *v) ? std::atoi(v) : 1;

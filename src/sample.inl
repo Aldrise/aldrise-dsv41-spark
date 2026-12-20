@@ -21,7 +21,28 @@ __global__ void gumbel(const DeviceStepState* step,const float* logits,Pick* chu
     Pick q{-INFINITY,0x7fffffff};
     const unsigned pos=step->positions[m]+1;
     for(int v=blockIdx.x*256+threadIdx.x;v<valid;v+=256*panels) {
-        const double z=double(logits[m*stride+v])+double(step->temperature)*noise(step->seed,pos,start+v);
+        const double z=double(logits[(size_t)m*stride+v])+double(step->temperature)*noise(step->seed,pos,start+v);
+        q=better(q,{z,start+v});
+    }
+    q=reduce(q);
+    if(threadIdx.x==0) chunks[m*panels+blockIdx.x]=q;
+}
+__global__ void gumbel_batch(const DeviceStepState* batch_steps,
+                             const int32_t* row_slot,
+                             const int32_t* row_local,
+                             const float* logits,Pick* chunks,
+                             int stride,int valid,int start) {
+    const int m=blockIdx.y;
+    const int bank=row_slot[m];
+    const int loc=row_local[m];
+    const DeviceStepState* st=batch_steps+bank;
+    const double temp=double(st->temperature);
+    const uint64_t seed=st->seed;
+    const unsigned pos=unsigned(st->positions[loc])+1u;
+    Pick q{-INFINITY,0x7fffffff};
+    for(int v=blockIdx.x*256+threadIdx.x;v<valid;v+=256*panels) {
+        double z=double(logits[(size_t)m*stride+v]);
+        if(temp>0.0) z+=temp*noise(seed,pos,unsigned(start+v));
         q=better(q,{z,start+v});
     }
     q=reduce(q);

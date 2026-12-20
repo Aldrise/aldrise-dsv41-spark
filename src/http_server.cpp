@@ -93,6 +93,26 @@ struct JVal {
     }
 };
 
+static float default_request_temperature() {
+    static const float v = []() {
+        const char* e = std::getenv("DSV41_DEFAULT_TEMPERATURE");
+        if (!e || !*e) return 0.0f;
+        float x = std::strtof(e, nullptr);
+        return (std::isfinite(x) && x >= 0.0f) ? x : 0.0f;
+    }();
+    return v;
+}
+
+static float forced_request_temperature() {
+    static const float v = []() {
+        const char* e = std::getenv("DSV41_FORCE_TEMPERATURE");
+        if (!e || !*e) return -1.0f;
+        float x = std::strtof(e, nullptr);
+        return (std::isfinite(x) && x >= 0.0f) ? x : -1.0f;
+    }();
+    return v;
+}
+
 static void json_append_utf8(std::string& out, uint32_t cp) {
     if (cp <= 0x7F) {
         out.push_back((char)cp);
@@ -1176,7 +1196,8 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             gp.cancelled = client_gone;
             gp.starts_in_think = conv.rendered.starts_in_think;
             gp.max_think_tokens = conv.max_think_tokens;
-            gp.temperature = (float)conv.temperature;
+            gp.temperature = conv.has_temperature ? (float)conv.temperature : default_request_temperature();
+            if (forced_request_temperature() >= 0.0f) gp.temperature = forced_request_temperature();
             if (!std::isfinite(gp.temperature) || gp.temperature < 0.0f) {
                 send_json(cfd, 400, "Bad Request",
                           serving::format_anthropic_error_json("invalid_request_error", "temperature must be finite and >= 0"));
@@ -1249,7 +1270,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 auto breq = std::make_shared<batch::Request>();
                 static std::atomic<unsigned long long> bseq{0};
                 breq->id = bseq.fetch_add(1, std::memory_order_relaxed);
-                breq->exclusive = (gp.temperature > 0.0f);
+                breq->exclusive = false;
                 breq->prompt_ids = std::move(prompt_ids);
                 breq->cfg.max_tokens = gp.max_tokens;
                 breq->cfg.ignore_eos = gp.ignore_eos;
@@ -1416,12 +1437,19 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             else if (raw_max_tok >= static_cast<double>(max_out_cap)) gp.max_tokens = max_out_cap;
             else gp.max_tokens = static_cast<int>(raw_max_tok);
 
-            gp.temperature = (float)root.num_or("temperature", 0.0);
-            double seed = root.num_or("seed", 0);
+            const JVal* temp_v = root.find("temperature");
+            const bool has_temp = temp_v && temp_v->type != JVal::NUL;
+            gp.temperature = has_temp ? (float)root.num_or("temperature", 0.0)
+                                      : default_request_temperature();
+            if (!echo_logprobs && forced_request_temperature() >= 0.0f)
+                gp.temperature = forced_request_temperature();
+            const JVal* seed_v = root.find("seed");
+            const bool has_seed = seed_v && seed_v->type != JVal::NUL;
+            double seed = has_seed ? root.num_or("seed", 0) : 0.0;
             double depth = root.num_or("fork_depth", gp.fork_depth);
             const auto bad_number = [&](const char* key) {
                 const auto* v = root.find(key);
-                return v && v->type != JVal::NUM;
+                return v && v->type != JVal::NUM && v->type != JVal::NUL;
             };
             if (bad_number("seed") || bad_number("temperature") || bad_number("fork_depth") ||
                 !std::isfinite(gp.temperature) || gp.temperature < 0 || !(seed >= 0 && seed <= 9007199254740991.0)
@@ -1436,7 +1464,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             gp.verify_cut = root.bool_or("verify_cut", gp.verify_cut);
             gp.draft_svd = root.bool_or("draft_svd", gp.draft_svd);
             gp.seed = uint64_t(seed);
-            if (gp.temperature > 0 && !root.has("seed") &&
+            if (gp.temperature > 0 && !has_seed &&
                 getrandom(&gp.seed, sizeof(gp.seed), 0) != sizeof(gp.seed)) {
                 send_json(cfd, 500, "Server Error", R"({"error":{"message":"No sampling entropy"}})");
                 ::close(cfd);
@@ -1629,7 +1657,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 auto breq = std::make_shared<batch::Request>();
                 static std::atomic<unsigned long long> bseq{0};
                 breq->id = bseq.fetch_add(1, std::memory_order_relaxed);
-                breq->exclusive = (gp.temperature > 0.0f || echo_logprobs || gp.chat_top_logprobs >= 0);
+                breq->exclusive = (echo_logprobs || gp.chat_top_logprobs >= 0);
                 if (echo_logprobs) breq->prompt_ids = prompt_ids;
                 else breq->prompt_ids = std::move(prompt_ids);
                 breq->cfg.max_tokens = gp.max_tokens;

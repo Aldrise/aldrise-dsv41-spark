@@ -201,3 +201,6 @@ $(BIN_DIR)/test_v2_chat_template: tests/test_v2_chat_template.cpp include/v2_cha
 
 $(BIN_DIR)/test_w61_serving_hooks: tests/test_w61_serving_hooks.cu $(BUILD_DIR)/kernels_fp8_sm12x.o include/v2_prompt_logprobs.cuh include/dsv41_aldrise.cuh include/v2_batch_scheduler.h include/v2_lean_rdma.cuh | $(BIN_DIR)
 	$(NVCC) $(NVCCFLAGS) $< $(BUILD_DIR)/kernels_fp8_sm12x.o -o $@ $(LDFLAGS)
+
+$(BIN_DIR)/test_w62_temp_prefix: tests/test_w62_temp_prefix.cu $(BUILD_DIR)/head_screen.o $(BUILD_DIR)/kernels_fp8_sm12x.o src/sample.inl include/head_screen.cuh include/shared_gumbel.cuh include/v2_batch_scheduler.h include/dsv41_aldrise.cuh | $(BIN_DIR)
+	$(NVCC) $(NVCCFLAGS) $< $(BUILD_DIR)/head_screen.o $(BUILD_DIR)/kernels_fp8_sm12x.o -o $@ $(LDFLAGS)

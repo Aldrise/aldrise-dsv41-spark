@@ -1,4 +1,5 @@
 #include "head_screen.cuh"
+#include "shared_gumbel.cuh"
 #include "v2_packed_cache.h"
 #include <algorithm>
 #include <cstdlib>
@@ -644,10 +645,28 @@ constexpr int W60_G_PER_SEG = W60_GROUPS / SEG;// 20
 constexpr float W60_EPS     = 0x1p-10f;
 static_assert(W60_GROUPS == 320 && W60_CHUNKS == 40 && W60_G_PER_SEG == 20);
 
+struct GumbelRowSpec {
+    uint64_t seed;
+    unsigned pos;
+    float    temp;
+};
+
+struct alignas(16) GumbelPick {
+    double score;
+    int    id;
+};
+static_assert(sizeof(GumbelPick) == sizeof(Top1Pair), "GumbelPick must fit in Top1Pair partials buffer");
+
+__device__ __forceinline__ GumbelPick gumbel_better(GumbelPick a, GumbelPick b) {
+    return (b.score > a.score || (b.score == a.score && b.id < a.id)) ? b : a;
+}
+
 template <int W> struct StateW60 {
     unsigned long long lower[W];
     unsigned long long best_z[W];
     unsigned long long out_packed[W];
+    unsigned long long g_hi_top[W];
+    GumbelRowSpec      g_rows[W];
     int count;
     float x_seg[W][SEG];
     float x_aux[W];
@@ -1622,6 +1641,327 @@ __global__ void export_lower_w60(const State60* st, Top1Pair* out, int m, int of
     }
 }
 
+// ============================================================================
+// Wave 62.5: 0-ULP Certified W60 4-bit HeadScreen for Coupled Gumbel-Max (T>=0)
+// ============================================================================
+__global__ void k_w60_fill_gumbel_rows(State60* __restrict__ st,
+                                       const DeviceStepState* __restrict__ d_step,
+                                       const DeviceStepState* __restrict__ d_batch_steps,
+                                       const int32_t* __restrict__ d_row_slot,
+                                       const int32_t* __restrict__ d_row_local,
+                                       int row_off, int m) {
+    const int r = threadIdx.x;
+    if (r >= m) return;
+    if (d_step) {
+        st->g_rows[r] = GumbelRowSpec{
+            d_step->seed,
+            static_cast<unsigned>(d_step->positions[row_off + r]) + 1u,
+            d_step->temperature
+        };
+    } else {
+        const int bank = d_row_slot[row_off + r];
+        const int loc  = d_row_local[row_off + r];
+        const DeviceStepState* bs = d_batch_steps + bank;
+        st->g_rows[r] = GumbelRowSpec{
+            bs->seed,
+            static_cast<unsigned>(bs->positions[loc]) + 1u,
+            bs->temperature
+        };
+    }
+    st->g_hi_top[r] = 0ULL;
+}
+
+__global__ __launch_bounds__(256)
+void k_w60_add_gumbel_ub(State60* __restrict__ st, float* __restrict__ score,
+                         int n, int valid, int offset) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * 256 + threadIdx.x;
+    const GumbelRowSpec sp = st->g_rows[row];
+    unsigned long long key = 0ULL;
+    if (col < valid) {
+        const float ub = score[(size_t)row * n + col];
+        float hi = ub;
+        if (sp.temp > 0.f) {
+            if (isfinite(ub)) {
+                const float ghi = coupled::noise_f32_hi(sp.seed, sp.pos, static_cast<unsigned>(offset + col));
+                hi = __fadd_ru(ub, __fmul_ru(sp.temp, ghi));
+                hi = isfinite(hi) ? __fadd_ru(hi, 0x1p-10f) : CUDART_INF_F;
+            } else {
+                hi = CUDART_INF_F;
+            }
+            score[(size_t)row * n + col] = hi;
+        }
+        if (isfinite(hi)) {
+            key = (static_cast<unsigned long long>(ordered(hi)) << 32) | static_cast<unsigned>(~col);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        key = max(key, __shfl_xor_sync(0xffffffffu, key, off));
+    }
+    if (!(threadIdx.x & 31) && key) {
+        atomicMax(st->g_hi_top + row, key);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_w60_tighten_gumbel(State60* __restrict__ st, const bf* __restrict__ w,
+                          const bf* __restrict__ x, Top1Pair* __restrict__ local_lower,
+                          int valid, int offset) {
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const unsigned long long best_g = st->g_hi_top[row];
+    const unsigned long long best_z = st->best_z[row];
+    int cand[2];
+    cand[0] = (best_g != 0ULL) ? int(~static_cast<unsigned>(best_g)) : 0;
+    if (cand[0] < 0 || cand[0] >= valid) cand[0] = 0;
+    cand[1] = (best_z != 0ULL) ? int(~static_cast<unsigned>(best_z)) : cand[0];
+    if (cand[1] < 0 || cand[1] >= valid) cand[1] = cand[0];
+    const int n_cand = (cand[1] != cand[0]) ? 2 : 1;
+
+    __shared__ float2 warp[8];
+    double best_exact_lo = -INFINITY;
+    const GumbelRowSpec sp = st->g_rows[row];
+
+    for (int ci = 0; ci < n_cand; ++ci) {
+        const int r = cand[ci];
+        float sum = 0.f, mag = 0.f;
+        for (int k = tid; k < K; k += 256) {
+            const float a = __bfloat162float(w[(size_t)r * K + k]);
+            const float b = __bfloat162float(x[(size_t)row * K + k]);
+            sum = __fmaf_rd(a, b, sum);
+            mag = __fmaf_ru(fabsf(a), fabsf(b), mag);
+        }
+#pragma unroll
+        for (int j = 16; j > 0; j >>= 1) {
+            sum = __fadd_rd(sum, __shfl_xor_sync(0xffffffffu, sum, j));
+            mag = __fadd_ru(mag, __shfl_xor_sync(0xffffffffu, mag, j));
+        }
+        if (!(tid & 31)) warp[tid >> 5] = make_float2(sum, mag);
+        __syncthreads();
+        if (!tid) {
+            float s = 0.f, t = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s = __fadd_rd(s, warp[j].x);
+                t = __fadd_ru(t, warp[j].y);
+            }
+            const float logit_lo = __fsub_rd(__fmaf_rd(-eps, t, s), 0x1p-48f);
+            double exact_lo = static_cast<double>(logit_lo);
+            if (sp.temp > 0.f) {
+                exact_lo += static_cast<double>(sp.temp) *
+                            coupled::noise(sp.seed, sp.pos, static_cast<unsigned>(offset + r));
+            }
+            if (isfinite(exact_lo) && exact_lo > best_exact_lo) best_exact_lo = exact_lo;
+        }
+        if (ci + 1 < n_cand) __syncthreads();
+    }
+    if (!tid) {
+        const float tau = isfinite(best_exact_lo) ? __double2float_rd(best_exact_lo) : -CUDART_INF_F;
+        st->lower[row] = isfinite(tau) ? (static_cast<unsigned long long>(ordered(tau)) << 32) : 0ULL;
+        local_lower[row] = Top1Pair{isfinite(tau) ? tau : -CUDART_INF_F, offset};
+    }
+}
+
+__global__ __launch_bounds__(32, 4)
+void w60_refine_bf16_gumbel_k(const bf* __restrict__ A, const bf* __restrict__ B,
+                              const int* __restrict__ ids, const float* __restrict__ score,
+                              const State60* __restrict__ st,
+                              GumbelPick* __restrict__ partials_pick,
+                              int M, int N, int valid, int vocab_offset, int n_ctas) {
+    const int row_base = static_cast<int>(blockIdx.y) * 16;
+    const int m_tile = min(16, M - row_base);
+    if (m_tile <= 0) return;
+
+    const int lane  = threadIdx.x; // 0..31
+    const int group = lane >> 2;   // 0..7
+    const int t4    = lane & 3;    // 0..3
+
+    GumbelPick best_lo{-INFINITY, 0x7fffffff};
+    GumbelPick best_hi{-INFINITY, 0x7fffffff};
+
+    const int candidates = st->count;
+    const bool gather = candidates > 0 && candidates < valid / 2;
+    const int limit   = (candidates == 0) ? 0 : (gather ? candidates : valid);
+    const int n_tiles = (limit + 7) >> 3;
+
+    if (candidates > 0 && static_cast<int>(blockIdx.x) < n_tiles) {
+        const bf* A_tile = A + (size_t)row_base * K;
+        const GumbelRowSpec sp0 = (group < m_tile) ? st->g_rows[row_base + group] : GumbelRowSpec{0, 0, 0.f};
+        const GumbelRowSpec sp1 = (group + 8 < m_tile) ? st->g_rows[row_base + group + 8] : GumbelRowSpec{0, 0, 0.f};
+        const unsigned lb0 = (group < m_tile) ? static_cast<unsigned>(st->lower[row_base + group] >> 32) : 0u;
+        const unsigned lb1 = (group + 8 < m_tile) ? static_cast<unsigned>(st->lower[row_base + group + 8] >> 32) : 0u;
+
+        constexpr int S_ROW_U4   = 9;
+        constexpr int S_ROW_BF16 = S_ROW_U4 * 8;
+        __shared__ __align__(16) uint4 sA_u4[2][16 * S_ROW_U4];
+        __shared__ __align__(16) uint4 sB_u4[2][8 * S_ROW_U4];
+
+        const int a_passes = (m_tile <= 8) ? 2 : 4;
+        auto load_a = [&](int kt, uint4 out[4]) {
+            const size_t k_off = (size_t)kt * 64;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p < a_passes) {
+                    const int idx = p * 32 + lane;
+                    const int r = idx >> 3;
+                    const int c = idx & 7;
+                    out[p] = (r < m_tile)
+                        ? __ldg(reinterpret_cast<const uint4*>(A_tile + (size_t)r * K + k_off + c * 8))
+                        : make_uint4(0u, 0u, 0u, 0u);
+                } else {
+                    out[p] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        };
+        auto store_a = [&](int buf, const uint4 v[4]) {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p < a_passes) {
+                    const int idx = p * 32 + lane;
+                    sA_u4[buf][(idx >> 3) * S_ROW_U4 + (idx & 7)] = v[p];
+                }
+            }
+        };
+
+        for (int tile = static_cast<int>(blockIdx.x); tile < n_tiles; tile += n_ctas) {
+            const int nbase = tile << 3;
+            const int idx_r = nbase + group;
+            const int gr = (idx_r < limit) ? (gather ? ids[idx_r] : idx_r) : -1;
+            const bool gr_ok = (gr >= 0 && gr < N);
+
+            auto load_b = [&](int kt, uint4& b0, uint4& b1) {
+                if (gr_ok) {
+                    const size_t off = (size_t)gr * K + (size_t)kt * 64;
+                    b0 = __ldcs(reinterpret_cast<const uint4*>(B + off + t4 * 8));
+                    b1 = __ldcs(reinterpret_cast<const uint4*>(B + off + (t4 + 4) * 8));
+                } else {
+                    b0 = make_uint4(0u, 0u, 0u, 0u);
+                    b1 = make_uint4(0u, 0u, 0u, 0u);
+                }
+            };
+
+            float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+            uint4 curA[4], curB0, curB1;
+            load_a(0, curA);
+            load_b(0, curB0, curB1);
+            store_a(0, curA);
+            sB_u4[0][group * S_ROW_U4 + t4]     = curB0;
+            sB_u4[0][group * S_ROW_U4 + t4 + 4] = curB1;
+            __syncwarp();
+
+            int buf = 0;
+            constexpr int ntiles = K / 64; // 80
+#pragma unroll 1
+            for (int kt = 0; kt < ntiles; ++kt) {
+                const bool has_next = (kt + 1 < ntiles);
+                uint4 nxtA[4], nxtB0, nxtB1;
+                if (has_next) {
+                    load_a(kt + 1, nxtA);
+                    load_b(kt + 1, nxtB0, nxtB1);
+                }
+                const bf* sA = reinterpret_cast<const bf*>(sA_u4[buf]);
+                const bf* sB = reinterpret_cast<const bf*>(sB_u4[buf]);
+#pragma unroll
+                for (int ks = 0; ks < 64; ks += 16) {
+                    const int koff = ks + t4 * 2;
+                    const unsigned b0 = *reinterpret_cast<const unsigned*>(sB + group * S_ROW_BF16 + koff);
+                    const unsigned b1 = *reinterpret_cast<const unsigned*>(sB + group * S_ROW_BF16 + koff + 8);
+                    const unsigned a0 = *reinterpret_cast<const unsigned*>(sA + group * S_ROW_BF16 + koff);
+                    const unsigned a1 = (m_tile > 8) ? *reinterpret_cast<const unsigned*>(sA + (group + 8) * S_ROW_BF16 + koff) : 0u;
+                    const unsigned a2 = *reinterpret_cast<const unsigned*>(sA + group * S_ROW_BF16 + koff + 8);
+                    const unsigned a3 = (m_tile > 8) ? *reinterpret_cast<const unsigned*>(sA + (group + 8) * S_ROW_BF16 + koff + 8) : 0u;
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+                if (has_next) {
+                    store_a(buf ^ 1, nxtA);
+                    sB_u4[buf ^ 1][group * S_ROW_U4 + t4]     = nxtB0;
+                    sB_u4[buf ^ 1][group * S_ROW_U4 + t4 + 4] = nxtB1;
+                }
+                __syncwarp();
+                buf ^= 1;
+            }
+
+            const int col0 = nbase + t4 * 2;
+            const int col1 = col0 + 1;
+            const int raw0 = (col0 < limit) ? (gather ? ids[col0] : col0) : -1;
+            const int raw1 = (col1 < limit) ? (gather ? ids[col1] : col1) : -1;
+            const int id0  = (raw0 >= 0) ? (vocab_offset + raw0) : 0;
+            const int id1  = (raw1 >= 0) ? (vocab_offset + raw1) : 0;
+
+            auto eval_pick = [](float d, int gid, const GumbelRowSpec& sp) -> GumbelPick {
+                double z = static_cast<double>(d);
+                if (sp.temp > 0.f) {
+                    z += static_cast<double>(sp.temp) *
+                         coupled::noise(sp.seed, sp.pos, static_cast<unsigned>(gid));
+                }
+                return GumbelPick{z, gid};
+            };
+            if (group < m_tile) {
+                const size_t r0_off = (size_t)(row_base + group) * N;
+                if (raw0 >= 0 && (!gather || ordered(score[r0_off + raw0]) >= lb0))
+                    best_lo = gumbel_better(best_lo, eval_pick(d0, id0, sp0));
+                if (raw1 >= 0 && (!gather || ordered(score[r0_off + raw1]) >= lb0))
+                    best_lo = gumbel_better(best_lo, eval_pick(d1, id1, sp0));
+            }
+            if (group + 8 < m_tile) {
+                const size_t r1_off = (size_t)(row_base + group + 8) * N;
+                if (raw0 >= 0 && (!gather || ordered(score[r1_off + raw0]) >= lb1))
+                    best_hi = gumbel_better(best_hi, eval_pick(d2, id0, sp1));
+                if (raw1 >= 0 && (!gather || ordered(score[r1_off + raw1]) >= lb1))
+                    best_hi = gumbel_better(best_hi, eval_pick(d3, id1, sp1));
+            }
+        }
+
+#pragma unroll
+        for (int off = 2; off > 0; off >>= 1) {
+            best_lo = gumbel_better(best_lo, GumbelPick{
+                __shfl_xor_sync(0xffffffffu, best_lo.score, off),
+                __shfl_xor_sync(0xffffffffu, best_lo.id, off)});
+            best_hi = gumbel_better(best_hi, GumbelPick{
+                __shfl_xor_sync(0xffffffffu, best_hi.score, off),
+                __shfl_xor_sync(0xffffffffu, best_hi.id, off)});
+        }
+    }
+
+    if (t4 == 0) {
+        if (group < m_tile)
+            partials_pick[(size_t)(row_base + group) * n_ctas + blockIdx.x] = best_lo;
+        if (group + 8 < m_tile)
+            partials_pick[(size_t)(row_base + group + 8) * n_ctas + blockIdx.x] = best_hi;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void w60_wire_gumbel_k(const GumbelPick* __restrict__ partials_pick,
+                       float* __restrict__ ballot, int rank, int tp, int n_ctas) {
+    const int row = blockIdx.x, t = threadIdx.x;
+    GumbelPick q{-INFINITY, 0x7fffffff};
+    for (int i = t; i < n_ctas; i += 256) {
+        q = gumbel_better(q, partials_pick[(size_t)row * n_ctas + i]);
+    }
+    __shared__ GumbelPick s[8];
+#pragma unroll
+    for (int p = 16; p > 0; p >>= 1) {
+        q = gumbel_better(q, GumbelPick{
+            __shfl_down_sync(0xffffffffu, q.score, p),
+            __shfl_down_sync(0xffffffffu, q.id, p)});
+    }
+    if ((t & 31) == 0) s[t >> 5] = q;
+    __syncthreads();
+    if (t == 0) {
+        for (int i = 1; i < 8; ++i) q = gumbel_better(q, s[i]);
+        float* b = ballot + (size_t)row * 5 * tp;
+        for (int i = 0; i < 5 * tp; ++i) b[i] = 0.f;
+        const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(q.score));
+        for (int i = 0; i < 4; ++i) b[5 * rank + i] = static_cast<float>((bits >> (i * 16)) & 65535u);
+        b[5 * rank + 4] = static_cast<float>(q.id);
+    }
+}
+
 
 } // namespace
 
@@ -1910,5 +2250,50 @@ cudaError_t HeadScreen::collect_refine(const bf* x, const Top1Pair* global_lower
         if (err != cudaSuccess) return err;
     }
     return cudaSuccess;
+}
+
+bool HeadScreen::w60_active() const {
+    return impl_ && impl_->use_w60;
+}
+
+cudaError_t HeadScreen::screen_gumbel_tighten(const bf* x,
+                                              const DeviceStepState* d_step,
+                                              const DeviceStepState* d_batch_steps,
+                                              const int32_t* d_row_slot,
+                                              const int32_t* d_row_local,
+                                              int row_off,
+                                              Top1Pair* local_lower, int m, cudaStream_t s) {
+    if (!impl_ || !impl_->use_w60 || m <= 0 || m > WIDTH || !x || !local_lower)
+        return cudaErrorInvalidValue;
+    if (!d_step && (!d_batch_steps || !d_row_slot || !d_row_local))
+        return cudaErrorInvalidValue;
+    const auto p = impl_;
+    const int rows_pad = ((m + 7) / 8) * 8;
+    k_w60_fill_gumbel_rows<<<1, WIDTH, 0, s>>>(
+        p->st_w60, d_step, d_batch_steps, d_row_slot, d_row_local, row_off, m);
+    prepare_x_w60_k<<<rows_pad, W60_GROUPS, 0, s>>>(x, m, p->st_w60);
+    launch_project_bounds_w60(p->w4, p->sub_sc, p->seg_sc, p->r16, p->w_aux, p->st_w60,
+                              p->score, p->n, p->valid, m, s);
+    k_w60_add_gumbel_ub<<<dim3((p->valid + 255) / 256, m), 256, 0, s>>>(
+        p->st_w60, p->score, p->n, p->valid, p->offset);
+    k_w60_tighten_gumbel<<<m, 256, 0, s>>>(p->st_w60, p->w, x, local_lower, p->valid, p->offset);
+    return cudaGetLastError();
+}
+
+cudaError_t HeadScreen::collect_refine_gumbel(const bf* x,
+                                              const Top1Pair* global_lower,
+                                              float* ballot, int rank, int tp, int m, cudaStream_t s) {
+    if (!impl_ || !impl_->use_w60 || m <= 0 || m > WIDTH || !x || !global_lower || !ballot || tp <= 0)
+        return cudaErrorInvalidValue;
+    const auto p = impl_;
+    const int grid = (p->valid + 127) / 128;
+    collect_w60<<<grid, 128, 0, s>>>(p->st_w60, p->score, p->ids, p->n, p->valid, m, global_lower);
+    const int max_ctas = (p->n + 63) / 64;
+    const int n_ctas = std::min(192, std::max(1, max_ctas));
+    auto* partials_pick = reinterpret_cast<GumbelPick*>(p->partials);
+    w60_refine_bf16_gumbel_k<<<dim3(n_ctas, (m + 15) / 16), 32, 0, s>>>(
+        x, p->w, p->ids, p->score, p->st_w60, partials_pick, m, p->n, p->valid, p->offset, n_ctas);
+    w60_wire_gumbel_k<<<m, 256, 0, s>>>(partials_pick, ballot, rank, tp, n_ctas);
+    return cudaGetLastError();
 }
 } // namespace aldrise_dsv41

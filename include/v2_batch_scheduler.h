@@ -811,6 +811,8 @@ struct RoundDecision {
     int chunk_start = 0;
     int chunk_rows = 0;
     bool last_chunk = false;
+    bool first_chunk = false;   // Wave 62: true on admission chunk (even when chunk_start > 0)
+    int prefix_source = 0;      // Wave 62: prefix::cold / prefix::prompt / prefix::live
     BatchDecodePlan plan;
     PackedShortPlan packed;
 };
@@ -1114,27 +1116,99 @@ public:
         return -1;
     }
 
-    // FIX B: pick a free bank whose capacity fits `need_tokens` (prompt +
-    // max_tokens). Requests longer than batch_slot_cap are routed ONLY to
-    // Bank 0 (returning -1 while Bank 0 is busy, so Bank 0 drains first).
-    int find_free_bank_for(int need_tokens) const {
+    // FIX B + Wave 62: pick a free bank whose capacity fits `need_tokens`.
+    // Pass 1 picks the first UNPROTECTED bank (preferring compact banks 1..7
+    // over 0 when asymmetric, so cold prefix_cache=false requests reuse Bank 1's
+    // already-captured B=1 CUDA graphs with zero recapture overhead!).
+    // Pass 2 (only if all free banks hold cached warm/live prefixes) evicts the
+    // least-recently-used protected bank so active conversations survive bursts.
+    int find_free_bank_for(int need_tokens, uint32_t protected_banks = 0) const {
         if (need_tokens <= 0 || need_tokens > cfg_.max_seq_len) return -1;
         if (cfg_.max_batch > 1 && need_tokens > bank_cap(1)) {
             if (!slots_[0].active && need_tokens <= bank_cap(0)) return 0;
             return -1;
         }
-        // Short request: when banks have asymmetric caps prefer the compact
-        // banks (avoids re-zeroing a 1M-token Bank 0 for a short prompt);
-        // when all caps are equal this preserves the legacy bank-0-first order.
+        auto pick_range = [&](int lo, int hi) -> int {
+            for (int b = lo; b < hi; ++b) {
+                if (!slots_[size_t(b)].active && need_tokens <= bank_cap(b) &&
+                    !(protected_banks & (1u << b))) {
+                    return b;
+                }
+            }
+            int best = -1;
+            int64_t best_use = INT64_MAX;
+            for (int b = lo; b < hi; ++b) {
+                if (!slots_[size_t(b)].active && need_tokens <= bank_cap(b)) {
+                    if (bank_last_use_[size_t(b)] < best_use) {
+                        best_use = bank_last_use_[size_t(b)];
+                        best = b;
+                    }
+                }
+            }
+            return best;
+        };
         if (cfg_.max_batch > 1 && bank_cap(0) > bank_cap(1)) {
-            for (int b = 1; b < cfg_.max_batch; ++b)
-                if (!slots_[size_t(b)].active && need_tokens <= bank_cap(b)) return b;
+            const int b = pick_range(1, cfg_.max_batch);
+            if (b >= 0) return b;
             if (!slots_[0].active && need_tokens <= bank_cap(0)) return 0;
             return -1;
         }
-        for (int b = 0; b < cfg_.max_batch; ++b)
-            if (!slots_[size_t(b)].active && need_tokens <= bank_cap(b)) return b;
-        return -1;
+        return pick_range(0, cfg_.max_batch);
+    }
+
+    // Wave 62: true when the scheduler is ready to admit a new queued request
+    // (no prefill chunk already in progress, and not interleaving a decode).
+    bool can_admit_new_now() const {
+        if (cfg_.interleave_prefill_chunks && last_round_was_prefill_ &&
+            decoding_count() >= 1)
+            return false;
+        if (prefilling_count() > 0) return false;
+        return true;
+    }
+
+    // Wave 62: admit the queued head request onto a specific inactive bank
+    // starting at `keep` cached prefix tokens (`prefix_source`: prompt/live).
+    RoundDecision admit_with_prefix(RequestQueue* queue, int bank, int keep,
+                                    int prefix_source, int64_t now_ms = 0) {
+        RoundDecision d;
+        if (!queue || bank < 0 || bank >= cfg_.max_batch || slots_[size_t(bank)].active)
+            return d;
+        RequestPtr req = queue->try_pop();
+        if (!req) return d;
+        const int P = int(req->prompt_ids.size());
+        if (keep < 0 || keep >= P) {
+            keep = 0;
+            prefix_source = 0;
+        }
+        const bool streaming_decode = decoding_count() >= 1;
+        const int chunk_cap = streaming_decode
+            ? std::min(std::max(1, cfg_.prefill_chunk_rows),
+                       std::max(1, cfg_.interleave_chunk_rows))
+            : std::max(1, cfg_.prefill_chunk_rows);
+        SlotState& s = slots_[size_t(bank)];
+        s = SlotState{};
+        s.active = true;
+        s.bank = bank;
+        s.req = req;
+        s.prefilling = true;
+        s.prefill_next = keep;
+        req->bank = bank;
+        req->state.store(int(kReqPrefilling), std::memory_order_release);
+        req->prompt_len = P;
+        req->prefill_next = keep;
+        req->metrics.prefix_cached_tokens = keep;
+        req->admit_ms = req->admit_ms ? req->admit_ms
+                                      : (now_ms > 0 ? now_ms : req->enqueue_ms);
+        const int rows = std::min(P - keep, chunk_cap);
+        d.kind = RoundDecision::kAdmitChunk;
+        d.bank = bank;
+        d.chunk_start = keep;
+        d.chunk_rows = rows;
+        d.last_chunk = (keep + rows >= P);
+        d.first_chunk = true;
+        d.prefix_source = prefix_source;
+        last_round_was_prefill_ = true;
+        return d;
     }
 
     // Complete a prefill chunk; returns true if request retired immediately.
@@ -1204,7 +1278,10 @@ public:
 
     // Decide the next scheduler round and mutate slots accordingly.
     // `queue` supplies pending HTTP requests; pass nullptr for pure decode.
-    RoundDecision next_round(RequestQueue* queue, uint32_t epoch, int64_t now_ms = 0) {
+    // `protected_banks`: bitmask of inactive banks holding cached warm/live KV
+    // prefixes (preferred to preserve over unprotected free banks).
+    RoundDecision next_round(RequestQueue* queue, uint32_t epoch, int64_t now_ms = 0,
+                             uint32_t protected_banks = 0) {
         RoundDecision d;
         // FIX A: exclusive requests (T>0 / echo_logprobs / warm replay) run
         // alone through the single-stream generate() path. While one is
@@ -1261,13 +1338,23 @@ public:
         if (queue && !queue->empty() && !head_exclusive) {
             if (cfg_.packed_short_prefill && cfg_.packed_short_max_prompt > 0) {
                 std::vector<int> free_banks;
+                auto append_ordered = [&](int lo, int hi) {
+                    std::vector<int> prot;
+                    for (int b = lo; b < hi; ++b) {
+                        if (slots_[size_t(b)].active) continue;
+                        if (protected_banks & (1u << b)) prot.push_back(b);
+                        else free_banks.push_back(b);
+                    }
+                    std::sort(prot.begin(), prot.end(), [&](int a, int b) {
+                        return bank_last_use_[size_t(a)] < bank_last_use_[size_t(b)];
+                    });
+                    for (int b : prot) free_banks.push_back(b);
+                };
                 if (cfg_.max_batch > 1 && bank_cap(0) > bank_cap(1)) {
-                    for (int b = 1; b < cfg_.max_batch; ++b)
-                        if (!slots_[size_t(b)].active) free_banks.push_back(b);
+                    append_ordered(1, cfg_.max_batch);
                     if (!slots_[0].active) free_banks.push_back(0);
                 } else {
-                    for (int b = 0; b < cfg_.max_batch; ++b)
-                        if (!slots_[size_t(b)].active) free_banks.push_back(b);
+                    append_ordered(0, cfg_.max_batch);
                 }
                 if (free_banks.size() >= 2) {
                     std::vector<RequestPtr> preqs;
@@ -1311,7 +1398,7 @@ public:
             }
             RequestPtr qreq = queue->peek();
             const int need = qreq ? (int(qreq->prompt_ids.size()) + qreq->cfg.max_tokens) : 0;
-            const int b = find_free_bank_for(need);
+            const int b = find_free_bank_for(need, protected_banks);
             if (b >= 0) {
                 RequestPtr req = queue->try_pop();
                 if (req) {
@@ -1334,6 +1421,8 @@ public:
                     d.chunk_start = 0;
                     d.chunk_rows = rows;
                     d.last_chunk = (rows >= req->prompt_len);
+                    d.first_chunk = true;
+                    d.prefix_source = 0;
                     last_round_was_prefill_ = true;
                     return d;
                 }
@@ -1532,6 +1621,7 @@ public:
         if (bank < 0 || bank >= cfg_.max_batch) return;
         slots_[size_t(bank)] = SlotState{};
         slots_[size_t(bank)].bank = bank;
+        bank_last_use_[size_t(bank)] = ++bank_use_clock_;
     }
 
     // Cancel every active/queued request (server shutdown).
@@ -1565,6 +1655,8 @@ private:
     SchedulerConfig cfg_;
     SlotState slots_[kMaxBatch];
     bool last_round_was_prefill_ = false;
+    int64_t bank_last_use_[kMaxBatch] = {};
+    int64_t bank_use_clock_ = 0;
 };
 
 // ----------------------------------------------------------------------------

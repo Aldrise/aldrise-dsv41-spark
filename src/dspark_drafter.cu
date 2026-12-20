@@ -98,6 +98,8 @@ struct alignas(16) DraftArgs {
     int32_t row_tok[DSPARK_ROWS];       // input token per packed row (anchor/noise)
     int32_t slot_anchor_pos[DSPARK_BATCH_SLOTS];
     int32_t slot_anchor_tok[DSPARK_BATCH_SLOTS];
+    uint64_t slot_seed[DSPARK_BATCH_SLOTS];
+    float slot_temp[DSPARK_BATCH_SLOTS];
 };
 
 struct DraftOut {
@@ -1057,16 +1059,36 @@ __device__ __forceinline__ int32_t decode_global_top2(const float* __restrict__ 
 
 // Fused previous-step Top-2 decode + L2-resident FP8 Markov GEMV + last-CTA Top-2 reduction/allgather staging
 // (eliminates 14 separate k_update_tok + k_reduce_top2_stage kernel nodes per DSpark-7 CUDA Graph!)
-// Score the entire noise field with all lanes once. Seven dependent
-// Markov passes and all Y branches can then share the same FP64 samples.
-__global__ void draft_noise(const DraftArgs* args,double* out,int vocab,int start) {
-    if(args->temperature<=0)return;
-    int v=blockIdx.x*256+threadIdx.x;
-    if(v<vocab)out[blockIdx.y*vocab+v]=coupled::noise(args->seed,args->anchor_pos+2+blockIdx.y,start+v);
+// Wave 62.5: fast FP32 coupled Gumbel noise for the drafter only (64x faster
+// than FP64 log on sm_121a + 2x less DRAM; target verifier stays exact FP64).
+__global__ void draft_noise(const DraftArgs* args, float* out, int vocab, int start) {
+    if (args->temperature <= 0.f) return;
+    int v = blockIdx.x * 256 + threadIdx.x;
+    if (v < vocab)
+        out[(size_t)blockIdx.y * vocab + v] =
+            coupled::noise_f32(args->seed, unsigned(args->anchor_pos + 2 + blockIdx.y), unsigned(start + v));
+}
+// Wave 62.5: precompute fast FP32 coupled Gumbel noise across all (slot, step, v)
+// into d_gumbel [DSPARK_ROWS * vocab_shard] (half the VRAM traffic, 64x faster).
+__global__ void draft_noise_batch(const DraftArgs* args, float* out,
+                                  int rows, int stride, int valid, int start) {
+    const int flat = int(blockIdx.y);
+    const int sl = flat / rows;
+    const int step = flat % rows;
+    if (sl >= args->batch_nslots || sl >= DSPARK_BATCH_SLOTS) return;
+    const float temp = args->slot_temp[sl];
+    if (temp <= 0.f) return;
+    const int v = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (v < valid) {
+        out[(size_t)flat * stride + v] =
+            temp * coupled::noise_f32(args->slot_seed[sl],
+                                      unsigned(args->slot_anchor_pos[sl] + 2 + step),
+                                      unsigned(start + v));
+    }
 }
 template <bool USE_MX>
 __global__ __launch_bounds__(256)
-void k_markov_gemv_argmax(const DraftArgs* args,const double* noise,const float* __restrict__ base_row,
+void k_markov_gemv_argmax(const DraftArgs* args, const float* noise, const float* __restrict__ base_row,
                           float* __restrict__ biased_row,
                           const int* __restrict__ shortlist,
                           const __nv_bfloat16* __restrict__ markov_embed,
@@ -1202,8 +1224,8 @@ void k_markov_gemv_argmax(const DraftArgs* args,const double* noise,const float*
         dot = warp_reduce_sum(dot);
         if (lane == 0) {
             float q=base_row[v]+dot;
-            if(args->temperature>0)
-                q=float(double(q)+double(args->temperature)*noise[v]);
+            if(args->temperature>0.f)
+                q=fmaf(args->temperature, noise[v], q);
             // Wave 15-B: publish the Markov-biased logits of the primary path
             // so the post-Markov k_cf_scan computes (max, second, sum_exp) in
             // the exact Bonelli training distribution (base + Markov bias).
@@ -1267,9 +1289,10 @@ void k_markov_gemv_argmax(const DraftArgs* args,const double* noise,const float*
 // with its own token chain and writes its rank's 4 staging floats into
 // cur_all[slot*4*tp + tp_rank*4..]. One combined allreduce_f32 over
 // n_slots*4*tp floats then serves all slots (elementwise sum bit-exact).
-template <bool USE_MX>
+template <bool USE_MX, bool NOISY = false>
 __global__ __launch_bounds__(256)
 void k_markov_gemv_argmax_batch(const DraftArgs* args,
+                                const float* __restrict__ gumbel,
                                 const float* __restrict__ base_logits,
                                 int rows_per_slot, int vocab_shard,
                                 const __nv_bfloat16* __restrict__ markov_embed,
@@ -1382,7 +1405,12 @@ void k_markov_gemv_argmax_batch(const DraftArgs* args,
         }
         dot = warp_reduce_sum(dot);
         if (lane == 0) {
-            const float q = base_row[v] + dot;
+            float q = base_row[v] + dot;
+            if constexpr (NOISY) {
+                if (args->slot_temp[slot] > 0.f) {
+                    q += gumbel[(size_t)(slot * rows + step_i) * vocab_shard + v];
+                }
+            }
             Top1Pair c{q, vocab_offset + v};
             push_top2(best1, best2, c);
         }
@@ -1439,10 +1467,11 @@ void k_markov_gemv_argmax_batch(const DraftArgs* args,
 // n_slots <= 8 embeddings in registers, updating per-slot Top-1/Top-2.
 // Bit-exact with k_markov_gemv_argmax_batch (same per-slot v sequence,
 // reduction tree and allgather staging).
-template <bool USE_MX>
+template <bool USE_MX, bool NOISY = false>
 __global__ __launch_bounds__(256)
 void k_markov_gemv_argmax_batch_fused(
         const DraftArgs* args,
+        const float* __restrict__ gumbel,
         const float* __restrict__ base_logits,
         int rows_per_slot, int vocab_shard,
         const __nv_bfloat16* __restrict__ markov_embed,
@@ -1553,7 +1582,12 @@ void k_markov_gemv_argmax_batch_fused(
                 if (lane == 0) {
                     const float* base_row = base_logits +
                         (size_t)(sl * rows + step_i) * vocab_shard;
-                    const float q = base_row[v] + dot;
+                    float q = base_row[v] + dot;
+                    if constexpr (NOISY) {
+                        if (args->slot_temp[sl] > 0.f) {
+                            q += gumbel[(size_t)(sl * rows + step_i) * vocab_shard + v];
+                        }
+                    }
                     push_top2(best1[sl], best2[sl], Top1Pair{q, vocab_offset + v});
                 }
             }
@@ -1590,7 +1624,12 @@ void k_markov_gemv_argmax_batch_fused(
                 if (lane == 0) {
                     const float* base_row = base_logits +
                         (size_t)(sl * rows + step_i) * vocab_shard;
-                    const float q = base_row[v] + dot;
+                    float q = base_row[v] + dot;
+                    if constexpr (NOISY) {
+                        if (args->slot_temp[sl] > 0.f) {
+                            q += gumbel[(size_t)(sl * rows + step_i) * vocab_shard + v];
+                        }
+                    }
                     push_top2(best1[sl], best2[sl], Top1Pair{q, vocab_offset + v});
                 }
             }
@@ -1826,7 +1865,7 @@ __device__ __forceinline__ float markov_confidence(const __nv_bfloat16* x,
 // warp tree, noise, tie break and predecessor. Only the primary emits CF.
 template<int Paths>
 __global__ __launch_bounds__(256)
-void k_markov_gemv_argmax_piggy(const DraftArgs* args, const double* noise,
+void k_markov_gemv_argmax_piggy(const DraftArgs* args, const float* noise,
         const float* base, float* biased, const __nv_bfloat16* embed,
         const uint8_t* head, const float* scales, int32_t* tokens,
         int step, int rank, int tp, int valid, int offset,
@@ -1889,7 +1928,7 @@ void k_markov_gemv_argmax_piggy(const DraftArgs* args, const double* noise,
                 if (!lane) {
                     float value = base[v] + dot;
                     if (temperature > 0.f)
-                        value = float(double(value) + double(temperature)*noise[v]);
+                        value = fmaf(temperature, noise[v], value);
                     if (!p) __stcg(biased + v, value);
                     push_top2(best[p], runner[p], Top1Pair{value, offset+v});
                 }
@@ -2240,7 +2279,7 @@ __device__ __forceinline__ unsigned markov_half_pair(unsigned v) {
 // 0.608 -> 0.279 ms COLD), 1.30x at rows=5 cap=1, 0 id/logit diffs, 0 spills!
 template<int Paths, bool Packed = false>
 __global__ __launch_bounds__(256)
-void k_markov_tc_w53(const DraftArgs* args, const double* noise,
+void k_markov_tc_w53(const DraftArgs* args, const float* noise,
         const float* base, const __nv_bfloat16* embed,
         const uint8_t* head, const float* scales, int32_t* tokens,
         int step, int rank, int tp, int valid, int offset,
@@ -2390,14 +2429,14 @@ void k_markov_tc_w53(const DraftArgs* args, const double* noise,
                 const int v = v0 + gid + rr * 8;
                 if (v < valid) {
                     const float bv = __ldg(base + v);
-                    const double nv = (temperature > 0.f) ? noise[v] : 0.0;
+                    const float nv = (temperature > 0.f) ? noise[v] : 0.f;
                     #pragma unroll
                     for (int pc = 0; pc < 2; ++pc) {
                         const int p = t4 * 2 + pc;
                         if (p < Paths && p < active) {
                             float val = bv + (rr == 0 ? d0[pc] : d1[pc]);
                             if (temperature > 0.f)
-                                val = float(double(val) + double(temperature) * nv);
+                                val = fmaf(temperature, nv, val);
                             const int slot = Packed ? pc : p;
                             push_top2(best[slot], runner[slot], Top1Pair{val, offset + v});
                             if (p == 0) {
@@ -2668,7 +2707,7 @@ struct DSparkTp3Drafter::Impl {
 
     __nv_bfloat16* d_x_unnorm = nullptr;      // [5, 5120]
     __nv_bfloat16* d_x_final_norm = nullptr;  // [5, 5120]
-    double* d_gumbel = nullptr;
+    float* d_gumbel = nullptr;
     float* d_base_logits = nullptr;           // [5, VOCAB_TP_SHARD]
     float* d_biased_logits = nullptr;         // [DSPARK_ROWS, vocab_shard] primary Markov-biased logits (W15-B)
     __nv_bfloat16* d_markov_embeds = nullptr; // [7, 256]
@@ -2790,6 +2829,7 @@ struct DSparkTp3Drafter::Impl {
     struct BatchGraphEntry {
         int n_slots = 0;
         int rows = 0;
+        bool noisy = false;
         int32_t banks[DSPARK_BATCH_SLOTS] = {};
         const __nv_bfloat16* rings[DSPARK_BATCH_SLOTS][NUM_MTP_LAYERS] = {};
         cudaGraphExec_t exec = nullptr;
@@ -2895,7 +2935,8 @@ struct DSparkTp3Drafter::Impl {
                                   Tp3RdmaComm& comm,
                                   int n_slots, int rows,
                                   const __nv_bfloat16* const* slot_rings,
-                                  cudaStream_t s);
+                                  cudaStream_t s,
+                                  bool noise_on = false);
 
     cudaError_t build_graph(const ResidentModelWeights& model,
                             NsaMhcState& nsa_state,
@@ -3404,7 +3445,8 @@ cudaError_t DSparkTp3Drafter::Impl::run_mtp_attention_local_batch(
 cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
         const ResidentModelWeights& model, NsaMhcState& nsa_state,
         Fp8GemmWorkspace& fp8_ws, Mxfp4MoeWorkspace& moe_ws, Tp3RdmaComm& comm,
-        int n_slots, int rows, const __nv_bfloat16* const* slot_rings, cudaStream_t s) {
+        int n_slots, int rows, const __nv_bfloat16* const* slot_rings, cudaStream_t s,
+        bool noise_on) {
     cudaError_t e;
     const int T = n_slots * rows;
     k_embed_draft_batch<<<T, 256, 0, s>>>(
@@ -3530,43 +3572,89 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
     const int nf = n_slots * 4 * tp_size;
     const char* fm_env = std::getenv("DSV41_BATCH_MARKOV_FUSED");
     const bool fused_markov = !(fm_env && *fm_env && std::atoi(fm_env) == 0);
+    if (noise_on) {
+        draft_noise_batch<<<dim3((valid_rows_shard + 255) / 256, T), 256, 0, s>>>(
+            d_args, d_gumbel, rows, vocab_shard, valid_rows_shard, vocab_offset);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+    }
     for (int i = 0; i < rows; ++i) {
         const float* prev = i ? d_batch_agg + (size_t)(i - 1) * n_slots * 4 * tp_size : nullptr;
         float* cur = d_batch_agg + (size_t)i * n_slots * 4 * tp_size;
         if (fused_markov) {
             if (use_mx_markov) {
-                k_markov_gemv_argmax_batch_fused<true><<<blocks, 256, 0, s>>>(
-                    d_args, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                if (noise_on) {
+                    k_markov_gemv_argmax_batch_fused<true, true><<<blocks, 256, 0, s>>>(
+                        d_args, d_gumbel, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                        d_markov_head_fp8, d_markov_head_scale,
+                        model.dspark.markov_head_mx.weight, model.dspark.markov_head_mx.scale,
+                        i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
+                        d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
+                        d_batch_top2);
+                } else {
+                    k_markov_gemv_argmax_batch_fused<true, false><<<blocks, 256, 0, s>>>(
+                        d_args, nullptr, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                        d_markov_head_fp8, d_markov_head_scale,
+                        model.dspark.markov_head_mx.weight, model.dspark.markov_head_mx.scale,
+                        i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
+                        d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
+                        d_batch_top2);
+                }
+            } else {
+                if (noise_on) {
+                    k_markov_gemv_argmax_batch_fused<false, true><<<blocks, 256, 0, s>>>(
+                        d_args, d_gumbel, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                        d_markov_head_fp8, d_markov_head_scale,
+                        nullptr, nullptr,
+                        i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
+                        d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
+                        d_batch_top2);
+                } else {
+                    k_markov_gemv_argmax_batch_fused<false, false><<<blocks, 256, 0, s>>>(
+                        d_args, nullptr, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                        d_markov_head_fp8, d_markov_head_scale,
+                        nullptr, nullptr,
+                        i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
+                        d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
+                        d_batch_top2);
+                }
+            }
+        } else if (use_mx_markov) {
+            if (noise_on) {
+                k_markov_gemv_argmax_batch<true, true><<<dim3(n_slots, blocks), 256, 0, s>>>(
+                    d_args, d_gumbel, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
                     d_markov_head_fp8, d_markov_head_scale,
                     model.dspark.markov_head_mx.weight, model.dspark.markov_head_mx.scale,
                     i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
                     d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
                     d_batch_top2);
             } else {
-                k_markov_gemv_argmax_batch_fused<false><<<blocks, 256, 0, s>>>(
-                    d_args, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                k_markov_gemv_argmax_batch<true, false><<<dim3(n_slots, blocks), 256, 0, s>>>(
+                    d_args, nullptr, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                    d_markov_head_fp8, d_markov_head_scale,
+                    model.dspark.markov_head_mx.weight, model.dspark.markov_head_mx.scale,
+                    i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
+                    d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
+                    d_batch_top2);
+            }
+        } else {
+            if (noise_on) {
+                k_markov_gemv_argmax_batch<false, true><<<dim3(n_slots, blocks), 256, 0, s>>>(
+                    d_args, d_gumbel, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                    d_markov_head_fp8, d_markov_head_scale,
+                    nullptr, nullptr,
+                    i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
+                    d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
+                    d_batch_top2);
+            } else {
+                k_markov_gemv_argmax_batch<false, false><<<dim3(n_slots, blocks), 256, 0, s>>>(
+                    d_args, nullptr, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
                     d_markov_head_fp8, d_markov_head_scale,
                     nullptr, nullptr,
                     i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
                     d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
                     d_batch_top2);
             }
-        } else if (use_mx_markov) {
-            k_markov_gemv_argmax_batch<true><<<dim3(n_slots, blocks), 256, 0, s>>>(
-                d_args, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
-                d_markov_head_fp8, d_markov_head_scale,
-                model.dspark.markov_head_mx.weight, model.dspark.markov_head_mx.scale,
-                i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
-                d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
-                d_batch_top2);
-        } else {
-            k_markov_gemv_argmax_batch<false><<<dim3(n_slots, blocks), 256, 0, s>>>(
-                d_args, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
-                d_markov_head_fp8, d_markov_head_scale,
-                nullptr, nullptr,
-                i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
-                d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
-                d_batch_top2);
         }
         e = cudaGetLastError();
         if (e != cudaSuccess) return e;
@@ -4721,7 +4809,9 @@ cudaError_t DSparkTp3Drafter::draft_block_batch(int n_slots,
                                                  cudaStream_t s,
                                                  bool use_svd,
                                                  float* out_gaps,
-                                                 int32_t* out_top2) {
+                                                 int32_t* out_top2,
+                                                 const uint64_t* slot_seeds,
+                                                 const float* slot_temps) {
     if (!impl_) return cudaErrorInvalidValue;
     if (n_slots < 1 || n_slots > DSPARK_BATCH_SLOTS) return cudaErrorInvalidValue;
     if (rows_per_slot < 1 || rows_per_slot > DSPARK_MAX_BLOCK ||
@@ -4744,9 +4834,14 @@ cudaError_t DSparkTp3Drafter::draft_block_batch(int n_slots,
     im.h_args_pinned->temperature = 0.0f;
     im.h_args_pinned->batch_rows = rows_per_slot;
     im.h_args_pinned->batch_nslots = n_slots;
+    bool any_noisy = false;
     for (int sl = 0; sl < DSPARK_BATCH_SLOTS; ++sl) {
         im.h_args_pinned->slot_anchor_tok[sl] = (sl < n_slots) ? anchor_tokens[sl] : 0;
         im.h_args_pinned->slot_anchor_pos[sl] = (sl < n_slots) ? anchor_positions[sl] : 0;
+        im.h_args_pinned->slot_seed[sl] = (sl < n_slots && slot_seeds) ? slot_seeds[sl] : 0ull;
+        const float st = (sl < n_slots && slot_temps) ? slot_temps[sl] : 0.0f;
+        im.h_args_pinned->slot_temp[sl] = st;
+        if (st > 0.0f) any_noisy = true;
     }
     for (int r = 0; r < DSPARK_ROWS; ++r) {
         im.h_args_pinned->row_tok[r] = 0;
@@ -4792,7 +4887,7 @@ cudaError_t DSparkTp3Drafter::draft_block_batch(int n_slots,
         e = cudaStreamSynchronize(s);
         if (e != cudaSuccess) return e;
         e = im.launch_body_batch(model, nsa_state, fp8_ws, moe_ws, comm, n_slots,
-                                 rows_per_slot, slot_rings, s);
+                                 rows_per_slot, slot_rings, s, any_noisy);
         if (e != cudaSuccess) return e;
     } else {
         const bool cap_same = im.bcap_model == &model && im.bcap_nsa == &nsa_state &&
@@ -4801,7 +4896,7 @@ cudaError_t DSparkTp3Drafter::draft_block_batch(int n_slots,
         if (!cap_same) im.destroy_batch_graphs();
         Impl::BatchGraphEntry* hit = nullptr;
         for (auto& ent : im.batch_graphs) {
-            if (ent.n_slots != n_slots || ent.rows != rows_per_slot) continue;
+            if (ent.n_slots != n_slots || ent.rows != rows_per_slot || ent.noisy != any_noisy) continue;
             bool eq = true;
             for (int sl = 0; sl < n_slots && eq; ++sl) {
                 const int bank = slot_banks ? slot_banks[sl] : sl;
@@ -4832,7 +4927,7 @@ cudaError_t DSparkTp3Drafter::draft_block_batch(int n_slots,
             e = cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal);
             if (e != cudaSuccess) return e;
             e = im.launch_body_batch(model, nsa_state, fp8_ws, moe_ws, comm, n_slots,
-                                     rows_per_slot, slot_rings, s);
+                                     rows_per_slot, slot_rings, s, any_noisy);
             cudaGraph_t g = nullptr;
             cudaError_t end_err = cudaStreamEndCapture(s, &g);
             if (e != cudaSuccess) { if (g) cudaGraphDestroy(g); return e; }
@@ -4844,6 +4939,7 @@ cudaError_t DSparkTp3Drafter::draft_block_batch(int n_slots,
             Impl::BatchGraphEntry ent;
             ent.n_slots = n_slots;
             ent.rows = rows_per_slot;
+            ent.noisy = any_noisy;
             for (int sl = 0; sl < n_slots; ++sl) {
                 ent.banks[sl] = slot_banks ? slot_banks[sl] : sl;
                 for (int m = 0; m < NUM_MTP_LAYERS; ++m)

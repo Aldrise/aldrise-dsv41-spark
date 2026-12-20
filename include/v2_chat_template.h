@@ -2107,6 +2107,7 @@ struct AnthropicConvertResult {
     int max_tokens = 16384;
     int max_think_tokens = 0;
     double temperature = 0.0;
+    bool has_temperature = false;
     double top_p = 1.0;
     int top_k = 0;
     bool stream = false;
@@ -2387,7 +2388,12 @@ inline AnthropicConvertResult convert_anthropic_to_deepseek_chat(const JsonVal& 
     res.model = anth_body.str_or("model", "deepseek-v4.1-flash-1214");
     res.max_tokens = static_cast<int>(anth_body.int_or("max_tokens", 16384));
     res.max_think_tokens = budget_toks;
-    res.temperature = anth_body.num_or("temperature", 0.0);
+    if (const JsonVal* tj = anth_body.find("temperature")) {
+        if (tj->is_number()) {
+            res.temperature = anth_body.num_or("temperature", 0.0);
+            res.has_temperature = true;
+        }
+    }
     res.top_p = anth_body.num_or("top_p", 1.0);
     res.top_k = static_cast<int>(anth_body.int_or("top_k", 0));
     res.stream = anth_body.bool_or("stream", false);

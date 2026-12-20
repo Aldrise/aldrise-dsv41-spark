@@ -1437,10 +1437,11 @@ public:
                              uint64_t seed = 0, float temperature = 0, bool use_svd = true,
                              float* out_top1_prob = nullptr, float* out_top2_prob = nullptr);
 
-    // Wave 35 (BUG 5.3): batched MTP draft for B continuous-batch streams.
+    // Wave 35 / Wave 62: batched MTP draft for B continuous-batch streams.
     // Packs n_slots draft blocks (n_slots * rows_per_slot <= 56 rows) into ONE
     // shared pass of MTP dense + MTP MoE + head4 + Markov; only the tiny
-    // per-slot sparse attention runs per slot. Greedy (T=0) batch only.
+    // per-slot sparse attention runs per slot. Supports both T=0 greedy and
+    // coupled Gumbel T>0 via optional per-slot seeds/temperatures.
     // `slot_banks` gives each slot's NsaMhcState active bank (for MTP rings).
     // out_tokens receives [n_slots][rows_per_slot] draft tokens (slot-major).
     cudaError_t draft_block_batch(int n_slots,
@@ -1457,7 +1458,9 @@ public:
                                   cudaStream_t s,
                                   bool use_svd = true,
                                   float* out_gaps = nullptr,
-                                  int32_t* out_top2 = nullptr);
+                                  int32_t* out_top2 = nullptr,
+                                  const uint64_t* slot_seeds = nullptr,
+                                  const float* slot_temps = nullptr);
 
     // Wave 50 Lever 3A: overlapped MTP tap projection into scratch [M, 3, HEAD_DIM]
     // BF16 using an isolated Fp8GemmWorkspace (zero hazard with lm_head!).

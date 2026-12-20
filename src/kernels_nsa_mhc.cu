@@ -496,15 +496,21 @@ __global__ void k_pool_comp_update_tail(const float * __restrict__ cval,
     if ((last_pos & 1) == 0) {
         kt[d] = cval[(size_t)(M - 1) * HEAD_DIM + d];
         st[d] = cgate ? cgate[(size_t)(M - 1) * HEAD_DIM + d] : 0.f;
-        if (M >= 2) {
-            kt[HEAD_DIM + d] = 0.f;
-            st[HEAD_DIM + d] = -1e30f;
-        }
-    } else {
-        kt[d] = 0.f;
         kt[HEAD_DIM + d] = 0.f;
-        st[d] = -1e30f;
         st[HEAD_DIM + d] = -1e30f;
+    } else {
+        // Wave 62: preserve the (last_pos - 1) even-token tail in slot 1 so
+        // 1-token chat rollback (e.g. dropping trailing <think> on Turn 2)
+        // restores exact ratio=2 compressor state with 0 extra prefill cost.
+        if (M >= 2) {
+            kt[HEAD_DIM + d] = cval[(size_t)(M - 2) * HEAD_DIM + d];
+            st[HEAD_DIM + d] = cgate ? cgate[(size_t)(M - 2) * HEAD_DIM + d] : 0.f;
+        } else {
+            kt[HEAD_DIM + d] = kt[d];
+            st[HEAD_DIM + d] = st[d];
+        }
+        kt[d] = 0.f;
+        st[d] = -1e30f;
     }
 }
 // Wave 46: packed-row -> per-bank scatter for dynamic-row decode core.
@@ -3768,6 +3774,10 @@ __global__ void k_commit_tree_state(__nv_bfloat16 * __restrict__ rings,
                                     __nv_bfloat16 * __restrict__ comp_kv1,
                                     __nv_bfloat16 * __restrict__ comp_kv2,
                                     __nv_bfloat16 * __restrict__ comp_kv3,
+                                    uint8_t * __restrict__ comp_fp4_0,
+                                    uint8_t * __restrict__ comp_fp4_1,
+                                    uint8_t * __restrict__ comp_fp4_2,
+                                    uint8_t * __restrict__ comp_fp4_3,
                                     const __nv_bfloat16 * __restrict__ prov_kv0,
                                     const __nv_bfloat16 * __restrict__ prov_kv1,
                                     const __nv_bfloat16 * __restrict__ prov_kv2,
@@ -3815,6 +3825,7 @@ __global__ void k_commit_tree_state(__nv_bfloat16 * __restrict__ rings,
     const int bank = bid - NUM_LAYERS;
     if (bank >= 4) return;
     __nv_bfloat16 *ckv = (bank == 0) ? comp_kv0 : ((bank == 1) ? comp_kv1 : ((bank == 2) ? comp_kv2 : comp_kv3));
+    uint8_t *cfp4 = (bank == 0) ? comp_fp4_0 : ((bank == 1) ? comp_fp4_1 : ((bank == 2) ? comp_fp4_2 : comp_fp4_3));
     const __nv_bfloat16 *pkv = (bank == 0) ? prov_kv0 : ((bank == 1) ? prov_kv1 : ((bank == 2) ? prov_kv2 : prov_kv3));
     __nv_bfloat16 *cik = (bank == 0) ? index_k0 : ((bank == 1) ? index_k1 : ((bank == 2) ? index_k2 : index_k3));
     uint8_t *cnib = (bank == 0) ? ix_nib0 : ((bank == 1) ? ix_nib1 : ((bank == 2) ? ix_nib2 : ix_nib3));
@@ -3822,6 +3833,7 @@ __global__ void k_commit_tree_state(__nv_bfloat16 * __restrict__ rings,
     const __nv_bfloat16 *pik = (bank == 0) ? prov_ik0 : ((bank == 1) ? prov_ik1 : ((bank == 2) ? prov_ik2 : prov_ik3));
     const int ratio = (bank < 3) ? 2 : 1;
     const bool pack_warp = (tid < 32);
+    const bool fp4_warp = (tid >= 32 && tid < 64);
     for (int i = 0; i < accepted_count; ++i) {
         const int pos = start_pos + i;
         if (ratio == 1 || (pos & 1) == 1) {
@@ -3837,6 +3849,13 @@ __global__ void k_commit_tree_state(__nv_bfloat16 * __restrict__ rings,
                 w43kv::pack_index_row_fp4_warp(pik + (size_t)r * INDEX_HEAD_DIM,
                                                cnib + (size_t)g * 64,
                                                csc + (size_t)g * 4, tid);
+            // Wave 62: keep the NVFP4 shadow bank synchronized with BF16 comp_kv
+            // on Warp 1 (zero extra launch, zero latency) so prefix::live multi-turn
+            // suffix prefill reads exact decoded KV rows.
+            if (fp4_warp && cfp4)
+                sp64::kvfp4::quant_row_nvf4(pkv + (size_t)r * HEAD_DIM,
+                                            cfp4 + (size_t)g * sp64::kvfp4::ROW_BYTES,
+                                            tid - 32);
         }
     }
     if (bank < 3) {
@@ -7583,6 +7602,7 @@ cudaError_t NsaMhcState::commit_verified_tree(int start_pos, const int32_t *acce
     k_commit_tree_state<<<NUM_LAYERS + 4, 256, 0, s>>>(
         impl_->cur_window_rings(), impl_->cur_saved_rings(),
         impl_->cur_comp_kv(0), impl_->cur_comp_kv(1), impl_->cur_comp_kv(2), impl_->cur_comp_kv(3),
+        impl_->cur_comp_kv_fp4(0), impl_->cur_comp_kv_fp4(1), impl_->cur_comp_kv_fp4(2), impl_->cur_comp_kv_fp4(3),
         impl_->cur_prov_comp_kv(0), impl_->cur_prov_comp_kv(1), impl_->cur_prov_comp_kv(2), impl_->cur_prov_comp_kv(3),
         impl_->cur_index_k(0), impl_->cur_index_k(1), impl_->cur_index_k(2), impl_->cur_index_k(3),
         impl_->cur_index_nib(0), impl_->cur_index_nib(1), impl_->cur_index_nib(2), impl_->cur_index_nib(3),
