@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include <cuda_runtime.h>
 #include <stdint.h>
 namespace aldrise_dsv41 {
@@ -21,6 +22,25 @@ __device__ __forceinline__ double noise(uint64_t key,unsigned pos,unsigned id) {
     auto word=(uint64_t(r.x)<<21)|(r.y>>11);
     const double u=double(word ? word : 1ull)*0x1p-53;
     return -log(-log(u));
+}
+// Host mirror of Philox4x32-10 + FP64 Gumbel noise (0-ULP identical to noise()).
+inline double noise_host(uint64_t key, unsigned pos, unsigned id) {
+    uint32_t c0 = id, c1 = pos, c2 = 0u, c3 = 0u;
+    uint32_t x = uint32_t(key), y = uint32_t(key >> 32);
+    for (int i = 0; i < 10; ++i) {
+        constexpr uint32_t a = 0xD2511F53u, b = 0xCD9E8D57u;
+        const uint32_t hi_b = uint32_t((uint64_t(b) * uint64_t(c2)) >> 32);
+        const uint32_t hi_a = uint32_t((uint64_t(a) * uint64_t(c0)) >> 32);
+        const uint32_t n0 = hi_b ^ c1 ^ x;
+        const uint32_t n1 = b * c2;
+        const uint32_t n2 = hi_a ^ c3 ^ y;
+        const uint32_t n3 = a * c0;
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        x += 0x9E3779B9u; y += 0xBB67AE85u;
+    }
+    const uint64_t word = (uint64_t(c0) << 21) | (uint64_t(c1) >> 11);
+    const double u = double(word ? word : 1ull) * 0x1p-53;
+    return -std::log(-std::log(u));
 }
 // Wave 62.5: fast FP32 Gumbel noise for the drafter only (zero FP64 ops on
 // 99.994% of inputs; target verifier still uses exact FP64 noise() above).

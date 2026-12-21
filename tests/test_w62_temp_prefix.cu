@@ -9,6 +9,7 @@ namespace aldrise_dsv41 {
 #include "../src/sample.inl"
 }
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -374,12 +375,314 @@ static int test_w60_head_gumbel_exact() {
     return 0;
 }
 
+__global__ void k_dump_noise(double* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint64_t seed = 0x123456789abcdef0ull ^ (uint64_t(i >> 10) * 0x9e3779b97f4a7c15ull);
+    const unsigned pos = unsigned((i >> 4) & 63) + 1u;
+    const unsigned id = unsigned((i * 131) & 129279);
+    out[i] = coupled::noise(seed, pos, id);
+}
+
+static int test_noise_host_vs_device() {
+    constexpr int N = 65536;
+    double* d_out = nullptr;
+    if (cudaMalloc(&d_out, (size_t)N * sizeof(double)) != cudaSuccess) return 1;
+    k_dump_noise<<<(N + 255) / 256, 256>>>(d_out, N);
+    std::vector<double> gpu(N);
+    cudaMemcpy(gpu.data(), d_out, (size_t)N * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaFree(d_out);
+    int bad = 0;
+    double max_err = 0.0;
+    for (int i = 0; i < N; ++i) {
+        const uint64_t seed = 0x123456789abcdef0ull ^ (uint64_t(i >> 10) * 0x9e3779b97f4a7c15ull);
+        const unsigned pos = unsigned((i >> 4) & 63) + 1u;
+        const unsigned id = unsigned((i * 131) & 129279);
+        const double h = coupled::noise_host(seed, pos, id);
+        const double err = std::fabs(h - gpu[i]);
+        if (err > max_err) max_err = err;
+        if (err > 1e-14) ++bad;
+    }
+    if (bad > 0 || max_err > 1e-14) {
+        fprintf(stderr, "FAIL noise_host vs device: bad=%d max_err=%.3e\n", bad, max_err);
+        return 1;
+    }
+    printf("[PASS] coupled::noise_host matches GPU coupled::noise across %d draws (max_err=%.2e)\n",
+           N, max_err);
+    return 0;
+}
+
+static int test_top_p_top_k_tp4_exact() {
+    // Full 129,280-vocab TP4 test covering peaked fast path, combined top_k+top_p,
+    // top_k=1, T=0 greedy, unrestricted T=1, ultra-flat top_p bisection, and top_k=500 bisection.
+    constexpr int kTp = 4;
+    constexpr int kShard = 32768;
+    constexpr int kValid = 32320; // 4 * 32320 = 129,280 exact DSV41 vocab!
+    constexpr int kRows = 10;
+
+    const float temps[kRows]  = {1.0f, 0.7f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+    const float top_ps[kRows] = {0.95f, 0.50f, 0.01f, 1.0f, 1.0f, 0.80f, 0.95f, 1.0f, 0.95f, 1.0f};
+    const int   top_ks[kRows] = {0, 0, 0, 1, 40, 50, 40, 0, 0, 500};
+    const uint64_t seeds[kRows] = {11, 22, 33, 44, 55, 66, 77, 88, 99, 101};
+    const uint32_t pos1[kRows]  = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+
+    std::mt19937 rng(20261221);
+    std::vector<float> h_all((size_t)kTp * kRows * kShard, -1e9f);
+    for (int m = 0; m < kRows; ++m) {
+        const float sigma = (m == 8) ? 0.15f : 1.5f; // row 8 ultra-flat -> forces bisection!
+        std::normal_distribution<float> nd(0.0f, sigma);
+        for (int rk = 0; rk < kTp; ++rk) {
+            float* dst = h_all.data() + ((size_t)rk * kRows + m) * kShard;
+            for (int v = 0; v < kValid; ++v) dst[v] = nd(rng);
+        }
+        if (m != 8 && m != 9) {
+            // Realistic peaked LLM logits (top 20 tokens carry >99% mass)
+            for (int j = 0; j < 20; ++j) {
+                const int gid = (m * 9973 + j * 13337 + 17) % (kTp * kValid);
+                const int rk = gid / kValid;
+                const int lv = gid % kValid;
+                h_all[((size_t)rk * kRows + m) * kShard + lv] = 14.0f - 0.35f * float(j);
+            }
+        }
+    }
+
+    // 1. Exact FP64 CPU full-vocab reference
+    struct Cand { float val; int id; };
+    std::vector<int> ref_id(kRows, -1);
+    for (int m = 0; m < kRows; ++m) {
+        std::vector<Cand> all;
+        all.reserve(kTp * kValid);
+        for (int rk = 0; rk < kTp; ++rk) {
+            const float* src = h_all.data() + ((size_t)rk * kRows + m) * kShard;
+            const int voff = rk * kShard;
+            for (int v = 0; v < kValid; ++v) all.push_back({src[v], voff + v});
+        }
+        std::sort(all.begin(), all.end(), [](const Cand& a, const Cand& b) {
+            return (a.val > b.val) || (a.val == b.val && a.id < b.id);
+        });
+        if (temps[m] <= 0.0f || top_ks[m] == 1) {
+            ref_id[m] = all[0].id;
+            continue;
+        }
+        const double inv_t = 1.0 / double(temps[m]);
+        const double gmax = double(all[0].val);
+        int keep = int(all.size());
+        if (top_ks[m] > 0 && top_ks[m] < keep) keep = top_ks[m];
+        if (top_ps[m] < 1.0f) {
+            double Z = 0.0;
+            for (int i = 0; i < keep; ++i) Z += std::exp((double(all[i].val) - gmax) * inv_t);
+            double cum = 0.0;
+            for (int i = 0; i < keep; ++i) {
+                cum += std::exp((double(all[i].val) - gmax) * inv_t);
+                if (cum >= double(top_ps[m]) * Z) { keep = i + 1; break; }
+            }
+        }
+        double best_z = -INFINITY;
+        int best_id = 0x7fffffff;
+        for (int i = 0; i < keep; ++i) {
+            const double z = double(all[i].val) + double(temps[m]) * coupled::noise_host(seeds[m], pos1[m], unsigned(all[i].id));
+            if (z > best_z || (z == best_z && all[i].id < best_id)) { best_z = z; best_id = all[i].id; }
+        }
+        ref_id[m] = best_id;
+    }
+
+    // 2. Run our TP4 k_top64_stats + CPU merge + GPU bisection/k_gumbel_masked pipeline
+    float *d_logits = nullptr, *d_inv_t = nullptr, *d_top64 = nullptr;
+    int *d_fb_rows = nullptr;
+    float *d_fb_max_l = nullptr, *d_fb_inv_t = nullptr, *d_fb_tau = nullptr, *d_fb_cnt = nullptr, *d_fb_temps = nullptr, *d_ballot = nullptr;
+    uint64_t *d_fb_seeds = nullptr;
+    unsigned *d_fb_pos = nullptr;
+    coupled::Pick *d_draws = nullptr;
+    Top1Pair *d_fb_top1 = nullptr;
+
+    cudaMalloc(&d_logits, (size_t)kRows * kShard * sizeof(float));
+    cudaMalloc(&d_inv_t, kRows * sizeof(float));
+    cudaMalloc(&d_top64, (size_t)kRows * kTp * coupled::kTop64Stride * sizeof(float));
+    cudaMalloc(&d_fb_rows, kRows * sizeof(int));
+    cudaMalloc(&d_fb_max_l, kRows * sizeof(float));
+    cudaMalloc(&d_fb_inv_t, kRows * sizeof(float));
+    cudaMalloc(&d_fb_tau, kRows * sizeof(float));
+    cudaMalloc(&d_fb_cnt, kRows * 4 * sizeof(float));
+    cudaMalloc(&d_fb_seeds, kRows * sizeof(uint64_t));
+    cudaMalloc(&d_fb_pos, kRows * sizeof(unsigned));
+    cudaMalloc(&d_fb_temps, kRows * sizeof(float));
+    cudaMalloc(&d_draws, (size_t)kRows * coupled::panels * sizeof(coupled::Pick));
+    cudaMalloc(&d_ballot, (size_t)kRows * 5 * kTp * sizeof(float));
+    cudaMalloc(&d_fb_top1, kRows * sizeof(Top1Pair));
+
+    float h_inv_t[kRows];
+    for (int m = 0; m < kRows; ++m) h_inv_t[m] = (temps[m] > 0.f) ? (1.f / temps[m]) : 0.f;
+    cudaMemcpy(d_inv_t, h_inv_t, sizeof(h_inv_t), cudaMemcpyHostToDevice);
+
+    std::vector<float> top64_sum((size_t)kRows * kTp * coupled::kTop64Stride, 0.f);
+    std::vector<float> tmp(top64_sum.size(), 0.f);
+    for (int rk = 0; rk < kTp; ++rk) {
+        cudaMemcpy(d_logits, h_all.data() + (size_t)rk * kRows * kShard,
+                   (size_t)kRows * kShard * sizeof(float), cudaMemcpyHostToDevice);
+        coupled::k_top64_stats<<<kRows, 256>>>(d_logits, kShard, kValid, rk * kShard, d_inv_t, rk, kTp, d_top64);
+        cudaMemcpy(tmp.data(), d_top64, tmp.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < tmp.size(); ++i) top64_sum[i] += tmp[i];
+    }
+
+    struct FbRow { int row; float max_l, inv_t, lo, hi, tau, top_p; double Z; int top_k; bool need_bisect; };
+    std::vector<FbRow> fb;
+    std::vector<int> got_id(kRows, -1);
+    Cand cands[kTp * coupled::kTop64K];
+    int cpu_exact_cnt = 0;
+    for (int m = 0; m < kRows; ++m) {
+        float gmax = -INFINITY, gmin = INFINITY, floor64 = -INFINITY;
+        float rmax[kTp]{}, rsum[kTp]{};
+        int nc = 0;
+        for (int r = 0; r < kTp; ++r) {
+            const float* s = top64_sum.data() + ((size_t)m * kTp + r) * coupled::kTop64Stride;
+            rmax[r] = s[0]; rsum[r] = s[1];
+            if (rmax[r] > gmax) gmax = rmax[r];
+            if (s[130] < gmin) gmin = s[130];
+            for (int j = 0; j < coupled::kTop64K; ++j) {
+                const int gid = int(s[2 + 2 * j + 1]);
+                if (gid >= 0) cands[nc++] = {s[2 + 2 * j], gid};
+            }
+            if (int(s[2 + 2 * 63 + 1]) >= 0 && s[2 + 2 * 63] > floor64) floor64 = s[2 + 2 * 63];
+        }
+        std::sort(cands, cands + nc, [](const Cand& a, const Cand& b) {
+            return (a.val > b.val) || (a.val == b.val && a.id < b.id);
+        });
+        if (temps[m] <= 0.f) { got_id[m] = cands[0].id; ++cpu_exact_cnt; continue; }
+        if (top_ps[m] >= 1.f && top_ks[m] <= 0) {
+            fb.push_back({m, gmax, h_inv_t[m], gmin, gmax, -INFINITY, 1.f, 1.0, 0, false});
+            continue;
+        }
+        const double inv_t = 1.0 / double(temps[m]);
+        double Z = 0.0;
+        for (int r = 0; r < kTp; ++r) Z += double(rsum[r]) * std::exp((double(rmax[r]) - double(gmax)) * inv_t);
+        int strict_cnt = 0;
+        while (strict_cnt < nc && cands[strict_cnt].val > floor64) ++strict_cnt;
+        int keep_n = 0;
+        bool exact_cpu = false;
+        if (top_ks[m] == 1) { keep_n = 1; exact_cpu = true; }
+        else if (top_ks[m] > 0 && top_ks[m] <= strict_cnt) {
+            if (top_ps[m] < 1.f) {
+                double Zk = 0.0;
+                for (int i = 0; i < top_ks[m]; ++i) Zk += std::exp((double(cands[i].val) - double(gmax)) * inv_t);
+                double cum = 0.0; keep_n = top_ks[m];
+                for (int i = 0; i < top_ks[m]; ++i) {
+                    cum += std::exp((double(cands[i].val) - double(gmax)) * inv_t);
+                    if (cum >= double(top_ps[m]) * Zk) { keep_n = i + 1; break; }
+                }
+            } else keep_n = top_ks[m];
+            exact_cpu = true;
+        } else if (top_ps[m] < 1.f) {
+            double cum = 0.0;
+            for (int i = 0; i < strict_cnt; ++i) {
+                cum += std::exp((double(cands[i].val) - double(gmax)) * inv_t);
+                if (cum >= double(top_ps[m]) * Z) {
+                    keep_n = (top_ks[m] > 0) ? std::min(i + 1, top_ks[m]) : (i + 1);
+                    exact_cpu = true;
+                    break;
+                }
+            }
+        }
+        if (exact_cpu) {
+            double best_z = -INFINITY; int best_id = 0x7fffffff;
+            for (int i = 0; i < keep_n; ++i) {
+                const double z = double(cands[i].val) + double(temps[m]) * coupled::noise_host(seeds[m], pos1[m], unsigned(cands[i].id));
+                if (z > best_z || (z == best_z && cands[i].id < best_id)) { best_z = z; best_id = cands[i].id; }
+            }
+            got_id[m] = best_id;
+            ++cpu_exact_cnt;
+        } else {
+            fb.push_back({m, gmax, h_inv_t[m], gmin, floor64, gmin, top_ps[m], Z, top_ks[m], true});
+        }
+    }
+
+    // Fallback bisection + k_gumbel_masked across all 4 simulated TP shards
+    if (!fb.empty()) {
+        const int n_fb = int(fb.size());
+        std::vector<int> frows(n_fb);
+        std::vector<float> fmax(n_fb), finv(n_fb), ftau(n_fb), ftemps(n_fb);
+        std::vector<uint64_t> fseeds(n_fb);
+        std::vector<unsigned> fpos(n_fb);
+        for (int fi = 0; fi < n_fb; ++fi) {
+            const int r = fb[fi].row;
+            frows[fi] = r; fmax[fi] = fb[fi].max_l; finv[fi] = fb[fi].inv_t;
+            fseeds[fi] = seeds[r]; fpos[fi] = pos1[r]; ftemps[fi] = temps[r];
+        }
+        cudaMemcpy(d_fb_rows, frows.data(), n_fb * sizeof(int), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_fb_max_l, fmax.data(), n_fb * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_fb_inv_t, finv.data(), n_fb * sizeof(float), cudaMemcpyHostToDevice);
+        for (int it = 0; it < 24; ++it) {
+            for (int fi = 0; fi < n_fb; ++fi)
+                ftau[fi] = fb[fi].need_bisect ? 0.5f * (fb[fi].lo + fb[fi].hi) : -INFINITY;
+            cudaMemcpy(d_fb_tau, ftau.data(), n_fb * sizeof(float), cudaMemcpyHostToDevice);
+            std::vector<float> csum(n_fb * 4, 0.f), ctmp(n_fb * 4, 0.f);
+            for (int rk = 0; rk < kTp; ++rk) {
+                cudaMemcpy(d_logits, h_all.data() + (size_t)rk * kRows * kShard,
+                           (size_t)kRows * kShard * sizeof(float), cudaMemcpyHostToDevice);
+                coupled::k_count_mass_above_tau<<<n_fb, 256>>>(
+                    d_logits, kShard, kValid, d_fb_rows, d_fb_max_l, d_fb_inv_t, d_fb_tau, d_fb_cnt);
+                cudaMemcpy(ctmp.data(), d_fb_cnt, n_fb * 4 * sizeof(float), cudaMemcpyDeviceToHost);
+                for (int i = 0; i < n_fb * 4; ++i) csum[i] += ctmp[i];
+            }
+            for (int fi = 0; fi < n_fb; ++fi) {
+                if (!fb[fi].need_bisect) continue;
+                const double cnt_ge = double(csum[fi * 4 + 0]) + double(csum[fi * 4 + 2]);
+                const double mass_ge = double(csum[fi * 4 + 1]) + double(csum[fi * 4 + 3]);
+                const bool ok_k = (fb[fi].top_k > 0) && (cnt_ge >= double(fb[fi].top_k));
+                const bool ok_p = (fb[fi].top_p < 1.f) && (mass_ge >= double(fb[fi].top_p) * fb[fi].Z);
+                if (ok_k || ok_p) fb[fi].lo = ftau[fi];
+                else fb[fi].hi = ftau[fi];
+            }
+        }
+        for (int fi = 0; fi < n_fb; ++fi) ftau[fi] = fb[fi].need_bisect ? fb[fi].lo : fb[fi].tau;
+        cudaMemcpy(d_fb_tau, ftau.data(), n_fb * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_fb_seeds, fseeds.data(), n_fb * sizeof(uint64_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_fb_pos, fpos.data(), n_fb * sizeof(unsigned), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_fb_temps, ftemps.data(), n_fb * sizeof(float), cudaMemcpyHostToDevice);
+        std::vector<float> bsum((size_t)n_fb * 5 * kTp, 0.f), btmp(bsum.size(), 0.f);
+        for (int rk = 0; rk < kTp; ++rk) {
+            cudaMemcpy(d_logits, h_all.data() + (size_t)rk * kRows * kShard,
+                       (size_t)kRows * kShard * sizeof(float), cudaMemcpyHostToDevice);
+            coupled::k_gumbel_masked<<<dim3(coupled::panels, n_fb), 256>>>(
+                d_logits, kShard, kValid, rk * kShard,
+                d_fb_rows, d_fb_seeds, d_fb_pos, d_fb_temps, d_fb_tau, d_draws);
+            coupled::wire<<<n_fb, 256>>>(d_draws, d_ballot, rk, kTp);
+            cudaMemcpy(btmp.data(), d_ballot, btmp.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < btmp.size(); ++i) bsum[i] += btmp[i];
+        }
+        cudaMemcpy(d_ballot, bsum.data(), bsum.size() * sizeof(float), cudaMemcpyHostToDevice);
+        coupled::finish<<<n_fb, 1>>>(d_ballot, kTp, d_fb_top1);
+        std::vector<Top1Pair> fb_out(n_fb);
+        cudaMemcpy(fb_out.data(), d_fb_top1, n_fb * sizeof(Top1Pair), cudaMemcpyDeviceToHost);
+        for (int fi = 0; fi < n_fb; ++fi) got_id[fb[fi].row] = fb_out[fi].token_id;
+    }
+
+    int diffs = 0;
+    for (int m = 0; m < kRows; ++m) {
+        if (got_id[m] != ref_id[m]) {
+            fprintf(stderr, "FAIL TP4 top_p/top_k row %d (T=%.1f top_p=%.2f top_k=%d): got=%d ref=%d\n",
+                    m, temps[m], top_ps[m], top_ks[m], got_id[m], ref_id[m]);
+            ++diffs;
+        }
+    }
+    cudaFree(d_logits); cudaFree(d_inv_t); cudaFree(d_top64);
+    cudaFree(d_fb_rows); cudaFree(d_fb_max_l); cudaFree(d_fb_inv_t); cudaFree(d_fb_tau);
+    cudaFree(d_fb_cnt); cudaFree(d_fb_seeds); cudaFree(d_fb_pos); cudaFree(d_fb_temps);
+    cudaFree(d_draws); cudaFree(d_ballot); cudaFree(d_fb_top1);
+    if (diffs == 0) {
+        printf("[PASS] TP4 exact top_p/top_k (129,280 vocab): %d/10 bit-exact vs FP64 CPU ref (fast_cpu=%d, gpu_fb=%zu)\n",
+               kRows, cpu_exact_cnt, fb.size());
+    }
+    return diffs;
+}
+
 int main() {
     int err = 0;
     err += test_gumbel_batch_parity();
     err += test_scheduler_prefix_and_lru();
     err += test_noise_f32_hi_certificate();
     err += test_w60_head_gumbel_exact();
-    if (err == 0) printf("ALL WAVE 62 UNIT TESTS PASSED (4/4)\n");
+    err += test_noise_host_vs_device();
+    err += test_top_p_top_k_tp4_exact();
+    if (err == 0) printf("ALL WAVE 62+63 UNIT TESTS PASSED (6/6)\n");
     return err ? 1 : 0;
 }

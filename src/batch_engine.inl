@@ -13,6 +13,8 @@ void batch_bind_bank(int bank) {
     std::swap(anchor_token, c.anchor);
     std::swap(live_length, c.live_length);
     temperature = c.temperature;
+    top_p_ = c.top_p;
+    top_k_ = c.top_k;
     seed = c.seed;
     nsa_state.select_slot(bank);
     engram.select_slot(bank);
@@ -43,7 +45,10 @@ bool batch_run_prefill_chunk(int bank, const batch::Request& req,
         begin.flags = prefix_source | batch::kCmdFlagBatchBegin;
         std::memcpy(begin.tokens, &req.cfg.seed, sizeof(req.cfg.seed));
         std::memcpy(begin.tokens + 2, &req.cfg.temperature, sizeof(req.cfg.temperature));
+        const float tp_send = (req.cfg.top_p > 0.0f && req.cfg.top_p <= 1.0f) ? req.cfg.top_p : 1.0f;
+        std::memcpy(begin.tokens + 3, &tp_send, sizeof(tp_send));
         begin.tokens[4] = bank;
+        begin.tokens[5] = std::max(0, req.cfg.top_k);
         begin.tokens[8] = req.cfg.starts_in_think ? 1 : 0;
         begin.tokens[9] = req.cfg.max_think_tokens;
         begin.tokens[10] = 1;
@@ -586,10 +591,30 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     }
     anchors.assign(nslots, -1);
     bool any_noisy_packed = false;
+    bool any_filtered_packed = false;
     for (int s = 0; s < nslots; ++s) {
-        if (cmd.slots[s].temperature > 0.0f) { any_noisy_packed = true; break; }
+        if (cmd.slots[s].temperature > 0.0f) any_noisy_packed = true;
+        if (is_filtered_sampling(cmd.slots[s].temperature, cmd.slots[s].top_p, cmd.slots[s].top_k))
+            any_filtered_packed = true;
     }
-    if (any_noisy_packed) {
+    if (any_filtered_packed) {
+        uint64_t p_seeds[batch::kMaxBatch];
+        uint32_t p_pos1[batch::kMaxBatch];
+        float    p_temps[batch::kMaxBatch];
+        float    p_top_ps[batch::kMaxBatch];
+        int      p_top_ks[batch::kMaxBatch];
+        for (int s = 0; s < nslots; ++s) {
+            p_seeds[s]  = cmd.slots[s].seed;
+            p_pos1[s]   = uint32_t(L[s]); // (L[s] - 1) + 1
+            p_temps[s]  = cmd.slots[s].temperature;
+            p_top_ps[s] = (cmd.slots[s].top_p > 0.0f && cmd.slots[s].top_p <= 1.0f) ? cmd.slots[s].top_p : 1.0f;
+            p_top_ks[s] = std::max(0, cmd.slots[s].top_k);
+        }
+        if (!cuda_ok(sample_head_filtered(nslots, p_seeds, p_pos1, p_temps, p_top_ps, p_top_ks),
+                     "packed anchor filtered sample"))
+            return false;
+        for (int s = 0; s < nslots; ++s) anchors[s] = h_global_top1[s].token_id;
+    } else if (any_noisy_packed) {
         std::vector<DeviceStepState> steps_host;
         steps_host.resize(size_t(batch_max_));
         std::vector<int32_t> row_slot(size_t(nslots), 0);
@@ -718,6 +743,8 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         bc.output_count = 0;
         bc.active = true;
         bc.temperature = cmd.slots[s].temperature;
+        bc.top_p = (cmd.slots[s].top_p > 0.0f && cmd.slots[s].top_p <= 1.0f) ? cmd.slots[s].top_p : 1.0f;
+        bc.top_k = std::max(0, cmd.slots[s].top_k);
         bc.seed = cmd.slots[s].seed;
         bc.prompt_len = L[s];
         bc.starts_in_think = (cmd.slots[s].flags & batch::kPlanFlagStartsInThink) != 0;
@@ -858,6 +885,8 @@ GenerationParams batch_make_gp(const batch::Request& req, bool prefix_cache) con
     GenerationParams gp;
     gp.max_tokens = req.cfg.max_tokens;
     gp.temperature = req.cfg.temperature;
+    gp.top_p = req.cfg.top_p;
+    gp.top_k = req.cfg.top_k;
     gp.seed = req.cfg.seed;
     gp.fork_depth = req.cfg.fork_depth;
     gp.verify_cut = req.cfg.verify_cut;
@@ -1079,6 +1108,8 @@ bool batch_warm_restore_local(const batch::BatchSlotPlan& p, int32_t* out_anchor
     host_seq = batch_warm_tokens_[bank];
     live_length = 0;
     temperature = p.temperature;
+    top_p_ = (p.top_p > 0.0f && p.top_p <= 1.0f) ? p.top_p : 1.0f;
+    top_k_ = std::max(0, p.top_k);
     seed = p.seed;
     anchor_token = -1;
     if (dspark16_active_) {
@@ -1092,6 +1123,8 @@ bool batch_warm_restore_local(const batch::BatchSlotPlan& p, int32_t* out_anchor
     if (!evaluate_anchor(p.pos)) return false;
     auto& bc = batch_ctx_[size_t(bank)];
     bc.temperature = p.temperature;
+    bc.top_p = top_p_;
+    bc.top_k = top_k_;
     bc.seed = p.seed;
     bc.host_seq = batch_warm_tokens_[bank];
     batch_sam_reset_bank(bank);
@@ -1125,6 +1158,8 @@ void batch_run_warm_replay(const batch::RequestPtr& req, int bank, int64_t /*t_m
     wcmd.slots[0].bank = bank;
     wcmd.slots[0].pos = P;
     wcmd.slots[0].temperature = req->cfg.temperature;
+    wcmd.slots[0].top_p = req->cfg.top_p;
+    wcmd.slots[0].top_k = req->cfg.top_k;
     wcmd.slots[0].seed = req->cfg.seed;
     wcmd.slots[0].flags = req->cfg.starts_in_think ? batch::kPlanFlagStartsInThink : 0;
     wcmd.slots[0].reserved = (req->cfg.chat_top_logprobs >= 0)
@@ -1180,6 +1215,8 @@ void batch_run_warm_replay(const batch::RequestPtr& req, int bank, int64_t /*t_m
     gp.anchor_already_emitted = true;
     auto& bc = batch_ctx_[size_t(bank)];
     bc.temperature = req->cfg.temperature;
+    bc.top_p = req->cfg.top_p;
+    bc.top_k = req->cfg.top_k;
     bc.seed = req->cfg.seed;
     bc.host_seq = batch_warm_tokens_[bank];
     bc.pos = P;
@@ -1324,6 +1361,8 @@ bool batch_run_single_stream_round(int bank, batch::BatchScheduler& sched,
     c.request = s.req;
     c.req_id = req.id;
     c.temperature = req.cfg.temperature;
+    c.top_p = req.cfg.top_p;
+    c.top_k = req.cfg.top_k;
     c.seed = req.cfg.seed;
     c.pos = s.pos;
     c.anchor = s.anchor;
@@ -1351,6 +1390,8 @@ bool batch_run_single_stream_round(int bank, batch::BatchScheduler& sched,
     GenerationParams gp;
     gp.max_tokens = budget;
     gp.temperature = req.cfg.temperature;
+    gp.top_p = req.cfg.top_p;
+    gp.top_k = req.cfg.top_k;
     gp.seed = req.cfg.seed;
     gp.fork_depth = req.cfg.fork_depth;
     gp.verify_cut = req.cfg.verify_cut;
@@ -1788,6 +1829,8 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         int flags = 0;
         int max_think_tokens = 0;
         float temperature = 0.0f;
+        float top_p = 1.0f;
+        int   top_k = 0;
         batch::SlotTreeMeta tree; // Wave 50: optional heterogeneous tree topology
         // request-side (rank0)
         batch::RequestPtr req;
@@ -1809,6 +1852,8 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         a.flags = p.flags;
         a.max_think_tokens = p.reserved;
         a.temperature = p.temperature;
+        a.top_p = (p.top_p > 0.0f && p.top_p <= 1.0f) ? p.top_p : 1.0f;
+        a.top_k = std::max(0, p.top_k);
         if (p.tree_n_nodes == uint8_t(p.rows) && p.rows >= 1 && p.rows <= batch::kMaxRowsPerSlot) {
             a.tree.n_nodes = p.tree_n_nodes;
             for (int r = 0; r < batch::kMaxRowsPerSlot; ++r) {
@@ -1957,10 +2002,12 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
     }();
     bool any_long_ctx = false;
     bool any_noisy = false;
+    bool any_filtered = false;
     for (const auto& a : act) {
         const int max_slot_pos = a.pos + a.rows - 1;
         if (((max_slot_pos + 1) / 1) > INDEX_TOPK) any_long_ctx = true;
         if (a.temperature > 0.0f) any_noisy = true;
+        if (is_filtered_sampling(a.temperature, a.top_p, a.top_k)) any_filtered = true;
     }
     const batch::BatchDecodePlan plan_view = batch::plan_from_decode_cmd(cmd);
     uint64_t sig = 0;
@@ -1972,11 +2019,12 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         mix(uint64_t(total_rows));
         mix(uint64_t(any_long_ctx ? 1 : 0));
         mix(uint64_t(identical_streams ? 1 : 0));
-        mix(uint64_t(any_noisy ? 1 : 0));
+        mix(uint64_t(any_filtered ? 2 : (any_noisy ? 1 : 0)));
     } else {
         sig = batch::layout_signature(plan_view);
         if (identical_streams) sig ^= 0x9e3779b97f4a7c15ull;
         if (any_noisy) sig ^= 0x517cc1b727220a95ull;
+        if (any_filtered) sig ^= 0x6a09e667f3bcc908ull;
     }
 
     // Capture/replay the packed body keyed by stable (banks, rows, offsets).
@@ -2228,6 +2276,17 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
             e = cudaEventRecord(sov.ev_done, ss);
             if (e != cudaSuccess) return e;
         }
+        if (any_filtered) {
+            if (wp) w45_mark_layer(); // head top1 end (deferred outside graph)
+            if (do_seed_ov) {
+                e = cudaStreamWaitEvent(stream, sov.ev_done, 0);
+            }
+            if (wp) {
+                w45_mark_layer(); // head allmax end
+                w45p.body_active = false;
+            }
+            return e;
+        }
         if (any_noisy) {
             e = sample_head_batch(total_rows);
             if (wp) w45_mark_layer(); // head top1 end
@@ -2377,12 +2436,35 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         }
     } else if (!cuda_ok(cudaGraphLaunch(ge->exec, stream), "batch graph launch")) return false;
     Top1Pair* h_top1 = h_global_top1;
-    if (!cuda_ok(cudaMemcpyAsync(h_top1, d_global_top1,
-                                 (size_t)total_rows * sizeof(Top1Pair),
-                                 cudaMemcpyDeviceToHost, stream),
-                 "batch top1 D2H")) return false;
-    const cudaError_t sync_err = cudaStreamSynchronize(stream);
-    if (!comm.check_health() || !cuda_ok(sync_err, "batch verify sync")) return false;
+    if (any_filtered) {
+        uint64_t b_seeds[MAX_VERIFY_ROWS];
+        uint32_t b_pos1[MAX_VERIFY_ROWS];
+        float    b_temps[MAX_VERIFY_ROWS];
+        float    b_top_ps[MAX_VERIFY_ROWS];
+        int      b_top_ks[MAX_VERIFY_ROWS];
+        for (const auto& a : act) {
+            const DeviceStepState& hs = steps_host[size_t(a.bank)];
+            for (int r = 0; r < a.rows; ++r) {
+                const int m = a.row_offset + r;
+                b_seeds[m]  = a.seed;
+                b_pos1[m]   = uint32_t(hs.positions[r] + 1);
+                b_temps[m]  = a.temperature;
+                b_top_ps[m] = a.top_p;
+                b_top_ks[m] = a.top_k;
+            }
+        }
+        if (!cuda_ok(sample_head_filtered(total_rows, b_seeds, b_pos1, b_temps, b_top_ps, b_top_ks),
+                     "batch verify filtered sample"))
+            return false;
+        if (!comm.check_health()) return false;
+    } else {
+        if (!cuda_ok(cudaMemcpyAsync(h_top1, d_global_top1,
+                                     (size_t)total_rows * sizeof(Top1Pair),
+                                     cudaMemcpyDeviceToHost, stream),
+                     "batch top1 D2H")) return false;
+        const cudaError_t sync_err = cudaStreamSynchronize(stream);
+        if (!comm.check_health() || !cuda_ok(sync_err, "batch verify sync")) return false;
+    }
     const double t_bf_graph = btime ? now_ms() : 0.0;
     if (do_lprof && w45p.enabled) w45_prof_report(n_act, total_rows);
 
@@ -2794,6 +2876,8 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                 c = BatchBankCtx{};
                 c.request = req;
                 c.temperature = req->cfg.temperature;
+                c.top_p = req->cfg.top_p;
+                c.top_k = req->cfg.top_k;
                 c.seed = req->cfg.seed;
                 c.req_id = req->id;
                 c.prompt_len = int(req->prompt_ids.size());
@@ -2813,6 +2897,8 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                 sp.rows = int(req->prompt_ids.size());
                 sp.seed = req->cfg.seed;
                 sp.temperature = req->cfg.temperature;
+                sp.top_p = req->cfg.top_p;
+                sp.top_k = req->cfg.top_k;
                 sp.flags = (req->cfg.prefix_cache ? batch::kPlanFlagPrefixCache : 0) |
                            (req->cfg.starts_in_think ? batch::kPlanFlagStartsInThink : 0);
                 sp.reserved = req->cfg.max_think_tokens;
@@ -3023,6 +3109,38 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                 const char* e = std::getenv("DSV41_WF_FORK_GAP_MAX");
                 return (e && *e) ? float(std::atof(e)) : 0.80f;
             }();
+            static const float wf_alpha_t1 = [] {
+                const char* e = std::getenv("DSV41_WF_ALPHA_T1");
+                return (e && *e) ? float(std::atof(e)) : -1e9f;
+            }();
+            static const float wf_beta_t1 = [] {
+                const char* e = std::getenv("DSV41_WF_BETA_T1");
+                return (e && *e) ? float(std::atof(e)) : -1e9f;
+            }();
+            static const float wf_fork_cost_t1 = [] {
+                const char* e = std::getenv("DSV41_WF_FORK_COST_T1");
+                return (e && *e) ? float(std::atof(e)) : -1.0f;
+            }();
+            static const float wf_fork_gap_max_t1 = [] {
+                const char* e = std::getenv("DSV41_WF_FORK_GAP_MAX_T1");
+                return (e && *e) ? float(std::atof(e)) : -1.0f;
+            }();
+            static const float wf_adapt_lo_b8_t1 = [] {
+                const char* e = std::getenv("DSV41_WF_ADAPT_LO_B8_T1");
+                return (e && *e) ? float(std::atof(e)) : -1.0f;
+            }();
+            static const float wf_adapt_hi_b8_t1 = [] {
+                const char* e = std::getenv("DSV41_WF_ADAPT_HI_B8_T1");
+                return (e && *e) ? float(std::atof(e)) : -1.0f;
+            }();
+            static const float wf_adapt_lo_b4_t1 = [] {
+                const char* e = std::getenv("DSV41_WF_ADAPT_LO_B4_T1");
+                return (e && *e) ? float(std::atof(e)) : -1.0f;
+            }();
+            static const float wf_adapt_hi_b4_t1 = [] {
+                const char* e = std::getenv("DSV41_WF_ADAPT_HI_B4_T1");
+                return (e && *e) ? float(std::atof(e)) : -1.0f;
+            }();
             const double tr0 = need_clock ? now_ms() : 0.0;
             int n_elig = 0;
             for (int i = 0; i < plan.n_slots; ++i) {
@@ -3172,6 +3290,8 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                     float g_mtp[batch::kMaxDraftPerSlot + 4] = {};
                     int32_t t2_mtp[batch::kMaxDraftPerSlot + 4] = {};
                     int L_mtp = 0;
+                    const float slot_a = (sp.temperature > 0.f && wf_alpha_t1 > -1e8f) ? wf_alpha_t1 : wf_alpha;
+                    const float slot_b = (sp.temperature > 0.f && wf_beta_t1 > -1e8f) ? wf_beta_t1 : wf_beta;
                     if (dspark_ok && w.max_v > 0) {
                         const int lim = std::min(rows_mtp, w.max_v);
                         for (int j = 0; j < lim; ++j) {
@@ -3182,7 +3302,7 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                                 ? batch_draft_gap_buf_[size_t(i)][size_t(j)] : 0.f;
                             const int32_t t2 = (i < int(top2_buf.size()))
                                 ? top2_buf[size_t(i)][size_t(j)] : -1;
-                            const float sig = 1.f / (1.f + std::exp(-(wf_alpha * gap + wf_beta)));
+                            const float sig = 1.f / (1.f + std::exp(-(slot_a * gap + slot_b)));
                             const float pj = sig * std::pow(wf_decay, float(j));
                             mtp[L_mtp] = t;
                             p_mtp[L_mtp] = pj;
@@ -3334,6 +3454,10 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                         wf_trace_p0.push_back(L_mtp > 0 ? p_mtp[0] : 0.f);
                     }
                 }
+                bool any_noisy_round = false;
+                for (int i = 0; i < B; ++i) {
+                    if (plan.slots[size_t(i)].temperature > 0.f) { any_noisy_round = true; break; }
+                }
                 const int idx = std::max(0, std::min(B - 2, 6));
                 int M_budget = (B >= 2) ? wf_budget[size_t(idx)] : wf_budget[0];
                 if (B >= 5) M_budget = std::min(M_budget, wf_max_m_b8);
@@ -3344,20 +3468,34 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                         (batch_queue_ && batch_queue_->has_pending());
                     const bool b4_steady = (B == 4) && !prefill_busy;
                     const auto& st = wf_adapt_st[size_t(std::clamp(B, 1, batch::kMaxBatch))];
+                    float lo_cap = b4_steady ? 0.06f : 0.08f;
+                    float hi_cap = b4_steady ? 0.12f : ((B <= 4) ? 0.14f : 0.24f);
+                    if (any_noisy_round) {
+                        if (B >= 5) {
+                            if (wf_adapt_lo_b8_t1 > 0.f) lo_cap = wf_adapt_lo_b8_t1;
+                            if (wf_adapt_hi_b8_t1 > 0.f) hi_cap = wf_adapt_hi_b8_t1;
+                        } else {
+                            if (wf_adapt_lo_b4_t1 > 0.f) lo_cap = wf_adapt_lo_b4_t1;
+                            if (wf_adapt_hi_b4_t1 > 0.f) hi_cap = wf_adapt_hi_b4_t1;
+                        }
+                        if (hi_cap < lo_cap) hi_cap = lo_cap;
+                    }
                     if (st.n >= 3 && st.t_ema > 5.0) {
                         // Marginal tok/s early-out: add a row iff p_surv > (acc/T) * dT_row.
                         // Keep staggered prefill admission lean (0.08..0.14); only allow deeper
                         // B==4 steady-state decode (0.06..0.12) when zero prefills are active/pending.
                         const float be = float((st.acc_ema / st.t_ema) * st.slope_ms);
-                        const float lo_cap = b4_steady ? 0.06f : 0.08f;
-                        const float hi_cap = b4_steady ? 0.12f : ((B <= 4) ? 0.14f : 0.24f);
                         wf_min_p_live = std::clamp(be, lo_cap, hi_cap);
                     } else {
-                        wf_min_p_live = b4_steady ? std::min(wf_min_p, 0.10f) : std::min(wf_min_p, 0.14f);
+                        wf_min_p_live = std::clamp(wf_min_p, lo_cap, hi_cap);
                     }
                 }
                 M_budget = std::max(B, std::min(M_budget, scfg.max_packed_rows));
                 if (trees_on) {
+                    const float eff_fork_cost = (any_noisy_round && wf_fork_cost_t1 > 0.f)
+                        ? wf_fork_cost_t1 : wf_fork_cost;
+                    const float eff_fork_gap_max = (any_noisy_round && wf_fork_gap_max_t1 > 0.f)
+                        ? wf_fork_gap_max_t1 : wf_fork_gap_max;
                     std::vector<batch::WfTreeSlotInput> tin(static_cast<size_t>(B));
                     for (int i = 0; i < B; ++i) {
                         const auto& w = wf[size_t(i)];
@@ -3379,7 +3517,7 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                     }
                     std::vector<batch::WfTreeSlotOutput> tout;
                     const int tot_rows = batch::build_waterfill_tree_plan(
-                        tin, M_budget, wf_min_p_live, true, wf_fork_cost, wf_fork_gap_max,
+                        tin, M_budget, wf_min_p_live, true, eff_fork_cost, eff_fork_gap_max,
                         VOCAB_SIZE, tout);
                     int off = 0;
                     for (int i = 0; i < B; ++i) {

@@ -927,9 +927,18 @@ inline int w56_moe_m8_mode() {
     return v;
 }
 
+inline bool w63_cold_dynq_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W63_COLD_DYNQ");
+        return !(v && *v && std::atoi(v) == 0);
+    }();
+    return on;
+}
+
 inline cudaError_t launch_v2_decode_moe_gate_up(Params p, cudaStream_t stream = nullptr, bool limit4 = false) {
     if (p.m < 1 || p.m > MaxM) return cudaErrorInvalidValue;
-    if (w58_moe_m511_enabled() && p.m >= 5 && p.m <= 12 && limit4 && !decode_moe_pdl_enabled()) {
+    if (w58_moe_m511_enabled() && p.m >= 5 && (p.m <= 12 || w63_cold_dynq_enabled()) &&
+        limit4 && !decode_moe_pdl_enabled()) {
         if (p.pf_dist <= 0) {
             const int pf_ov = decode_moe_pf_env();
             p.pf_dist = pf_ov >= 0 ? pf_ov : 2;

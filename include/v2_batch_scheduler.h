@@ -141,6 +141,8 @@ struct SamplingConfig {
     bool     ignore_eos = false;
     int      eos_token_id = 1;
     float    temperature = 0.0f;
+    float    top_p = 1.0f;
+    int      top_k = 0;
     uint64_t seed = 0;
     int      min_draft = 1;
     int      max_draft = 12;
@@ -537,12 +539,13 @@ struct alignas(32) BatchSlotPlan {
     int32_t reserved = 0;
     uint64_t seed = 0;
     float    temperature = 0.0f;
-    float    reserved_f = 0.0f;
+    float    top_p = 1.0f; // 0.0f or >= 1.0f means unrestricted (1.0f)
     // Packed SlotTreeMeta replacing int32_t reserved2[8] (exact 32 bytes!).
     uint8_t tree_n_nodes = 0;                  // 0 = linear chain, == rows = tree
     int8_t  tree_parent[kMaxRowsPerSlot] = {}; // -1 for root (0), else 0 <= p < r
     int8_t  tree_depth[kMaxRowsPerSlot]  = {}; // 0 for root
-    uint8_t tree_pad[5] = {};
+    uint8_t tree_pad[1] = {};
+    int32_t top_k = 0;                         // 0 = unrestricted
 };
 static_assert(sizeof(BatchSlotPlan) == 160, "BatchSlotPlan wire size must stay 160 bytes");
 
@@ -765,6 +768,8 @@ struct SlotDecodePlan {
     int32_t draft_tokens[kMaxDraftPerSlot] = {};
     uint64_t seed = 0;
     float temperature = 0.0f;
+    float top_p = 1.0f;
+    int top_k = 0;
     int min_draft = 1;
     int max_draft = 12;
     int fork_depth = 0;
@@ -969,6 +974,8 @@ inline BatchSlotPlan make_slot_plan(const SlotDecodePlan& sp) {
     p.reserved = sp.max_think_tokens;
     p.seed = sp.seed;
     p.temperature = sp.temperature;
+    p.top_p = sp.top_p;
+    p.top_k = sp.top_k;
     p.tree_n_nodes = sp.tree.n_nodes;
     if (sp.tree.n_nodes > 0 && sp.tree.n_nodes <= kMaxRowsPerSlot) {
         for (int r = 0; r < kMaxRowsPerSlot; ++r) {
@@ -1034,6 +1041,8 @@ inline BatchDecodePlan plan_from_decode_cmd(const BatchStepCmd& cmd) {
         for (int j = 0; j < kMaxDraftPerSlot; ++j) sp.draft_tokens[j] = p.draft_tokens[j];
         sp.seed = p.seed;
         sp.temperature = p.temperature;
+        sp.top_p = (p.top_p > 0.0f && p.top_p <= 1.0f) ? p.top_p : 1.0f;
+        sp.top_k = std::max(0, p.top_k);
         sp.min_draft = p.min_draft;
         sp.max_draft = p.max_draft;
         sp.fork_depth = p.fork_depth;
@@ -1464,6 +1473,8 @@ public:
             const SamplingConfig& c = s.req->cfg;
             sp.seed = c.seed;
             sp.temperature = c.temperature;
+            sp.top_p = c.top_p;
+            sp.top_k = c.top_k;
             sp.min_draft = c.min_draft;
             sp.max_draft = c.max_draft;
             sp.fork_depth = 0; // batch mode uses the linear primary Markov path

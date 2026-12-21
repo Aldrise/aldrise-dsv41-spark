@@ -563,12 +563,360 @@ struct AldriseDsv41Engine::Impl {
     // pointers captured at build time. Key every exec array by active bank so
     // a B=1 decode on Bank 1..7 never launches a Bank-0 graph.
     cudaGraphExec_t noisy_graph[batch::kMaxBatch][MAX_VERIFY_ROWS+1]{};
+    cudaGraphExec_t no_head_graph[batch::kMaxBatch][MAX_VERIFY_ROWS+1]{};
     cudaGraphExec_t prefix_graph[batch::kMaxBatch][17]{};
     cudaGraphExec_t suffix_graph[batch::kMaxBatch][2][17]{};
     float temperature=0;
+    float top_p_=1.0f;
+    int   top_k_=0;
     uint64_t seed=0;
     coupled::Pick* draws=nullptr;
     float* ballot=nullptr;
+    // Wave 63: lazy scratch buffers for exact TP4 top_p / top_k sampling (0 bytes when unused).
+    float*    d_top64_buf_ = nullptr;
+    float*    h_top64_buf_ = nullptr;
+    float*    d_row_inv_t_ = nullptr;
+    int*      d_fb_rows_   = nullptr;
+    float*    d_fb_max_l_  = nullptr;
+    float*    d_fb_inv_t_  = nullptr;
+    float*    d_fb_tau_    = nullptr;
+    float*    d_fb_cnt_    = nullptr;
+    uint64_t* d_fb_seeds_  = nullptr;
+    unsigned* d_fb_pos_    = nullptr;
+    float*    d_fb_temps_  = nullptr;
+    Top1Pair* d_fb_top1_   = nullptr;
+    int       top64_cap_   = 0;
+
+    bool is_filtered_sampling(float t, float tp, int tk) const {
+        return t > 0.0f && ((tp > 0.0f && tp < 1.0f) || tk > 0);
+    }
+
+    cudaError_t ensure_top64_scratch(int rows) {
+        if (top64_cap_ >= rows && d_top64_buf_ && h_top64_buf_) return cudaSuccess;
+        const int cap = std::max(rows, MAX_VERIFY_ROWS);
+        auto free_all = [&]() {
+            if (d_top64_buf_) { cudaFree(d_top64_buf_); d_top64_buf_ = nullptr; }
+            if (h_top64_buf_) { cudaFreeHost(h_top64_buf_); h_top64_buf_ = nullptr; }
+            if (d_row_inv_t_) { cudaFree(d_row_inv_t_); d_row_inv_t_ = nullptr; }
+            if (d_fb_rows_)   { cudaFree(d_fb_rows_);   d_fb_rows_   = nullptr; }
+            if (d_fb_max_l_)  { cudaFree(d_fb_max_l_);  d_fb_max_l_  = nullptr; }
+            if (d_fb_inv_t_)  { cudaFree(d_fb_inv_t_);  d_fb_inv_t_  = nullptr; }
+            if (d_fb_tau_)    { cudaFree(d_fb_tau_);    d_fb_tau_    = nullptr; }
+            if (d_fb_cnt_)    { cudaFree(d_fb_cnt_);    d_fb_cnt_    = nullptr; }
+            if (d_fb_seeds_)  { cudaFree(d_fb_seeds_);  d_fb_seeds_  = nullptr; }
+            if (d_fb_pos_)    { cudaFree(d_fb_pos_);    d_fb_pos_    = nullptr; }
+            if (d_fb_temps_)  { cudaFree(d_fb_temps_);  d_fb_temps_  = nullptr; }
+            if (d_fb_top1_)   { cudaFree(d_fb_top1_);   d_fb_top1_   = nullptr; }
+            top64_cap_ = 0;
+        };
+        free_all();
+        const size_t t64_bytes = (size_t)cap * (size_t)cfg.tp_size * coupled::kTop64Stride * sizeof(float);
+        cudaError_t e = cudaMalloc(&d_top64_buf_, t64_bytes);
+        if (e == cudaSuccess) e = cudaHostAlloc(&h_top64_buf_, t64_bytes, cudaHostAllocDefault);
+        if (e == cudaSuccess) e = cudaMalloc(&d_row_inv_t_, (size_t)cap * sizeof(float));
+        if (e == cudaSuccess) e = cudaMalloc(&d_fb_rows_,   (size_t)cap * sizeof(int));
+        if (e == cudaSuccess) e = cudaMalloc(&d_fb_max_l_,  (size_t)cap * sizeof(float));
+        if (e == cudaSuccess) e = cudaMalloc(&d_fb_inv_t_,  (size_t)cap * sizeof(float));
+        if (e == cudaSuccess) e = cudaMalloc(&d_fb_tau_,    (size_t)cap * sizeof(float));
+        if (e == cudaSuccess) e = cudaMalloc(&d_fb_cnt_,    (size_t)cap * 4 * sizeof(float));
+        if (e == cudaSuccess) e = cudaMalloc(&d_fb_seeds_,  (size_t)cap * sizeof(uint64_t));
+        if (e == cudaSuccess) e = cudaMalloc(&d_fb_pos_,    (size_t)cap * sizeof(unsigned));
+        if (e == cudaSuccess) e = cudaMalloc(&d_fb_temps_,  (size_t)cap * sizeof(float));
+        if (e == cudaSuccess) e = cudaMalloc(&d_fb_top1_,   (size_t)cap * sizeof(Top1Pair));
+        if (e != cudaSuccess) { free_all(); return e; }
+        top64_cap_ = cap;
+        return cudaSuccess;
+    }
+
+    // Exact TP4 Top-K / Top-P Coupled Gumbel-Max sampling directly into h_global_top1[0..count-1].
+    // All TP ranks receive identical allreduced buffers and produce bitwise-identical picks.
+    cudaError_t sample_head_filtered(int count,
+                                     const uint64_t* seeds,
+                                     const uint32_t* pos_plus1,
+                                     const float* temps,
+                                     const float* top_ps,
+                                     const int* top_ks) {
+        if (!weights.lm_head_bf16_tp) return cudaErrorNotSupported;
+        if (count <= 0 || count > MAX_VERIFY_ROWS) return cudaErrorInvalidValue;
+        cudaError_t e = ensure_top64_scratch(count);
+        if (e != cudaSuccess) return e;
+        const int vocab = tp_vocab_shard(cfg.tp_size);
+        const int tp = cfg.tp_size;
+
+        for (int i = 0; i < count; i += 16) {
+            e = head_gemm_bf16_f32(final_normed + (size_t)i * HIDDEN_DIM, weights.lm_head_bf16_tp,
+                                   vocab, logits_scratch + (size_t)i * vocab,
+                                   std::min(count - i, 16), stream);
+            if (e != cudaSuccess) return e;
+        }
+        float h_inv_t[MAX_VERIFY_ROWS];
+        for (int m = 0; m < count; ++m) {
+            h_inv_t[m] = (temps[m] > 0.0f) ? (1.0f / temps[m]) : 0.0f;
+        }
+        e = cudaMemcpyAsync(d_row_inv_t_, h_inv_t, (size_t)count * sizeof(float),
+                            cudaMemcpyHostToDevice, stream);
+        if (e != cudaSuccess) return e;
+        coupled::k_top64_stats<<<count, 256, 0, stream>>>(
+            logits_scratch, vocab, valid_rows_shard, vocab_offset,
+            d_row_inv_t_, cfg.tp_rank, tp, d_top64_buf_);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+
+        const int nf = count * tp * coupled::kTop64Stride;
+        auto do_allreduce = [&](float* buf, int nfloats) -> cudaError_t {
+            if (v2_enabled && v2.ring && !(nfloats & 3)) {
+                try {
+                    v2.ring->allreduce_f32(buf, buf, nfloats, stream);
+                    return cudaGetLastError();
+                } catch (const std::exception& ex) {
+                    fprintf(stderr, "[dsv41-v2] sample_head_filtered allreduce_f32: %s\n", ex.what());
+                    return cudaErrorUnknown;
+                }
+            }
+            return comm.allreduce_f32_inplace(buf, nfloats, stream);
+        };
+        e = do_allreduce(d_top64_buf_, nf);
+        if (e != cudaSuccess) return e;
+        e = cudaMemcpyAsync(h_top64_buf_, d_top64_buf_, (size_t)nf * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream);
+        if (e != cudaSuccess) return e;
+        e = cudaStreamSynchronize(stream);
+        if (e != cudaSuccess) return e;
+
+        struct Cand { float val; int id; };
+        struct FbRow {
+            int row = 0;
+            float max_l = 0.f;
+            float inv_t = 0.f;
+            float lo = -1e30f;
+            float hi = 0.f;
+            float tau = -INFINITY;
+            double Z = 1.0;
+            float top_p = 1.0f;
+            int top_k = 0;
+            bool need_bisect = false;
+        };
+        std::vector<FbRow> fb;
+        Cand cands[MAX_TP_WORLD * coupled::kTop64K];
+
+        for (int m = 0; m < count; ++m) {
+            float gmax = -INFINITY, gmin = INFINITY, floor64 = -INFINITY;
+            float rmax[MAX_TP_WORLD]{}, rsum[MAX_TP_WORLD]{};
+            int nc = 0;
+            for (int r = 0; r < tp; ++r) {
+                const float* s = h_top64_buf_ + ((size_t)m * tp + r) * coupled::kTop64Stride;
+                rmax[r] = s[0];
+                rsum[r] = s[1];
+                if (rmax[r] > gmax) gmax = rmax[r];
+                if (s[130] < gmin) gmin = s[130];
+                for (int j = 0; j < coupled::kTop64K; ++j) {
+                    const int gid = int(s[2 + 2 * j + 1]);
+                    if (gid >= 0) {
+                        cands[nc++] = {s[2 + 2 * j], gid};
+                    }
+                }
+                const int last_id = int(s[2 + 2 * (coupled::kTop64K - 1) + 1]);
+                if (last_id >= 0) {
+                    const float v64 = s[2 + 2 * (coupled::kTop64K - 1)];
+                    if (v64 > floor64) floor64 = v64;
+                }
+            }
+            std::sort(cands, cands + nc, [](const Cand& a, const Cand& b) {
+                return (a.val > b.val) || (a.val == b.val && a.id < b.id);
+            });
+            if (nc == 0) {
+                h_global_top1[m] = {-INFINITY, 0};
+                continue;
+            }
+            const float T = temps[m];
+            const float tp_val = (top_ps[m] > 0.0f && top_ps[m] < 1.0f) ? top_ps[m] : 1.0f;
+            const int   tk_val = (top_ks[m] > 0) ? top_ks[m] : 0;
+
+            if (T <= 0.0f) {
+                h_global_top1[m] = {cands[0].val, cands[0].id};
+                continue;
+            }
+            if (tp_val >= 1.0f && tk_val <= 0) {
+                // Unrestricted T>0 row inside a mixed batch: sample full vocab on GPU.
+                FbRow fr;
+                fr.row = m;
+                fr.max_l = gmax;
+                fr.inv_t = h_inv_t[m];
+                fr.tau = -INFINITY;
+                fr.need_bisect = false;
+                fb.push_back(fr);
+                continue;
+            }
+
+            const double inv_t = 1.0 / double(T);
+            double Z = 0.0;
+            for (int r = 0; r < tp; ++r) {
+                Z += double(rsum[r]) * std::exp((double(rmax[r]) - double(gmax)) * inv_t);
+            }
+            if (!(Z > 0.0) || !std::isfinite(Z)) Z = 1.0;
+
+            int strict_cnt = 0;
+            while (strict_cnt < nc && cands[strict_cnt].val > floor64) ++strict_cnt;
+
+            int keep_n = 0;
+            bool exact_cpu = false;
+            if (tk_val == 1) {
+                keep_n = 1;
+                exact_cpu = true;
+            } else if (tk_val > 0 && tk_val <= strict_cnt) {
+                // Exact Top-K is completely inside strict_cnt: renormalize over Top-K if top_p < 1.
+                if (tp_val < 1.0f) {
+                    double Zk = 0.0;
+                    for (int i = 0; i < tk_val; ++i)
+                        Zk += std::exp((double(cands[i].val) - double(gmax)) * inv_t);
+                    double cum = 0.0;
+                    keep_n = tk_val;
+                    for (int i = 0; i < tk_val; ++i) {
+                        cum += std::exp((double(cands[i].val) - double(gmax)) * inv_t);
+                        if (cum >= double(tp_val) * Zk) { keep_n = i + 1; break; }
+                    }
+                } else {
+                    keep_n = tk_val;
+                }
+                exact_cpu = true;
+            } else if (tp_val < 1.0f) {
+                // Check if Top-P nucleus finishes strictly above floor64.
+                double cum = 0.0;
+                for (int i = 0; i < strict_cnt; ++i) {
+                    cum += std::exp((double(cands[i].val) - double(gmax)) * inv_t);
+                    if (cum >= double(tp_val) * Z) {
+                        keep_n = (tk_val > 0) ? std::min(i + 1, tk_val) : (i + 1);
+                        exact_cpu = true;
+                        break;
+                    }
+                }
+            }
+
+            if (exact_cpu && keep_n > 0) {
+                double best_z = -INFINITY;
+                int best_id = 0x7fffffff;
+                const uint64_t sd = seeds[m];
+                const unsigned pp1 = pos_plus1[m];
+                const double td = double(T);
+                for (int i = 0; i < keep_n; ++i) {
+                    const int id = cands[i].id;
+                    const double z = double(cands[i].val) + td * coupled::noise_host(sd, pp1, unsigned(id));
+                    if (z > best_z || (z == best_z && id < best_id)) {
+                        best_z = z;
+                        best_id = id;
+                    }
+                }
+                h_global_top1[m] = {float(best_z), best_id};
+            } else {
+                FbRow fr;
+                fr.row = m;
+                fr.max_l = gmax;
+                fr.inv_t = h_inv_t[m];
+                fr.lo = gmin;
+                fr.hi = std::isfinite(floor64) ? floor64 : gmax;
+                if (fr.lo > fr.hi) fr.lo = fr.hi;
+                fr.tau = fr.lo;
+                fr.Z = Z;
+                fr.top_p = tp_val;
+                fr.top_k = tk_val;
+                fr.need_bisect = true;
+                fb.push_back(fr);
+            }
+        }
+
+        if (!fb.empty()) {
+            const int n_fb = int(fb.size());
+            int h_fb_rows[MAX_VERIFY_ROWS];
+            float h_fb_max_l[MAX_VERIFY_ROWS];
+            float h_fb_inv_t[MAX_VERIFY_ROWS];
+            float h_fb_tau[MAX_VERIFY_ROWS];
+            float h_fb_cnt[MAX_VERIFY_ROWS * 4];
+            uint64_t h_fb_seeds[MAX_VERIFY_ROWS];
+            unsigned h_fb_pos[MAX_VERIFY_ROWS];
+            float h_fb_temps[MAX_VERIFY_ROWS];
+
+            bool any_bisect = false;
+            for (int fi = 0; fi < n_fb; ++fi) {
+                const int r = fb[fi].row;
+                h_fb_rows[fi]  = r;
+                h_fb_max_l[fi] = fb[fi].max_l;
+                h_fb_inv_t[fi] = fb[fi].inv_t;
+                h_fb_seeds[fi] = seeds[r];
+                h_fb_pos[fi]   = pos_plus1[r];
+                h_fb_temps[fi] = temps[r];
+                if (fb[fi].need_bisect) any_bisect = true;
+            }
+            e = cudaMemcpyAsync(d_fb_rows_, h_fb_rows, (size_t)n_fb * sizeof(int), cudaMemcpyHostToDevice, stream);
+            if (e == cudaSuccess) e = cudaMemcpyAsync(d_fb_max_l_, h_fb_max_l, (size_t)n_fb * sizeof(float), cudaMemcpyHostToDevice, stream);
+            if (e == cudaSuccess) e = cudaMemcpyAsync(d_fb_inv_t_, h_fb_inv_t, (size_t)n_fb * sizeof(float), cudaMemcpyHostToDevice, stream);
+            if (e != cudaSuccess) return e;
+
+            if (any_bisect) {
+                for (int it = 0; it < 24; ++it) {
+                    bool moved = false;
+                    for (int fi = 0; fi < n_fb; ++fi) {
+                        if (fb[fi].need_bisect) {
+                            const float mid = 0.5f * (fb[fi].lo + fb[fi].hi);
+                            h_fb_tau[fi] = mid;
+                            if (mid > fb[fi].lo && mid < fb[fi].hi) moved = true;
+                        } else {
+                            h_fb_tau[fi] = -INFINITY;
+                        }
+                    }
+                    if (!moved && it > 0) break;
+                    e = cudaMemcpyAsync(d_fb_tau_, h_fb_tau, (size_t)n_fb * sizeof(float), cudaMemcpyHostToDevice, stream);
+                    if (e != cudaSuccess) return e;
+                    coupled::k_count_mass_above_tau<<<n_fb, 256, 0, stream>>>(
+                        logits_scratch, vocab, valid_rows_shard,
+                        d_fb_rows_, d_fb_max_l_, d_fb_inv_t_, d_fb_tau_, d_fb_cnt_);
+                    e = cudaGetLastError();
+                    if (e != cudaSuccess) return e;
+                    e = do_allreduce(d_fb_cnt_, n_fb * 4);
+                    if (e != cudaSuccess) return e;
+                    e = cudaMemcpyAsync(h_fb_cnt, d_fb_cnt_, (size_t)n_fb * 4 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+                    if (e != cudaSuccess) return e;
+                    e = cudaStreamSynchronize(stream);
+                    if (e != cudaSuccess) return e;
+                    for (int fi = 0; fi < n_fb; ++fi) {
+                        if (!fb[fi].need_bisect) continue;
+                        const double cnt_ge  = double(h_fb_cnt[fi * 4 + 0]) + double(h_fb_cnt[fi * 4 + 2]);
+                        const double mass_ge = double(h_fb_cnt[fi * 4 + 1]) + double(h_fb_cnt[fi * 4 + 3]);
+                        const bool ok_k = (fb[fi].top_k > 0) && (cnt_ge >= double(fb[fi].top_k));
+                        const bool ok_p = (fb[fi].top_p < 1.0f) && (mass_ge >= double(fb[fi].top_p) * fb[fi].Z);
+                        if (ok_k || ok_p) fb[fi].lo = h_fb_tau[fi];
+                        else fb[fi].hi = h_fb_tau[fi];
+                    }
+                }
+                for (int fi = 0; fi < n_fb; ++fi) {
+                    if (fb[fi].need_bisect) fb[fi].tau = fb[fi].lo;
+                }
+            }
+
+            for (int fi = 0; fi < n_fb; ++fi) h_fb_tau[fi] = fb[fi].tau;
+            e = cudaMemcpyAsync(d_fb_tau_,   h_fb_tau,   (size_t)n_fb * sizeof(float),    cudaMemcpyHostToDevice, stream);
+            if (e == cudaSuccess) e = cudaMemcpyAsync(d_fb_seeds_, h_fb_seeds, (size_t)n_fb * sizeof(uint64_t), cudaMemcpyHostToDevice, stream);
+            if (e == cudaSuccess) e = cudaMemcpyAsync(d_fb_pos_,   h_fb_pos,   (size_t)n_fb * sizeof(unsigned), cudaMemcpyHostToDevice, stream);
+            if (e == cudaSuccess) e = cudaMemcpyAsync(d_fb_temps_, h_fb_temps, (size_t)n_fb * sizeof(float),    cudaMemcpyHostToDevice, stream);
+            if (e != cudaSuccess) return e;
+            coupled::k_gumbel_masked<<<dim3(coupled::panels, n_fb), 256, 0, stream>>>(
+                logits_scratch, vocab, valid_rows_shard, vocab_offset,
+                d_fb_rows_, d_fb_seeds_, d_fb_pos_, d_fb_temps_, d_fb_tau_, draws);
+            coupled::wire<<<n_fb, 256, 0, stream>>>(draws, ballot, cfg.tp_rank, tp);
+            e = do_allreduce(ballot, n_fb * 5 * tp);
+            if (e != cudaSuccess) return e;
+            coupled::finish<<<n_fb, 1, 0, stream>>>(ballot, tp, d_fb_top1_);
+            Top1Pair h_fb_top1[MAX_VERIFY_ROWS];
+            e = cudaMemcpyAsync(h_fb_top1, d_fb_top1_, (size_t)n_fb * sizeof(Top1Pair),
+                                cudaMemcpyDeviceToHost, stream);
+            if (e != cudaSuccess) return e;
+            e = cudaStreamSynchronize(stream);
+            if (e != cudaSuccess) return e;
+            for (int fi = 0; fi < n_fb; ++fi) {
+                h_global_top1[fb[fi].row] = h_fb_top1[fi];
+            }
+        }
+        return cudaSuccess;
+    }
     cudaError_t sample_head(int count){
         if(!weights.lm_head_bf16_tp)return cudaErrorNotSupported;
         if(count<=0 || count>MAX_VERIFY_ROWS)return cudaErrorInvalidValue;
@@ -866,6 +1214,8 @@ struct AldriseDsv41Engine::Impl {
         int output_count = 0;
         bool anchor_emitted = false;
         float temperature = 0.f;
+        float top_p = 1.0f;
+        int   top_k = 0;
         uint64_t seed = 0;
         uint64_t req_id = 0;
         int rounds = 0;
@@ -1296,6 +1646,10 @@ struct AldriseDsv41Engine::Impl {
                 return false;
             std::memcpy(&seed, cmd.tokens, sizeof(seed));
             std::memcpy(&temperature, cmd.tokens + 2, sizeof(temperature));
+            float tp_in = 0.0f;
+            std::memcpy(&tp_in, cmd.tokens + 3, sizeof(tp_in));
+            top_p_ = (tp_in > 0.0f && tp_in <= 1.0f) ? tp_in : 1.0f;
+            top_k_ = std::max(0, cmd.tokens[5]);
             auto& bc = batch_ctx_[size_t(bank)];
             auto keep_req = bc.request; // rank 0 scheduler request survives reset
             std::vector<int32_t> keep_seq;
@@ -1321,6 +1675,8 @@ struct AldriseDsv41Engine::Impl {
             bc.request = keep_req;
             bc.host_seq = std::move(keep_seq);
             bc.temperature = temperature;
+            bc.top_p = top_p_;
+            bc.top_k = top_k_;
             bc.seed = seed;
             bc.active = true;
             bc.starts_in_think = (cmd.tokens[8] != 0);
@@ -1407,6 +1763,12 @@ struct AldriseDsv41Engine::Impl {
             keep > cmd.rows || slot < 0 || slot >= int(slots_.size())) return false;
         std::memcpy(&seed, cmd.tokens, sizeof(seed));
         std::memcpy(&temperature, cmd.tokens+2, sizeof(temperature));
+        {
+            float tp_in = 0.0f;
+            std::memcpy(&tp_in, cmd.tokens + 8, sizeof(tp_in));
+            top_p_ = (tp_in > 0.0f && tp_in <= 1.0f) ? tp_in : 1.0f;
+            top_k_ = std::max(0, cmd.tokens[9]);
+        }
         chat_top_lp_k_ = (cmd.tokens[7] > 0) ? std::min(20, cmd.tokens[7] - 1) : -1;
         first_lp_host_ = FirstTokenLogprobs{};
         excl_save_warm_b0_ = (batch_mode_ && cmd.tokens[11] != 0);
@@ -1661,6 +2023,9 @@ struct AldriseDsv41Engine::Impl {
         const int chat_lp_k = (!preparing_reply && params.chat_top_logprobs >= 0)
             ? std::min(20, params.chat_top_logprobs) : -1;
         begin.tokens[7] = chat_lp_k + 1; // 0 = off, 1..21 = top_k 0..20
+        const float tp_send = (params.top_p > 0.0f && params.top_p <= 1.0f) ? params.top_p : 1.0f;
+        std::memcpy(begin.tokens + 8, &tp_send, sizeof(tp_send));
+        begin.tokens[9] = std::max(0, params.top_k);
         begin.tokens[11] = (batch_mode_ && !preparing_reply && excl_save_warm_b0_req_) ? 1 : 0;
         if (cancelled() || !comm.broadcast_cmd(&begin) || !begin_request(begin)) return false;
         int start = hit.keep;
@@ -2099,6 +2464,24 @@ struct AldriseDsv41Engine::Impl {
     // Re-run the head on a complete hit. A different temperature or seed
     // must use the saved normalized row, never a previous sampled token.
     bool evaluate_anchor(int length) {
+        if (is_filtered_sampling(temperature, top_p_, top_k_)) {
+            const uint64_t sd = seed;
+            const uint32_t pp1 = uint32_t(length); // (length - 1) + 1
+            const float t = temperature;
+            const float tp = top_p_;
+            const int tk = top_k_;
+            if (!cuda_ok(sample_head_filtered(1, &sd, &pp1, &t, &tp, &tk), "anchor filtered sample"))
+                return false;
+            if (!comm.check_health()) return false;
+            h_anchor_pair = h_global_top1[0];
+            anchor_token = h_anchor_pair.token_id;
+            if (chat_top_lp_k_ >= 0) {
+                const int k = chat_top_lp_k_;
+                chat_top_lp_k_ = -1;
+                if (!compute_first_token_logprobs(anchor_token, k)) return false;
+            }
+            return true;
+        }
         if (temperature > 0) {
             DeviceStepState first{};
             first.seed=seed;
@@ -2700,6 +3083,7 @@ struct AldriseDsv41Engine::Impl {
                 if (e != cudaSuccess) return e;
             }
 
+            if(part==3)return cudaSuccess;
             if(temperature>0)return sample_head(M);
             if (do_solo_seed_ov && !solo_seed_kicked) {
                 e = kick_solo_seed();
@@ -2852,6 +3236,7 @@ struct AldriseDsv41Engine::Impl {
         if (inst_err != cudaSuccess) return inst_err;
         if(part==1)prefix_graph[active_bank][M]=exec;
         else if(part==2)suffix_graph[active_bank][int(temperature>0)][M]=exec;
+        else if(part==3)no_head_graph[active_bank][M]=exec;
         else (temperature>0?noisy_graph[active_bank]:graph_exec[active_bank])[M] = exec;
         return cudaSuccess;
     }
@@ -3128,7 +3513,13 @@ struct AldriseDsv41Engine::Impl {
         }();
         float cf_logit_bias = w55_cf_cal_init;
         float step_cf_pstep[DSPARK_MAX_BLOCK]{};
+        float step_cf_lg[DSPARK_MAX_BLOCK]{};
         int step_cf_nd = 0;
+        static const bool cf_fit_trace_env = []() {
+            const char* v = std::getenv("DSV41_CF_FIT_TRACE");
+            return v && *v && std::atoi(v) != 0;
+        }();
+        const bool cf_fit_trace = cf_fit_trace_env && cfg.tp_rank == 0;
         constexpr int W4_MAX_CHAIN = 2 * DSPARK_MAX_BLOCK;
         constexpr int W4_FORK_DEPTH = 3;
         bool copy_used_step = false;
@@ -3800,6 +4191,10 @@ struct AldriseDsv41Engine::Impl {
                             float lg[DSPARK_MAX_BLOCK] = {}, surv[DSPARK_MAX_BLOCK] = {};
                             const bool coupled = temperature > 0.f;
                             if (cf_mlp.evaluate_records(grec, nranks, nd, shipped, lg, surv, coupled)) {
+                                if (cf_fit_trace) {
+                                    for (int j = 0; j < nd; ++j) step_cf_lg[j] = lg[j];
+                                    step_cf_nd = nd;
+                                }
                                 if (w55_cf_cal) {
                                     float p_cum = 1.0f;
                                     for (int j = 0; j < nd; ++j) {
@@ -4377,8 +4772,9 @@ struct AldriseDsv41Engine::Impl {
                 // scalar path; keep verify_cut on widths whose full graph and suffix
                 // graph share the same MoE arithmetic. Real-weight M=6..14 cut tests
                 // confirm 0 row diffs for the scalar regime.
+                const bool is_filtered = is_filtered_sampling(temperature, top_p_, top_k_);
                 const bool cut_safe = !(v2_enabled && v2.ring && M >= v2.dec_tma_min_m);
-                const bool split=M>=6 && M<=16 && cut_safe && draft_width::causal_prefix(hs.parent,M,cut);
+                const bool split = !is_filtered && M>=6 && M<=16 && cut_safe && draft_width::causal_prefix(hs.parent,M,cut);
                 double split_start=0;
                 if(split){
                     b1_capture = !prefix_graph[active_bank][M];
@@ -4397,28 +4793,53 @@ struct AldriseDsv41Engine::Impl {
                     return v && *v && std::atoi(v) != 0;
                 }();
                 const double tv = split?split_start:now_ms();
-                if (b1_layer_prof && !split && temperature <= 0.f) {
-                    cudaError_t ge = build_verify_graph(M, 0, true);
-                    if (!cuda_ok(ge, "build_verify_graph(eager_prof)")) return false;
-                } else {
-                    auto* graphs=split?suffix_graph[active_bank][int(temperature>0)]
-                                      :(temperature>0?noisy_graph[active_bank]:graph_exec[active_bank]);
-                    if (!graphs[M]) {
+                if (is_filtered) {
+                    if (!no_head_graph[active_bank][M]) {
                         b1_capture = true;
-                        cudaError_t ge = build_verify_graph(M,split?2:0);
-                        if (!cuda_ok(ge, "build_verify_graph")) return false;
+                        cudaError_t ge = build_verify_graph(M, 3);
+                        if (!cuda_ok(ge, "build_verify_graph(no_head)")) return false;
                     }
-                    if (!cuda_ok(cudaGraphLaunch(graphs[M], stream), "cudaGraphLaunch")) return false;
+                    if (!cuda_ok(cudaGraphLaunch(no_head_graph[active_bank][M], stream), "cudaGraphLaunch(no_head)")) return false;
+                    uint64_t r_seeds[MAX_VERIFY_ROWS];
+                    uint32_t r_pos1[MAX_VERIFY_ROWS];
+                    float    r_temps[MAX_VERIFY_ROWS];
+                    float    r_top_ps[MAX_VERIFY_ROWS];
+                    int      r_top_ks[MAX_VERIFY_ROWS];
+                    for (int r = 0; r < M; ++r) {
+                        r_seeds[r]  = seed;
+                        r_pos1[r]   = uint32_t(hs.positions[r] + 1);
+                        r_temps[r]  = temperature;
+                        r_top_ps[r] = top_p_;
+                        r_top_ks[r] = top_k_;
+                    }
+                    if (!cuda_ok(sample_head_filtered(M, r_seeds, r_pos1, r_temps, r_top_ps, r_top_ks),
+                                 "verify filtered sample")) return false;
+                    if (!comm.check_health()) return false;
+                    if (metrics) metrics->verify_ms += now_ms() - tv;
+                } else {
+                    if (b1_layer_prof && !split && temperature <= 0.f) {
+                        cudaError_t ge = build_verify_graph(M, 0, true);
+                        if (!cuda_ok(ge, "build_verify_graph(eager_prof)")) return false;
+                    } else {
+                        auto* graphs=split?suffix_graph[active_bank][int(temperature>0)]
+                                          :(temperature>0?noisy_graph[active_bank]:graph_exec[active_bank]);
+                        if (!graphs[M]) {
+                            b1_capture = true;
+                            cudaError_t ge = build_verify_graph(M,split?2:0);
+                            if (!cuda_ok(ge, "build_verify_graph")) return false;
+                        }
+                        if (!cuda_ok(cudaGraphLaunch(graphs[M], stream), "cudaGraphLaunch")) return false;
+                    }
+                    if (!cuda_ok(cudaMemcpyAsync(h_global_top1, d_global_top1,
+                                                 (size_t)M * sizeof(Top1Pair),
+                                                 cudaMemcpyDeviceToHost, stream),
+                                 "top1 D2H(verify)")) return false;
+                    const auto verify_sync = (w57_spin_sync() && ensure_w57_sync())
+                        ? w57_spin_wait_stream(stream)
+                        : cudaStreamSynchronize(stream);
+                    if (!comm.check_health() || !cuda_ok(verify_sync, "verify sync")) return false;
+                    if (metrics) metrics->verify_ms += now_ms() - tv;
                 }
-                if (!cuda_ok(cudaMemcpyAsync(h_global_top1, d_global_top1,
-                                             (size_t)M * sizeof(Top1Pair),
-                                             cudaMemcpyDeviceToHost, stream),
-                             "top1 D2H(verify)")) return false;
-                const auto verify_sync = (w57_spin_sync() && ensure_w57_sync())
-                    ? w57_spin_wait_stream(stream)
-                    : cudaStreamSynchronize(stream);
-                if (!comm.check_health() || !cuda_ok(verify_sync, "verify sync")) return false;
-                if (metrics) metrics->verify_ms += now_ms() - tv;
             }
 
             if (b1_server_trace) b1_r_verify = now_ms() - b1_verify_t0;
@@ -4473,6 +4894,23 @@ struct AldriseDsv41Engine::Impl {
             fork_pred_ema = 0.9 * fork_pred_ema + fork_pred_step;
             fork_acc_ema = 0.9 * fork_acc_ema + fork_acc_step;
             fork_gain_scale = std::clamp((fork_acc_ema + 0.5) / (fork_pred_ema + 0.5), 0.35, 1.35);
+            if (cf_fit_trace && step_used_dspark && step_cf_surv && step_cf_nd > 0 && !copy_used_step) {
+                int prim_acc = 0;
+                for (int j = 0; j < step_primary && (j + 1) < accepted_rows; ++j) {
+                    if (accepted_row_ids[j + 1] == j + 1) ++prim_acc;
+                    else break;
+                }
+                int b_hit = -1;
+                if (prim_acc == step_primary && step_primary < step_cf_nd &&
+                    step_primary < step_slots_n && accepted_rows == step_primary + 1) {
+                    b_hit = (new_anchor == step_dsp[step_primary]) ? 1 : 0;
+                }
+                fprintf(stderr, "[CF_FIT] T=%.2f prim=%d acc=%d bhit=%d nd=%d lg=",
+                        temperature, step_primary, prim_acc, b_hit, step_cf_nd);
+                for (int j = 0; j < step_cf_nd; ++j)
+                    fprintf(stderr, "%s%.3f", j ? "," : "", step_cf_lg[j]);
+                fprintf(stderr, "\n");
+            }
             if (w55_cf_cal && step_used_dspark && step_cf_surv && step_cf_nd > 0 && !copy_used_step) {
                 int prim_acc = 0;
                 for (int j = 0; j < step_primary && (j + 1) < accepted_rows; ++j) {
@@ -4938,7 +5376,11 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
     im.dspark_active = cfg.enable_dspark && cfg.num_layers >= NUM_LAYERS;
 
     for (int b = 0; b < batch::kMaxBatch; ++b) {
-        for (int i = 0; i <= MAX_VERIFY_ROWS; ++i) im.graph_exec[b][i] = nullptr;
+        for (int i = 0; i <= MAX_VERIFY_ROWS; ++i) {
+            im.graph_exec[b][i] = nullptr;
+            im.noisy_graph[b][i] = nullptr;
+            im.no_head_graph[b][i] = nullptr;
+        }
         for (int i = 0; i < 17; ++i) im.prefix_graph[b][i] = nullptr;
         for (int t = 0; t < 2; ++t)
             for (int i = 0; i < 17; ++i) im.suffix_graph[b][t][i] = nullptr;
@@ -5663,6 +6105,7 @@ void AldriseDsv41Engine::shutdown() {
                 }
             }
             if (im.noisy_graph[b][i]) { cudaGraphExecDestroy(im.noisy_graph[b][i]); im.noisy_graph[b][i] = nullptr; }
+            if (im.no_head_graph[b][i]) { cudaGraphExecDestroy(im.no_head_graph[b][i]); im.no_head_graph[b][i] = nullptr; }
             if (im.graph_exec[b][i]) { cudaGraphExecDestroy(im.graph_exec[b][i]); im.graph_exec[b][i] = nullptr; }
         }
     }
@@ -5758,6 +6201,19 @@ void AldriseDsv41Engine::shutdown() {
     im.free_dev(im.d_global_top1);
     im.free_dev(im.d_accepted_rows);
     im.free_dev(im.draws); im.free_dev(im.ballot);
+    im.free_dev(im.d_top64_buf_);
+    if (im.h_top64_buf_) { cudaFreeHost(im.h_top64_buf_); im.h_top64_buf_ = nullptr; }
+    im.free_dev(im.d_row_inv_t_);
+    im.free_dev(im.d_fb_rows_);
+    im.free_dev(im.d_fb_max_l_);
+    im.free_dev(im.d_fb_inv_t_);
+    im.free_dev(im.d_fb_tau_);
+    im.free_dev(im.d_fb_cnt_);
+    im.free_dev(im.d_fb_seeds_);
+    im.free_dev(im.d_fb_pos_);
+    im.free_dev(im.d_fb_temps_);
+    im.free_dev(im.d_fb_top1_);
+    im.top64_cap_ = 0;
     im.free_dev(im.logits_scratch);
     im.free_dev(im.d_step);
     im.free_dev(im.d_batch_steps_);
@@ -5885,7 +6341,7 @@ void AldriseDsv41Engine::run_worker_loop() {
             int32_t anchor_pos = cmd.tokens[1];
             const int bank = (im.batch_mode_ && cmd.tokens[9] > 0) ? cmd.tokens[9] - 1 : -1;
             if (bank >= 0 && bank < im.batch_max_) im.batch_bind_bank(bank);
-            p.seed=im.seed;p.temperature=im.temperature;
+            p.seed=im.seed;p.temperature=im.temperature;p.top_p=im.top_p_;p.top_k=im.top_k_;
             const bool dok = im.decode_loop(p, anchor, anchor_pos, nullptr, nullptr, nullptr, nullptr,
                                             cmd.flags & prefix::interruptible);
             if (bank >= 0 && bank < im.batch_max_) {

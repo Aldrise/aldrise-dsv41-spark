@@ -1198,9 +1198,13 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             gp.max_think_tokens = conv.max_think_tokens;
             gp.temperature = conv.has_temperature ? (float)conv.temperature : default_request_temperature();
             if (forced_request_temperature() >= 0.0f) gp.temperature = forced_request_temperature();
-            if (!std::isfinite(gp.temperature) || gp.temperature < 0.0f) {
+            gp.top_p = (float)conv.top_p;
+            gp.top_k = conv.top_k;
+            if (!std::isfinite(gp.temperature) || gp.temperature < 0.0f ||
+                !std::isfinite(gp.top_p) || gp.top_p <= 0.0f || gp.top_p > 1.0f || gp.top_k < 0) {
                 send_json(cfd, 400, "Bad Request",
-                          serving::format_anthropic_error_json("invalid_request_error", "temperature must be finite and >= 0"));
+                          serving::format_anthropic_error_json("invalid_request_error",
+                              "Expected finite temperature>=0, top_p in (0,1], and integer top_k>=0"));
                 ::close(cfd);
                 continue;
             }
@@ -1276,6 +1280,8 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 breq->cfg.ignore_eos = gp.ignore_eos;
                 breq->cfg.eos_token_id = gp.eos_token_id;
                 breq->cfg.temperature = gp.temperature;
+                breq->cfg.top_p = gp.top_p;
+                breq->cfg.top_k = gp.top_k;
                 breq->cfg.seed = gp.seed;
                 breq->cfg.min_draft = gp.min_draft;
                 breq->cfg.max_draft = gp.max_draft;
@@ -1447,19 +1453,30 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             const bool has_seed = seed_v && seed_v->type != JVal::NUL;
             double seed = has_seed ? root.num_or("seed", 0) : 0.0;
             double depth = root.num_or("fork_depth", gp.fork_depth);
+            const JVal* top_p_v = root.find("top_p");
+            const bool has_top_p = top_p_v && top_p_v->type != JVal::NUL;
+            const double top_p_d = has_top_p ? root.num_or("top_p", 1.0) : 1.0;
+            const JVal* top_k_v = root.find("top_k");
+            const bool has_top_k = top_k_v && top_k_v->type != JVal::NUL;
+            const double top_k_d = has_top_k ? root.num_or("top_k", 0.0) : 0.0;
             const auto bad_number = [&](const char* key) {
                 const auto* v = root.find(key);
                 return v && v->type != JVal::NUM && v->type != JVal::NUL;
             };
             if (bad_number("seed") || bad_number("temperature") || bad_number("fork_depth") ||
-                !std::isfinite(gp.temperature) || gp.temperature < 0 || !(seed >= 0 && seed <= 9007199254740991.0)
-                || seed != std::floor(seed) || !(depth >= 0 && depth <= 3) || depth != std::floor(depth)
-                || (gp.temperature > 0 && (root.num_or("top_p", 1) != 1 || root.num_or("top_k", 0) != 0))) {
+                bad_number("top_p") || bad_number("top_k") ||
+                !std::isfinite(gp.temperature) || gp.temperature < 0 ||
+                !std::isfinite(top_p_d) || top_p_d <= 0.0 || top_p_d > 1.0 ||
+                !std::isfinite(top_k_d) || top_k_d < 0.0 || top_k_d != std::floor(top_k_d) || top_k_d > 2147483647.0 ||
+                !(seed >= 0 && seed <= 9007199254740991.0)
+                || seed != std::floor(seed) || !(depth >= 0 && depth <= 3) || depth != std::floor(depth)) {
                 send_json(cfd, 400, "Bad Request",
-                          R"({"error":{"message":"Expected finite T>=0, integer seed 0..2^53-1, fork_depth 0..3 and unrestricted sampling"}})");
+                          R"({"error":{"message":"Expected finite T>=0, top_p in (0,1], integer top_k>=0, integer seed 0..2^53-1, and fork_depth 0..3"}})");
                 ::close(cfd);
                 continue;
             }
+            gp.top_p = (float)top_p_d;
+            gp.top_k = (int)top_k_d;
             gp.fork_depth = int(depth);
             gp.verify_cut = root.bool_or("verify_cut", gp.verify_cut);
             gp.draft_svd = root.bool_or("draft_svd", gp.draft_svd);
@@ -1664,6 +1681,8 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 breq->cfg.ignore_eos = gp.ignore_eos;
                 breq->cfg.eos_token_id = gp.eos_token_id;
                 breq->cfg.temperature = gp.temperature;
+                breq->cfg.top_p = gp.top_p;
+                breq->cfg.top_k = gp.top_k;
                 breq->cfg.seed = gp.seed;
                 breq->cfg.min_draft = gp.min_draft;
                 breq->cfg.max_draft = gp.max_draft;

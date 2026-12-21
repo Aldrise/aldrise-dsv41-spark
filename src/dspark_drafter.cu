@@ -100,7 +100,46 @@ struct alignas(16) DraftArgs {
     int32_t slot_anchor_tok[DSPARK_BATCH_SLOTS];
     uint64_t slot_seed[DSPARK_BATCH_SLOTS];
     float slot_temp[DSPARK_BATCH_SLOTS];
+    // Wave 63: per-depth coupled Gumbel temperature scale for the drafter only
+    // (DSV41_GCOUPLE; target verifier always uses exact 1.0 * T * G).
+    float gcouple[DSPARK_MAX_BLOCK];
 };
+
+static const float* dspark_gcouple_env() {
+    static const struct Table {
+        float v[DSPARK_MAX_BLOCK];
+        Table() {
+            // Wave 63 default: balanced tapered coupled Gumbel scale for the drafter only
+            // (calibrates 3L MTP logit temperature to 40L target; 100% lossless since
+            // target verifier always uses exact 1.0*T*G; overridable via DSV41_GCOUPLE).
+            static const float kDef[DSPARK_MAX_BLOCK] = {
+                0.80f, 0.76f, 0.72f, 0.68f, 0.64f, 0.60f, 0.58f, 0.58f,
+                0.58f, 0.58f, 0.58f, 0.58f, 0.58f, 0.58f, 0.58f, 0.58f
+            };
+            for (int i = 0; i < DSPARK_MAX_BLOCK; ++i) v[i] = kDef[i];
+            const char* e = std::getenv("DSV41_GCOUPLE");
+            if (!e || !*e) e = std::getenv("DSGB10_GCOUPLE");
+            if (e && *e) {
+                const char* p = e;
+                int n = 0;
+                float last = 1.0f;
+                while (*p && n < DSPARK_MAX_BLOCK) {
+                    char* end = nullptr;
+                    const float x = std::strtof(p, &end);
+                    if (end == p) break;
+                    last = (x >= 0.0f && x <= 4.0f) ? x : 1.0f;
+                    v[n++] = last;
+                    p = (*end == ',') ? (end + 1) : end;
+                    if (*end && *end != ',') break;
+                }
+                if (n > 0) {
+                    for (int i = n; i < DSPARK_MAX_BLOCK; ++i) v[i] = last;
+                }
+            }
+        }
+    } tbl;
+    return tbl.v;
+}
 
 struct DraftOut {
     int32_t toks[DSPARK_ROWS];
@@ -182,6 +221,18 @@ static bool draft_head4_enabled() {
         return (e && e[0] == '1' && !e[1]) || ((draft_fp4_mask() & DRAFT_FP4_BIT_LMHEAD) != 0);
     }();
     return on;
+}
+
+// Wave 63: optional FP8 drafter lm_head at T > 0 (eliminates 4-bit MXFP4 logit
+// quantization noise on Gumbel-coupled drafts while keeping cf_piggy + TC Markov
+// + clean CF-MLP and 0-ULP unchanged T = 0.0).
+// 0 = head4 (default), 1 = FP8 solo T>0, 2 = FP8 solo+batch T>0, 3 = FP8 batch-only T>0.
+static int draft_head_fp8_t1_mode() {
+    static const int mode = []() {
+        const char* e = std::getenv("DSV41_DRAFT_HEAD_FP8_T1");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    return mode;
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
@@ -1064,9 +1115,12 @@ __device__ __forceinline__ int32_t decode_global_top2(const float* __restrict__ 
 __global__ void draft_noise(const DraftArgs* args, float* out, int vocab, int start) {
     if (args->temperature <= 0.f) return;
     int v = blockIdx.x * 256 + threadIdx.x;
-    if (v < vocab)
-        out[(size_t)blockIdx.y * vocab + v] =
-            coupled::noise_f32(args->seed, unsigned(args->anchor_pos + 2 + blockIdx.y), unsigned(start + v));
+    if (v < vocab) {
+        const float gc = args->gcouple[blockIdx.y];
+        out[(size_t)blockIdx.y * vocab + v] = (gc > 0.f)
+            ? (gc * coupled::noise_f32(args->seed, unsigned(args->anchor_pos + 2 + blockIdx.y), unsigned(start + v)))
+            : 0.f;
+    }
 }
 // Wave 62.5: precompute fast FP32 coupled Gumbel noise across all (slot, step, v)
 // into d_gumbel [DSPARK_ROWS * vocab_shard] (half the VRAM traffic, 64x faster).
@@ -1080,10 +1134,12 @@ __global__ void draft_noise_batch(const DraftArgs* args, float* out,
     if (temp <= 0.f) return;
     const int v = int(blockIdx.x) * 256 + int(threadIdx.x);
     if (v < valid) {
-        out[(size_t)flat * stride + v] =
-            temp * coupled::noise_f32(args->slot_seed[sl],
-                                      unsigned(args->slot_anchor_pos[sl] + 2 + step),
-                                      unsigned(start + v));
+        const float gc = args->gcouple[step];
+        out[(size_t)flat * stride + v] = (gc > 0.f)
+            ? (temp * gc * coupled::noise_f32(args->slot_seed[sl],
+                                              unsigned(args->slot_anchor_pos[sl] + 2 + step),
+                                              unsigned(start + v)))
+            : 0.f;
     }
 }
 template <bool USE_MX>
@@ -1223,13 +1279,13 @@ void k_markov_gemv_argmax(const DraftArgs* args, const float* noise, const float
         }
         dot = warp_reduce_sum(dot);
         if (lane == 0) {
-            float q=base_row[v]+dot;
+            const float clean_q = base_row[v] + dot;
+            float q = clean_q;
             if(args->temperature>0.f)
                 q=fmaf(args->temperature, noise[v], q);
-            // Wave 15-B: publish the Markov-biased logits of the primary path
-            // so the post-Markov k_cf_scan computes (max, second, sum_exp) in
-            // the exact Bonelli training distribution (base + Markov bias).
-            if (biased_row && depth == 0) biased_row[v] = q;
+            // Wave 15-B / Wave 63: publish clean Markov-biased logits (never
+            // Gumbel-corrupted, where E[exp(G)] = +inf destroys CF-MLP features).
+            if (biased_row && depth == 0) biased_row[v] = clean_q;
             Top1Pair c{q, vocab_offset + v};
             push_top2(best1, best2, c);
         }
@@ -1555,7 +1611,22 @@ void k_markov_gemv_argmax_batch_fused(
         best1[sl] = Top1Pair{-INFINITY, 0x7fffffff};
         best2[sl] = Top1Pair{-INFINITY, 0x7fffffff};
     }
+    const float gc_step = NOISY ? args->gcouple[step_i] : 0.f;
     for (int v = gwarp; v < valid_rows; v += total_warps) {
+        // Wave 63: compute coupled FP32 Gumbel noise inline across lanes 0..n_slots-1
+        // in parallel (zero d_gumbel DRAM write/read, zero draft_noise_batch launch).
+        float nv_lane = 0.f;
+        if constexpr (NOISY) {
+            if (gc_step > 0.f && lane < n_slots) {
+                const float t_sl = args->slot_temp[lane];
+                if (t_sl > 0.f) {
+                    nv_lane = t_sl * gc_step *
+                              coupled::noise_f32(args->slot_seed[lane],
+                                                 unsigned(args->slot_anchor_pos[lane] + 2 + step_i),
+                                                 unsigned(vocab_offset + v));
+                }
+            }
+        }
         if constexpr (USE_MX) {
             const uint32_t qw = __ldg(reinterpret_cast<const uint32_t*>(
                 markov_head_mx + (size_t)v * (DSPARK_MARKOV_RANK / 2) + lane * 4));
@@ -1579,15 +1650,13 @@ void k_markov_gemv_argmax_batch_fused(
                 const float2 af = __half22float2(d2);
                 float dot = (af.x + af.y) * sc;
                 dot = warp_reduce_sum(dot);
+                float nv_sl = 0.f;
+                if constexpr (NOISY) nv_sl = __shfl_sync(0xffffffffu, nv_lane, sl);
                 if (lane == 0) {
                     const float* base_row = base_logits +
                         (size_t)(sl * rows + step_i) * vocab_shard;
                     float q = base_row[v] + dot;
-                    if constexpr (NOISY) {
-                        if (args->slot_temp[sl] > 0.f) {
-                            q += gumbel[(size_t)(sl * rows + step_i) * vocab_shard + v];
-                        }
-                    }
+                    if constexpr (NOISY) q += nv_sl;
                     push_top2(best1[sl], best2[sl], Top1Pair{q, vocab_offset + v});
                 }
             }
@@ -1621,15 +1690,13 @@ void k_markov_gemv_argmax_batch_fused(
                 dot += f3.y * e7;
                 dot *= sc;
                 dot = warp_reduce_sum(dot);
+                float nv_sl = 0.f;
+                if constexpr (NOISY) nv_sl = __shfl_sync(0xffffffffu, nv_lane, sl);
                 if (lane == 0) {
                     const float* base_row = base_logits +
                         (size_t)(sl * rows + step_i) * vocab_shard;
                     float q = base_row[v] + dot;
-                    if constexpr (NOISY) {
-                        if (args->slot_temp[sl] > 0.f) {
-                            q += gumbel[(size_t)(sl * rows + step_i) * vocab_shard + v];
-                        }
-                    }
+                    if constexpr (NOISY) q += nv_sl;
                     push_top2(best1[sl], best2[sl], Top1Pair{q, vocab_offset + v});
                 }
             }
@@ -2277,6 +2344,22 @@ __device__ __forceinline__ unsigned markov_half_pair(unsigned v) {
 // blockIdx.x==0 hidden behind the GEMV.
 // Measured Spark 4 GB10: 2.38x faster at rows=7 cap=4 (0.484 -> 0.203 ms WARM,
 // 0.608 -> 0.279 ms COLD), 1.30x at rows=5 cap=1, 0 id/logit diffs, 0 spills!
+__device__ __forceinline__ void merge_clean_cf(float& m1, float& m2, float& l,
+                                               float om1, float om2, float ol) {
+    if (ol > 0.f) {
+        if (l <= 0.f) {
+            m1 = om1; m2 = om2; l = ol;
+        } else if (om1 > m1) {
+            l = l * expf(m1 - om1) + ol;
+            m2 = fmaxf(m1, om2);
+            m1 = om1;
+        } else {
+            l += ol * expf(om1 - m1);
+            m2 = fmaxf(m2, om1);
+        }
+    }
+}
+
 template<int Paths, bool Packed = false>
 __global__ __launch_bounds__(256)
 void k_markov_tc_w53(const DraftArgs* args, const float* noise,
@@ -2284,14 +2367,14 @@ void k_markov_tc_w53(const DraftArgs* args, const float* noise,
         const uint8_t* head, const float* scales, int32_t* tokens,
         int step, int rank, int tp, int valid, int offset,
         const __nv_bfloat16* x, const __nv_bfloat16* proj,
-        Top1Pair* partials, float2* softmax_part, int* done,
+        Top1Pair* partials, float4* softmax_part, int* done,
         const float* prev, float* result, DraftOut* out) {
     constexpr Top1Pair empty{-INFINITY, 0x7fffffff};
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int active = min(Paths, max(1, args->pad));
     __shared__ __align__(16) int tok[Paths], last;
     __shared__ Top1Pair pairs[Paths][8][2];
-    __shared__ float2 sm_part[8];
+    __shared__ float4 sm_part[8];
     __shared__ __align__(16) __half s_emb[8][256];
     __shared__ __align__(16) __half s_h[8][16][40];
     if (tid < active) {
@@ -2339,7 +2422,7 @@ void k_markov_tc_w53(const DraftArgs* args, const float* noise,
     Top1Pair best[Slots], runner[Slots];
     #pragma unroll
     for (int p = 0; p < Slots; ++p) best[p] = runner[p] = empty;
-    float local_m = -INFINITY, local_l = 0.f;
+    float local_m = -INFINITY, local_m2 = -INFINITY, local_l = 0.f;
 
     const int row_step = gridDim.x * 8 * 16;
     for (int v0 = (blockIdx.x * 8 + warp) * 16; v0 < valid; v0 += row_step) {
@@ -2434,17 +2517,22 @@ void k_markov_tc_w53(const DraftArgs* args, const float* noise,
                     for (int pc = 0; pc < 2; ++pc) {
                         const int p = t4 * 2 + pc;
                         if (p < Paths && p < active) {
-                            float val = bv + (rr == 0 ? d0[pc] : d1[pc]);
+                            const float clean_val = bv + (rr == 0 ? d0[pc] : d1[pc]);
+                            float val = clean_val;
                             if (temperature > 0.f)
                                 val = fmaf(temperature, nv, val);
                             const int slot = Packed ? pc : p;
                             push_top2(best[slot], runner[slot], Top1Pair{val, offset + v});
                             if (p == 0) {
-                                if (val > local_m) {
-                                    local_l = local_l * expf(local_m - val) + 1.f;
-                                    local_m = val;
+                                // Wave 63: compute CF-MLP softmax stats on clean logits so
+                                // E[exp(G)] = +inf never corrupts p1/margin at T > 0.
+                                if (clean_val > local_m) {
+                                    local_l = (local_l > 0.f ? local_l * expf(local_m - clean_val) : 0.f) + 1.f;
+                                    local_m2 = local_m;
+                                    local_m = clean_val;
                                 } else {
-                                    local_l += expf(val - local_m);
+                                    if (clean_val > local_m2) local_m2 = clean_val;
+                                    local_l += expf(clean_val - local_m);
                                 }
                             }
                         }
@@ -2471,16 +2559,17 @@ void k_markov_tc_w53(const DraftArgs* args, const float* noise,
         if (lane == owner_t4) { pairs[p][warp][0] = a; pairs[p][warp][1] = b; }
     }
     {
-        float m = (t4 == 0) ? local_m : -INFINITY;
-        float l = (t4 == 0) ? local_l : 0.f;
+        float m  = (t4 == 0) ? local_m  : -INFINITY;
+        float m2 = (t4 == 0) ? local_m2 : -INFINITY;
+        float l  = (t4 == 0) ? local_l  : 0.f;
         #pragma unroll
         for (int off = 16; off >= 4; off >>= 1) {
-            float om = __shfl_down_sync(~0u, m, off);
-            float ol = __shfl_down_sync(~0u, l, off);
-            if (om > m) { l = l * expf(m - om) + ol; m = om; }
-            else if (ol > 0.f) { l += ol * expf(om - m); }
+            float om  = __shfl_down_sync(~0u, m, off);
+            float om2 = __shfl_down_sync(~0u, m2, off);
+            float ol  = __shfl_down_sync(~0u, l, off);
+            merge_clean_cf(m, m2, l, om, om2, ol);
         }
-        if (!lane) sm_part[warp] = make_float2(m, l);
+        if (!lane) sm_part[warp] = make_float4(m, l, m2, 0.f);
     }
     __syncthreads();
     if (warp == 0) {
@@ -2493,13 +2582,13 @@ void k_markov_tc_w53(const DraftArgs* args, const float* noise,
             dst[0] = a; dst[1] = b;
         }
         if (lane < 8) {
-            float2 ml = sm_part[lane];
+            float4 ml = sm_part[lane];
             #pragma unroll
             for (int off = 4; off > 0; off >>= 1) {
-                float om = __shfl_down_sync(0xffu, ml.x, off, 8);
-                float ol = __shfl_down_sync(0xffu, ml.y, off, 8);
-                if (om > ml.x) { ml.y = ml.y * expf(ml.x - om) + ol; ml.x = om; }
-                else if (ol > 0.f) { ml.y += ol * expf(om - ml.x); }
+                float om  = __shfl_down_sync(0xffu, ml.x, off, 8);
+                float ol  = __shfl_down_sync(0xffu, ml.y, off, 8);
+                float om2 = __shfl_down_sync(0xffu, ml.z, off, 8);
+                merge_clean_cf(ml.x, ml.z, ml.y, om, om2, ol);
             }
             if (!lane) softmax_part[blockIdx.x] = ml;
         }
@@ -2523,22 +2612,19 @@ void k_markov_tc_w53(const DraftArgs* args, const float* noise,
         if (!lane) { pairs[p][warp][0] = a; pairs[p][warp][1] = b; }
     }
     {
-        float m = -INFINITY, l = 0.f;
+        float m = -INFINITY, m2 = -INFINITY, l = 0.f;
         for (int j = tid; j < int(gridDim.x); j += 256) {
-            float2 ml = __ldcg(softmax_part + j);
-            if (ml.y > 0.f) {
-                if (ml.x > m) { l = l * expf(m - ml.x) + ml.y; m = ml.x; }
-                else { l += ml.y * expf(ml.x - m); }
-            }
+            float4 ml = __ldcg(softmax_part + j);
+            merge_clean_cf(m, m2, l, ml.x, ml.z, ml.y);
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float om = __shfl_down_sync(~0u, m, off);
-            float ol = __shfl_down_sync(~0u, l, off);
-            if (om > m) { l = l * expf(m - om) + ol; m = om; }
-            else if (ol > 0.f) { l += ol * expf(om - m); }
+            float om  = __shfl_down_sync(~0u, m, off);
+            float om2 = __shfl_down_sync(~0u, m2, off);
+            float ol  = __shfl_down_sync(~0u, l, off);
+            merge_clean_cf(m, m2, l, om, om2, ol);
         }
-        if (!lane) sm_part[warp] = make_float2(m, l);
+        if (!lane) sm_part[warp] = make_float4(m, l, m2, 0.f);
     }
     __syncthreads();
     if (warp < active) {
@@ -2556,18 +2642,18 @@ void k_markov_tc_w53(const DraftArgs* args, const float* noise,
     }
     __syncthreads();
     if (warp == 0) {
-        float2 ml = lane < 8 ? sm_part[lane] : make_float2(-INFINITY, 0.f);
+        float4 ml = lane < 8 ? sm_part[lane] : make_float4(-INFINITY, 0.f, -INFINITY, 0.f);
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
-            float om = __shfl_down_sync(0xffu, ml.x, off, 8);
-            float ol = __shfl_down_sync(0xffu, ml.y, off, 8);
-            if (om > ml.x) { ml.y = ml.y * expf(ml.x - om) + ol; ml.x = om; }
-            else if (ol > 0.f) { ml.y += ol * expf(om - ml.x); }
+            float om  = __shfl_down_sync(0xffu, ml.x, off, 8);
+            float ol  = __shfl_down_sync(0xffu, ml.y, off, 8);
+            float om2 = __shfl_down_sync(0xffu, ml.z, off, 8);
+            merge_clean_cf(ml.x, ml.z, ml.y, om, om2, ol);
         }
         if (!lane) {
             float* cf = result + Paths * 4 * tp;
-            cf[4 * rank] = pairs[0][0][0].logit;
-            cf[4 * rank + 1] = pairs[0][0][1].logit;
+            cf[4 * rank]     = (temperature > 0.f) ? ml.x : pairs[0][0][0].logit;
+            cf[4 * rank + 1] = (temperature > 0.f) ? ml.z : pairs[0][0][1].logit;
             cf[4 * rank + 2] = ml.y;
             if (!rank) cf[4 * tp] = out->conf_logit[step];
         }
@@ -2736,7 +2822,7 @@ struct DSparkTp3Drafter::Impl {
     uint8_t* d_markov_packed = nullptr;       // W54 lane-major, solo TC path only
     uint8_t* d_markov_head_fp8 = nullptr;     // [VOCAB_TP_SHARD, 256]
     float*   d_markov_head_scale = nullptr;   // [VOCAB_TP_SHARD]
-    float2*  d_markov_sm_part = nullptr;      // [MARKOV_GEMV_BLOCKS] online softmax partials (W53-A)
+    float4*  d_markov_sm_part = nullptr;      // [MARKOV_GEMV_BLOCKS] online clean softmax partials (W53-A/W63)
     LowRankHead low_rank;
     bool apply_low_rank=false;
     bool share_routes=false;
@@ -3547,7 +3633,8 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
     e = cudaGetLastError();
     if (e != cudaSuccess) return e;
     const bool use_head4 = draft_head4_enabled() && head4_ready;
-    if (use_head4) {
+    const bool fp8_head_t1 = noise_on && (draft_head_fp8_t1_mode() >= 2) && model.lm_head_tp.weight;
+    if (use_head4 && !fp8_head_t1) {
         static const bool wide_fp4 = []() {
             const char* ev = std::getenv("DSV41_W50_DEC_FP4_WIDE");
             return !(ev && *ev && std::atoi(ev) == 0);
@@ -3560,7 +3647,7 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
                 d_base_logits + (size_t)r0 * vocab_shard, rc, 1, d_head4_scratch, s);
             if (e != cudaSuccess) return e;
         }
-    } else if (apply_low_rank && T <= LowRankHead::max_batch) {
+    } else if (apply_low_rank && !fp8_head_t1 && T <= LowRankHead::max_batch) {
         e = low_rank.run(d_x_final_norm, T, d_base_logits, s);
         if (e != cudaSuccess) return e;
     } else {
@@ -3572,7 +3659,7 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
     const int nf = n_slots * 4 * tp_size;
     const char* fm_env = std::getenv("DSV41_BATCH_MARKOV_FUSED");
     const bool fused_markov = !(fm_env && *fm_env && std::atoi(fm_env) == 0);
-    if (noise_on) {
+    if (noise_on && !fused_markov) {
         draft_noise_batch<<<dim3((valid_rows_shard + 255) / 256, T), 256, 0, s>>>(
             d_args, d_gumbel, rows, vocab_shard, valid_rows_shard, vocab_offset);
         e = cudaGetLastError();
@@ -3815,10 +3902,12 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body(
 
     // Sketches affect only proposals. Verification always uses the stock head.
     const bool use_head4 = draft_head4_enabled() && head4_ready;
-    if (use_head4) {
+    const int fp8_t1_m = draft_head_fp8_t1_mode();
+    const bool fp8_head_t1 = noise_on && (fp8_t1_m == 1 || fp8_t1_m == 2) && model.lm_head_tp.weight;
+    if (use_head4 && !fp8_head_t1) {
         e = v2_dec_fp4::dec_fp4_gemm_f32_out(lm_head4, d_x_final_norm, d_base_logits,
                                              M, 1, d_head4_scratch, s);
-    } else if (apply_low_rank) {
+    } else if (apply_low_rank && !fp8_head_t1) {
         e = low_rank.run(d_x_final_norm, M, d_base_logits, s);
     } else {
         e = fp8_ws.gemm_f32_out(d_x_final_norm, model.lm_head_tp, d_base_logits, M, s);
@@ -4713,6 +4802,10 @@ cudaError_t DSparkTp3Drafter::draft_block5(int32_t anchor_token, int anchor_pos,
                                      ? ++im.spin_seq : 0u;
     im.h_args_pinned->seed=seed;
     im.h_args_pinned->temperature=temperature;
+    {
+        const float* gc = dspark_gcouple_env();
+        for (int j = 0; j < DSPARK_MAX_BLOCK; ++j) im.h_args_pinned->gcouple[j] = gc[j];
+    }
     cudaError_t e = cudaSuccess;
     if (eager_mode) {
         e = cudaMemcpyAsync(im.d_args, im.h_args_pinned, sizeof(DraftArgs), cudaMemcpyHostToDevice, s);
@@ -4834,6 +4927,10 @@ cudaError_t DSparkTp3Drafter::draft_block_batch(int n_slots,
     im.h_args_pinned->temperature = 0.0f;
     im.h_args_pinned->batch_rows = rows_per_slot;
     im.h_args_pinned->batch_nslots = n_slots;
+    {
+        const float* gc = dspark_gcouple_env();
+        for (int j = 0; j < DSPARK_MAX_BLOCK; ++j) im.h_args_pinned->gcouple[j] = gc[j];
+    }
     bool any_noisy = false;
     for (int sl = 0; sl < DSPARK_BATCH_SLOTS; ++sl) {
         im.h_args_pinned->slot_anchor_tok[sl] = (sl < n_slots) ? anchor_tokens[sl] : 0;

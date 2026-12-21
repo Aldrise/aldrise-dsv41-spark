@@ -67,9 +67,17 @@ while(M<cap){
             double f=(v && *v)?std::atof(v):0.35;
             return f>0.05 && f<=1.0 ? f : 0.35;
         }();
+        static const double fork_cost_frac_t1=[](){
+            const char* v=std::getenv("DSV41_FORK_COST_FRAC_T1");
+            if(!v || !*v) return -1.0;
+            double f=std::atof(v);
+            return f>0.05 && f<=1.0 ? f : -1.0;
+        }();
+        const double active_fork_frac = (temperature > 0.f && fork_cost_frac_t1 > 0.0)
+                                            ? fork_cost_frac_t1 : fork_cost_frac;
         const double raw_cost=use_cal ? cf_step_ms[M]-cf_step_ms[M-1] :
                                   draft_width::extra_ms[M]-draft_width::extra_ms[M-1];
-        const double cost=raw_cost*(d==0 ? fork_cost_frac : std::min(1.0, fork_cost_frac + 0.30));
+        const double cost=raw_cost*(d==0 ? active_fork_frac : std::min(1.0, active_fork_frac + 0.30));
         if(p_cal>=fork_min_p_floor && p_cal>rate*cost && p_cal>best_p_cal){
             best=i;best_p_cal=p_cal;win_raw=raw;
         }

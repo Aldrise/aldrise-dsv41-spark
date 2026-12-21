@@ -1533,7 +1533,9 @@ struct FirstTokenLogprobs {
 
 struct GenerationParams {
     int   max_tokens           = 256;
-    float temperature          = 0.0f; // unrestricted Gumbel-Max for T>0
+    float temperature          = 0.0f; // coupled Gumbel-Max for T>0
+    float top_p                = 1.0f; // nucleus sampling in (0, 1] when T>0
+    int   top_k                = 0;    // top-k truncation (0 = disabled) when T>0
     uint64_t seed = 0;
     int fork_depth = 0;
     bool verify_cut = false;
