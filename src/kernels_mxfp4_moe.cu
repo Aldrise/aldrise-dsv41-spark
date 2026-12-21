@@ -6,6 +6,8 @@
 #include "v2_pf_dense_fp4.cuh"
 #include "w22_router_opt.cuh"
 #include "v2_router_bf16x.cuh"
+#define DSV41_NO_BUILD_DECODE_PLAN_DEF 1
+#include "v2_decode_plan.cuh"
 
 #include "checkpoint_math.cuh"
 #include <cuda_fp8.h>
@@ -3684,7 +3686,7 @@ void Mxfp4MoeWorkspace::shutdown() {
 
 cudaError_t Mxfp4MoeWorkspace::route_sp(const __nv_bfloat16* x, const LayerMoeWeights& moe,
                                        void* local_routes, int rows, cudaStream_t s, int m_block,
-                                       bool force_mma_split) {
+                                       bool force_mma_split, void* opt_plan, int opt_plan_w) {
     if (!impl_ || rows < 0 || rows > impl_->route_rows) return cudaErrorInvalidValue;
     if (!rows) return cudaSuccess;
     const int E = moe.num_experts, K = moe.topk;
@@ -3713,8 +3715,13 @@ cudaError_t Mxfp4MoeWorkspace::route_sp(const __nv_bfloat16* x, const LayerMoeWe
     const bool fast = rows >= 8 && w50_router_fast();
     const bool fast_b1 = rows >= 1 && rows <= 7 && (w51_router_b1() || w50_router_fast());
     if (fast52) {
+        static const bool bf16x_all = [] {
+            const char* e = std::getenv("DSV41_W66_ROUTER_BF16X_ALL");
+            return e && e[0] == '1' && !e[1];
+        }();
         if (moe.router_bf16x && moe.router_bf16x->valid() &&
-            ((rows >= 4 && rows <= 32 && !(rows >= 24 && w52_router_cublas())) ||
+            (bf16x_all ||
+             (rows >= 4 && rows <= 32 && !(rows >= 24 && w52_router_cublas())) ||
              (rows >= 49 && !w52_router_cublas()))) {
             cudaError_t ce = v2_router_bf16x::route_logits(x, *moe.router_bf16x, logits, rows, s);
             if (ce != cudaSuccess) return ce;
@@ -3764,6 +3771,15 @@ cudaError_t Mxfp4MoeWorkspace::route_sp(const __nv_bfloat16* x, const LayerMoeWe
         // router so kept rows keep bit-identical routing logits.
         launch_router_gemm_small(x, moe.gate_weight, logits, rows, E, s,
                                  force_mma_split && rows <= 16);
+    }
+    if (opt_plan != nullptr && rows >= 1 && rows <= 16 && E == 384 && K == 6 &&
+        opt_plan_w == 4 && w66_fuse_topk_plan_enabled()) {
+        router_topk_and_plan_w66<16, 16, false><<<1, 512, 0, s>>>(
+            logits, moe.gate_bias,
+            reinterpret_cast<w22route::W22RouteRow*>(local_routes),
+            reinterpret_cast<v2_decode_moe::Plan*>(opt_plan),
+            rows, E, K, ROUTED_SCALE_FACTOR, opt_plan_w);
+        return cudaGetLastError();
     }
     if (rows <= 8 && E <= w22route::W22_MAX_EXPERTS_CAP &&
         K <= w22route::W22_MAX_TOPK_CAP) {
@@ -3879,7 +3895,13 @@ cudaError_t Mxfp4MoeWorkspace::forward_tp3(
         auto status=checkpoint_math::linear(fp8_ws.cublas(),activations,weights,im->d_logits,M,E,HIDDEN_DIM,s);
         if(status!=cudaSuccess) return status;
     } else if (!routes) launch_router_gemm_small(x_norm, moe.gate_weight, im->d_logits, M, E, s);
-    int tile_m = (M <= 32 || wide_verify_dispatch || verify_tx) ? 16 : 64;
+    static const bool mtp_tile16 = [] {
+        const char* e = std::getenv("DSV41_MTP_TILE16");
+        return e && e[0] == '1' && !e[1];
+    }();
+    const bool force_mtp_t16 = mtp_tile16 && !ep && !tp4_prefill && K == DSPARK_TOPK_EXPERTS &&
+                               num_pairs <= im->decode_max_pairs;
+    int tile_m = (M <= 32 || wide_verify_dispatch || verify_tx || force_mtp_t16) ? 16 : 64;
     // Four 4096-row stripes bound the W2 list and give independent
     // column owners. W13 still sees each full local expert bucket.
     // Few rows leave the stripe worker serial over every active expert.

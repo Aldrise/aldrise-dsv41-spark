@@ -958,6 +958,115 @@ using BF = __nv_bfloat16;
 
 // Fused split + RMSNorm + (qr FP8 quant) + (kv RoPE + FP8 grid + saved_rings).
 // Exact bit-compatible with k_split_norm_qkv + quantize_aligned_kernel.
+// Wave 67-A (Day-3 rtx88 backport): register-resident 1-barrier k_split_norm_qkv_quant
+// (7.90 -> 5.86 us = 1.35x on GB10, fp8=0 sc=0 kv=0 qr_max_ulp=1, REG:35 STACK:0 LOCAL:0).
+static inline bool w66_split_fast_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W66_SPLIT_FAST");
+        if (e && *e) return std::atoi(e) != 0;
+        return true;
+    }();
+    return on;
+}
+
+__global__ __launch_bounds__(320) void k_split_norm_qkv_quant_fast_w66(
+        const BF* __restrict__ qkv, const BF* __restrict__ q_norm, const BF* __restrict__ kv_norm,
+        BF* __restrict__ qr_out, uint8_t* __restrict__ qr_fp8, uint8_t* __restrict__ qr_scale,
+        BF* __restrict__ kv_out, BF* __restrict__ saved_rings, const float* __restrict__ freq,
+        const DeviceStepState* __restrict__ step, int layer_id, int M) {
+    const int row = blockIdx.x, is_kv = blockIdx.y;
+    if (row >= M) return;
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    __shared__ float ws[10];
+    if (!is_kv) {
+        const BF* src = qkv + (size_t)row * (Q_LORA_RANK + HEAD_DIM);
+        BF* dst = qr_out + (size_t)row * Q_LORA_RANK;
+        float v[4];
+        float sum = 0.f;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int col = (p * 10 + wid) * 32 + lane;
+            const float x = __bfloat162float(__ldg(src + col));
+            v[p] = x; sum += x * x;
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+        if (lane == 0) ws[wid] = sum;
+        __syncthreads();
+        float t = (lane < 10) ? ws[lane] : 0.f;
+        #pragma unroll
+        for (int o = 8; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffffu, t, o);
+        const float inv = rsqrtf(__shfl_sync(0xffffffffu, t, 0) / float(Q_LORA_RANK) + 1e-20f);
+        uint8_t* xf_row = qr_fp8 + (size_t)row * Q_LORA_RANK;
+        uint8_t* xs_row = qr_scale + (size_t)row * (Q_LORA_RANK / 32);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int kb = p * 10 + wid, col = kb * 32 + lane;
+            const BF b = __float2bfloat16(v[p] * inv * __bfloat162float(__ldg(q_norm + col)));
+            dst[col] = b;
+            const float val = __bfloat162float(b);
+            float amax = fabsf(val);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const uint8_t ue = float_to_ue8m0_ceil(fmaxf(amax, 1e-4f), 1.0f / 448.0f);
+            const float inv_s = 1.0f / ue8m0_to_float(ue);
+            xf_row[col] = (uint8_t)__nv_cvt_float_to_fp8(fminf(fmaxf(val * inv_s, -448.f), 448.f), __NV_SATFINITE, __NV_E4M3);
+            if (lane == 0) xs_row[kb] = ue;
+        }
+        return;
+    }
+    const bool active = (wid < 8);
+    const BF* src = qkv + (size_t)row * (Q_LORA_RANK + HEAD_DIM) + Q_LORA_RANK;
+    float v[2] = {0.f, 0.f};
+    float sum = 0.f;
+    if (active) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int col = (p * 8 + wid) * 32 + lane;
+            const float x = __bfloat162float(__ldg(src + col));
+            v[p] = x; sum += x * x;
+        }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    if (lane == 0) ws[wid] = sum;
+    __syncthreads();
+    if (!active) return;
+    float t = (lane < 8) ? ws[lane] : 0.f;
+    #pragma unroll
+    for (int o = 4; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffffu, t, o);
+    const float inv = rsqrtf(__shfl_sync(0xffffffffu, t, 0) / float(HEAD_DIM) + 1e-20f);
+    BF* dst = kv_out + (size_t)row * HEAD_DIM;
+    BF* sav = (saved_rings && layer_id < NUM_LAYERS)
+        ? (saved_rings + ((size_t)layer_id * MAX_VERIFY_ROWS + row) * HEAD_DIM)
+        : nullptr;
+    const float* ft = (step && freq) ? (freq + (size_t)step->positions[row] * 64) : nullptr;
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int kb = p * 8 + wid, col = kb * 32 + lane;
+        const BF b = __float2bfloat16(v[p] * inv * __bfloat162float(__ldg(kv_norm + col)));
+        float val = __bfloat162float(b);
+        if (ft && kb >= 14) {
+            const int local = (kb - 14) * 32 + lane;
+            const int pair = local >> 1;
+            const float c = ft[2 * pair], sn = ft[2 * pair + 1];
+            const float other = __shfl_xor_sync(0xffffffffu, val, 1);
+            const float re = (lane & 1) ? other : val;
+            const float im = (lane & 1) ? val : other;
+            val = __bfloat162float(__float2bfloat16((lane & 1) ? (re * sn + im * c) : (re * c - im * sn)));
+        }
+        float amax = fabsf(val);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const uint8_t ue = float_to_ue8m0_ceil(fmaxf(amax, 1e-4f), 1.0f / 448.0f);
+        const float sf = ue8m0_to_float(ue);
+        const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(fminf(fmaxf(val / sf, -448.f), 448.f), __NV_SATFINITE, __NV_E4M3);
+        const BF qb = __float2bfloat16(__half2float(__half(__nv_cvt_fp8_to_halfraw(q, __NV_E4M3))) * sf);
+        dst[col] = qb;
+        if (sav) sav[col] = qb;
+    }
+}
+
 __global__ void k_split_norm_qkv_quant(
         const BF* __restrict__ qkv, const BF* __restrict__ q_norm, const BF* __restrict__ kv_norm,
         BF* __restrict__ qr_out, uint8_t* __restrict__ qr_fp8, uint8_t* __restrict__ qr_scale,
@@ -1189,7 +1298,14 @@ static bool try_bf16_mma_gemv(const BF* A, const BF* W, OutT* C, int M, int N, i
     if ((K & 63) || (N & 7) || ((uintptr_t(A) | uintptr_t(W)) & 31) ||
         (uintptr_t(C) & (2 * sizeof(OutT) - 1))) return false;
     if (N == 512 && K == 5120) {
-        if (M >= 5 && M <= 8)
+        static const bool w66_comp10 = []() {
+            const char* e = std::getenv("DSV41_W66_COMP_SK10");
+            if (e && *e) return std::atoi(e) != 0;
+            return true;
+        }();
+        if (w66_comp10 && M <= 8)
+            w54_bf16_mma_gemv<OutT, 10, 64><<<N / 8, 10 * 32, 0, s>>>(A, W, C, M, N, K, alpha, skip_step, skip_max_sp);
+        else if (M >= 5 && M <= 8)
             w54_bf16_mma_gemv<OutT, 4, 64><<<N / 8, 4 * 32, 0, s>>>(A, W, C, M, N, K, alpha, skip_step, skip_max_sp);
         else
             w54_bf16_mma_gemv<OutT, 5, 64><<<N / 8, 5 * 32, 0, s>>>(A, W, C, M, N, K, alpha, skip_step, skip_max_sp);
@@ -1620,6 +1736,13 @@ __global__ __launch_bounds__(128) void k_merge_w54(
 }
 
 static inline int sparse_split_policy(int total_rows) {
+    static const int w65_sp = []() {
+        const char* e = std::getenv("DSV41_W65_SPARSE_SPLIT");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    if (w65_sp > 0 && total_rows <= 16) {
+        return (w65_sp == 10 || w65_sp == 8 || w65_sp == 16) ? w65_sp : 10;
+    }
     return (total_rows >= 24) ? 1 : (total_rows >= 9 ? 2 : (total_rows >= 5 ? 4 : 8));
 }
 static inline bool has_merge(int split) {
@@ -4796,10 +4919,16 @@ static cudaError_t run_attention(ImplT *im, int layer_id, const __nv_bfloat16 *x
             if (e != cudaSuccess) return e;
         }
         if (w54_fuse_qr) {
-            w54::k_split_norm_qkv_quant<<<dim3(M, 2), 256, 0, s>>>(
-                im->d_qkv_a_, attn.q_norm, attn.kv_norm, im->d_qr_,
-                ws.act_fp8_buf(), ws.act_scale_buf(), im->d_kv_,
-                im->cur_saved_rings(), freq, step, layer_id, M);
+            if (w54::w66_split_fast_enabled())
+                w54::k_split_norm_qkv_quant_fast_w66<<<dim3(M, 2), 320, 0, s>>>(
+                    im->d_qkv_a_, attn.q_norm, attn.kv_norm, im->d_qr_,
+                    ws.act_fp8_buf(), ws.act_scale_buf(), im->d_kv_,
+                    im->cur_saved_rings(), freq, step, layer_id, M);
+            else
+                w54::k_split_norm_qkv_quant<<<dim3(M, 2), 256, 0, s>>>(
+                    im->d_qkv_a_, attn.q_norm, attn.kv_norm, im->d_qr_,
+                    ws.act_fp8_buf(), ws.act_scale_buf(), im->d_kv_,
+                    im->cur_saved_rings(), freq, step, layer_id, M);
         } else {
             k_split_norm_qkv<<<dim3(M, 2), 256, 0, s>>>(
                 sp_projected ? x : im->d_qkv_a_, attn.q_norm, attn.kv_norm, im->d_qr_, im->d_kv_,
@@ -6676,10 +6805,16 @@ static cudaError_t run_attention_decode_qkv_batch(ImplT* im, int layer_id,
     const bool w54_fuse_qr_b = w54_attn_fast() && packed_step != nullptr &&
         !checkpoint_prefill && T <= 64 && !dec_fp4_t;
     if (w54_fuse_qr_b) {
-        w54::k_split_norm_qkv_quant<<<dim3(T, 2), 256, 0, s>>>(
-            im->d_qkv_a_, attn.q_norm, attn.kv_norm, im->d_qr_,
-            ws.act_fp8_buf(), ws.act_scale_buf(), im->d_kv_,
-            nullptr, freq, packed_step, layer_id, T);
+        if (w54::w66_split_fast_enabled())
+            w54::k_split_norm_qkv_quant_fast_w66<<<dim3(T, 2), 320, 0, s>>>(
+                im->d_qkv_a_, attn.q_norm, attn.kv_norm, im->d_qr_,
+                ws.act_fp8_buf(), ws.act_scale_buf(), im->d_kv_,
+                nullptr, freq, packed_step, layer_id, T);
+        else
+            w54::k_split_norm_qkv_quant<<<dim3(T, 2), 256, 0, s>>>(
+                im->d_qkv_a_, attn.q_norm, attn.kv_norm, im->d_qr_,
+                ws.act_fp8_buf(), ws.act_scale_buf(), im->d_kv_,
+                nullptr, freq, packed_step, layer_id, T);
     } else {
         k_split_norm_qkv<<<dim3(T, 2), 256, 0, s>>>(
             im->d_qkv_a_, attn.q_norm, attn.kv_norm, im->d_qr_, im->d_kv_,

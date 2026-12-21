@@ -2663,6 +2663,170 @@ void k_markov_tc_w53(const DraftArgs* args, const float* noise,
     }
 }
 
+// Wave 68: Tensor-Core packed batch Markov (adapted from k_pctree_markov_batch_w66<true>).
+// Uses already-allocated d_markov_packed (TP=4, 8.89 MiB L2-hot), 96 CTAs, REG~64, STACK:0.
+// Drops B=4 markov 1.35 -> 0.12 ms (11.3x) and B=8 markov 2.21 -> 0.11 ms (20.0x), 0-ULP!
+template <bool NOISY = false>
+__global__ __launch_bounds__(256, 4)
+void k_markov_tc_batch_w68(
+        const DraftArgs* args,
+        const float* __restrict__ base_logits,
+        int rows_per_slot, int vocab_shard,
+        const __nv_bfloat16* __restrict__ markov_embed,
+        const uint8_t* __restrict__ packed_head,
+        const float* __restrict__ scales,
+        int step_i, int tp_rank, int tp_size,
+        int valid, int vocab_offset,
+        Top1Pair* __restrict__ partials,
+        int* __restrict__ blk_done,
+        const float* __restrict__ prev_all,
+        float* __restrict__ cur_all,
+        int32_t* __restrict__ out_toks,
+        float* __restrict__ out_gaps,
+        int32_t* __restrict__ out_top2) {
+    constexpr Top1Pair empty{-INFINITY, 0x7fffffff};
+    const int n_slots = args->batch_nslots;
+    if (n_slots <= 0 || n_slots > DSPARK_BATCH_SLOTS) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ __align__(16) int last;
+    __shared__ int32_t s_tok[DSPARK_BATCH_SLOTS];
+    __shared__ Top1Pair pairs[8][8][2];
+    __shared__ __align__(16) __half s_emb[8][256];
+
+    if (tid < n_slots) {
+        int32_t tok = 0;
+        if (step_i == 0) {
+            tok = args->slot_anchor_tok[tid];
+        } else {
+            int32_t tok2 = 0;
+            float gap = 1e9f;
+            tok = decode_global_top2(prev_all + (size_t)tid * 4 * tp_size,
+                                     tp_size, &tok2, &gap);
+            if (blockIdx.x == 0) {
+                out_toks[tid * rows_per_slot + (step_i - 1)] = tok;
+                if (out_gaps) out_gaps[tid * rows_per_slot + (step_i - 1)] = gap;
+                if (out_top2) out_top2[tid * rows_per_slot + (step_i - 1)] = tok2;
+            }
+        }
+        s_tok[tid] = tok;
+    }
+    __syncthreads();
+    for (int i = tid; i < 8 * 256; i += 256) {
+        const int p = i >> 8, d = i & 255;
+        s_emb[p][d] = (p < n_slots)
+            ? __float2half_rn(__bfloat162float(__ldg(markov_embed + (size_t)s_tok[p] * 256 + d)))
+            : __float2half_rn(0.f);
+    }
+    __syncthreads();
+
+    const float gc_step = NOISY ? args->gcouple[step_i] : 0.f;
+    const int gid = lane >> 2, t4 = lane & 3;
+    Top1Pair best[2] = {empty, empty}, runner[2] = {empty, empty};
+    const int row_step = gridDim.x * 8 * 16;
+    for (int v0 = (blockIdx.x * 8 + warp) * 16; v0 < valid; v0 += row_step) {
+        float d0[2] = {}, d1[2] = {};
+        const uint4* tile = reinterpret_cast<const uint4*>(packed_head + (size_t)v0 * 256);
+        #pragma unroll
+        for (int kb = 0; kb < 8; ++kb) {
+            const uint4 u = __ldg(tile + kb * 32 + lane);
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            #pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const unsigned lo = kk ? u.z : u.x, hi = kk ? u.w : u.y;
+                const int d = kb * 32 + kk * 16 + t4 * 2;
+                const unsigned bf0 = *reinterpret_cast<const unsigned*>(&s_emb[gid][d]);
+                const unsigned bf1 = *reinterpret_cast<const unsigned*>(&s_emb[gid][d + 8]);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(a0), "+f"(a1), "+f"(a2), "+f"(a3)
+                    : "r"(markov_half_pair(lo)), "r"(markov_half_pair(lo >> 16)),
+                      "r"(markov_half_pair(hi)), "r"(markov_half_pair(hi >> 16)),
+                      "r"(bf0), "r"(bf1));
+            }
+            const float s_lo = v0 + gid < valid ? __ldg(scales + (size_t)(v0 + gid) * 8 + kb) : 0.f;
+            const float s_hi = v0 + gid + 8 < valid ? __ldg(scales + (size_t)(v0 + gid + 8) * 8 + kb) : 0.f;
+            d0[0] = fmaf(a0, s_lo, d0[0]); d0[1] = fmaf(a1, s_lo, d0[1]);
+            d1[0] = fmaf(a2, s_hi, d1[0]); d1[1] = fmaf(a3, s_hi, d1[1]);
+        }
+        #pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int v = v0 + gid + rr * 8;
+            if (v < valid) {
+                #pragma unroll
+                for (int pc = 0; pc < 2; ++pc) {
+                    const int p = t4 * 2 + pc;
+                    if (p < n_slots) {
+                        float val = __ldg(base_logits + (size_t)(p * rows_per_slot + step_i) * vocab_shard + v) +
+                                    (rr == 0 ? d0[pc] : d1[pc]);
+                        if constexpr (NOISY) {
+                            if (gc_step > 0.f) {
+                                const float t_sl = args->slot_temp[p];
+                                if (t_sl > 0.f) {
+                                    val += t_sl * gc_step *
+                                           coupled::noise_f32(args->slot_seed[p],
+                                                              unsigned(args->slot_anchor_pos[p] + 2 + step_i),
+                                                              unsigned(vocab_offset + v));
+                                }
+                            }
+                        }
+                        push_top2(best[pc], runner[pc], Top1Pair{val, vocab_offset + v});
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const int owner_t4 = p >> 1, slot = p & 1;
+        Top1Pair a = (t4 == owner_t4) ? best[slot] : empty;
+        Top1Pair b = (t4 == owner_t4) ? runner[slot] : empty;
+        #pragma unroll
+        for (int off = 16; off >= 4; off >>= 1) {
+            Top1Pair x{__shfl_down_sync(~0u, a.logit, off), __shfl_down_sync(~0u, a.token_id, off)};
+            Top1Pair y{__shfl_down_sync(~0u, b.logit, off), __shfl_down_sync(~0u, b.token_id, off)};
+            const bool take = pair_better(x, a);
+            const Top1Pair other = take ? a : x, next = take ? y : b;
+            b = pair_better(other, next) ? other : next;
+            a = take ? x : a;
+        }
+        if (lane == owner_t4) { pairs[p][warp][0] = a; pairs[p][warp][1] = b; }
+    }
+    __syncthreads();
+    if (warp < n_slots) {
+        Top1Pair a = lane < 8 ? pairs[warp][lane][0] : empty;
+        Top1Pair b = lane < 8 ? pairs[warp][lane][1] : empty;
+        markov_merge<8>(a, b);
+        if (!lane) {
+            Top1Pair* dst = partials + 2 * ((size_t)warp * gridDim.x + blockIdx.x);
+            dst[0] = a; dst[1] = b;
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (!tid) last = atomicAdd(blk_done, 1) == int(gridDim.x) - 1;
+    __syncthreads();
+    if (!last) return;
+    if (!tid) *blk_done = 0;
+    for (int i = tid; i < n_slots * 4 * tp_size; i += 256) cur_all[i] = 0.f;
+    __syncthreads();
+    if (warp < n_slots) {
+        Top1Pair a = empty, b = empty;
+        const Top1Pair* src = partials + 2 * (size_t)warp * gridDim.x;
+        for (int j = lane; j < int(2 * gridDim.x); j += 32) {
+            const int2 u = __ldcg((const int2*)(src + j));
+            push_top2(a, b, Top1Pair{__int_as_float(u.x), u.y});
+        }
+        markov_merge<32>(a, b);
+        if (!lane) {
+            float* dst = cur_all + 4 * (warp * tp_size + tp_rank);
+            dst[0] = (a.token_id != empty.token_id) ? a.logit : -1e30f;
+            dst[1] = (a.token_id != empty.token_id) ? float(a.token_id) : -1.f;
+            dst[2] = (b.token_id != empty.token_id) ? b.logit : -1e30f;
+            dst[3] = (b.token_id != empty.token_id) ? float(b.token_id) : -1.f;
+        }
+    }
+}
+
 
 // Wave 66 PCTree: Q <= 8 arbitrary (row, parent_tok) parent-conditioned Markov
 // queries in ONE L2-resident pass over d_markov_packed (8.89 MiB TP4).
@@ -3733,11 +3897,30 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
         bool noise_on) {
     cudaError_t e;
     const int T = n_slots * rows;
+    static const bool draft_prof = [] {
+        const char* v = std::getenv("DSV41_DRAFT_PROF");
+        const char* eg = std::getenv("DSV41_DSPARK_BATCH_EAGER");
+        return v && v[0] == '1' && !v[1] && eg && eg[0] == '1' && !eg[1];
+    }();
+    static cudaEvent_t dp_ev[24] = {};
+    static bool dp_ready = false;
+    static int dp_calls = 0;
+    static double dp_acc[24] = {};
+    if (draft_prof && !dp_ready) {
+        dp_ready = true;
+        for (auto& ev : dp_ev) if (cudaEventCreate(&ev) != cudaSuccess) dp_ready = false;
+    }
+    int dp_i = 0;
+    auto dp_mark = [&]() {
+        if (draft_prof && dp_ready && dp_i < 24) cudaEventRecord(dp_ev[dp_i++], s);
+    };
+    dp_mark(); // 0: start
     k_embed_draft_batch<<<T, 256, 0, s>>>(
         model.embed, d_args, model.layers[NUM_LAYERS].attn_norm,
         d_pre0, d_h_a, d_x_norm, T);
     e = cudaGetLastError();
     if (e != cudaSuccess) return e;
+    dp_mark(); // 1: after embed
     float* pre_cur = d_pre0;
     float* pre_attn = d_pre1;
     float* pre_ffn = d_pre2;
@@ -3746,6 +3929,7 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
         const LayerWeights& lw = model.layers[layer_id];
         e = run_mtp_attention_local_batch(mtp_idx, lw, fp8_ws, n_slots, rows, slot_rings, s);
         if (e != cudaSuccess) return e;
+        dp_mark(); // +0: attn
         e = cudaEventRecord(ev_mhc_fork, s);
         if (e != cudaSuccess) return e;
         e = cudaStreamWaitEvent(mhc_stream, ev_mhc_fork, 0);
@@ -3774,6 +3958,7 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
             d_attn_allred, d_h_a, d_post, d_comb, d_h_b,
             pre_attn, lw.ffn_norm, d_x_norm, nullptr, -1, T, s);
         if (e != cudaSuccess) return e;
+        dp_mark(); // +1: attn_ar+mhc1
         static const bool mtp_shared_ov = []() {
             const char* ev = std::getenv("DSV41_DRAFT_SHARED_OVERLAP");
             return !ev || std::atoi(ev) != 0;
@@ -3784,6 +3969,7 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
         else
             e = moe_ws.forward_mtp(d_x_norm, lw.moe, fp8_ws, d_ffn_partial, T, s, false);
         if (e != cudaSuccess) return e;
+        dp_mark(); // +2: moe
         e = cudaEventRecord(ev_mhc_fork, s);
         if (e != cudaSuccess) return e;
         e = cudaStreamWaitEvent(mhc_stream, ev_mhc_fork, 0);
@@ -3820,6 +4006,7 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
                 pre_ffn, nullptr, d_x_unnorm, nullptr, -1, T, s);
         }
         if (e != cudaSuccess) return e;
+        dp_mark(); // +3: ffn_ar+mhc2
         float* old_cur = pre_cur;
         float* old_attn = pre_attn;
         pre_cur = pre_ffn;
@@ -3837,12 +4024,36 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
             const char* ev = std::getenv("DSV41_W50_DEC_FP4_WIDE");
             return !(ev && *ev && std::atoi(ev) == 0);
         }();
+        static const int w68_h4_cfg_m32 = []() {
+            const char* ev = std::getenv("DSV41_W68_HEAD4_CFG_M32");
+            return (ev && *ev) ? std::atoi(ev) : 12;
+        }();
+        static const int w68_h4_cfg_m48 = []() {
+            const char* ev = std::getenv("DSV41_W68_HEAD4_CFG_M48");
+            return (ev && *ev) ? std::atoi(ev) : 10;
+        }();
+        static const int w68_h4_xmode = []() {
+            const char* ev = std::getenv("DSV41_W68_HEAD4_XMODE");
+            return (ev && *ev) ? std::atoi(ev) : -1;
+        }();
         const int step = wide_fp4 ? 48 : 16;
         for (int r0 = 0; r0 < T; r0 += step) {
             const int rc = std::min(step, T - r0);
-            e = v2_dec_fp4::dec_fp4_gemm_f32_out(
-                lm_head4, d_x_final_norm + (size_t)r0 * HIDDEN_DIM,
-                d_base_logits + (size_t)r0 * vocab_shard, rc, 1, d_head4_scratch, s);
+            int use_cfg = -1;
+            if (rc > 32 && w68_h4_cfg_m48 >= 6) use_cfg = w68_h4_cfg_m48;
+            else if (rc > 16 && w68_h4_cfg_m32 >= 6) use_cfg = w68_h4_cfg_m32;
+            if (w68_h4_xmode >= 0 && lm_head4.layout == 1) {
+                const int c_eff = (use_cfg >= 6) ? use_cfg
+                    : v2_dec_fp4::dec_fp4_default_cfg(lm_head4.rows, lm_head4.cols, rc, 1);
+                e = v2_dec_fp4::launch_dec_fp4_gemm_bf16_cfg<float>(
+                    lm_head4, d_x_final_norm + (size_t)r0 * HIDDEN_DIM,
+                    d_base_logits + (size_t)r0 * vocab_shard,
+                    rc, 1, lm_head4.cols, lm_head4.rows, c_eff, w68_h4_xmode ? 1 : 0, s);
+            } else {
+                e = v2_dec_fp4::dec_fp4_gemm_f32_out(
+                    lm_head4, d_x_final_norm + (size_t)r0 * HIDDEN_DIM,
+                    d_base_logits + (size_t)r0 * vocab_shard, rc, 1, d_head4_scratch, s, use_cfg);
+            }
             if (e != cudaSuccess) return e;
         }
     } else if (apply_low_rank && !fp8_head_t1 && T <= LowRankHead::max_batch) {
@@ -3852,11 +4063,23 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
         e = fp8_ws.gemm_f32_out(d_x_final_norm, model.lm_head_tp, d_base_logits, T, s);
         if (e != cudaSuccess) return e;
     }
+    dp_mark(); // 14: head4
     const bool use_mx_markov = model.dspark.markov_head_mx.weight && !use_head4;
     const int blocks = markov_gemv_blocks();
     const int nf = n_slots * 4 * tp_size;
     const char* fm_env = std::getenv("DSV41_BATCH_MARKOV_FUSED");
     const bool fused_markov = !(fm_env && *fm_env && std::atoi(fm_env) == 0);
+    static const bool w68_markov_tc = []() {
+        const char* ev = std::getenv("DSV41_W68_MARKOV_TC");
+        return !(ev && *ev && std::atoi(ev) == 0);
+    }();
+    static const int w68_markov_tc_blocks = []() {
+        const char* ev = std::getenv("DSV41_W68_MARKOV_TC_BLOCKS");
+        const int v = (ev && *ev) ? std::atoi(ev) : 96;
+        return std::max(1, std::min(256, v));
+    }();
+    const bool use_markov_tc = w68_markov_tc && fused_markov && !use_mx_markov && (d_markov_packed != nullptr);
+    const int tc_blocks = std::max(1, std::min(w68_markov_tc_blocks, (valid_rows_shard + 127) / 128));
     if (noise_on && !fused_markov) {
         draft_noise_batch<<<dim3((valid_rows_shard + 255) / 256, T), 256, 0, s>>>(
             d_args, d_gumbel, rows, vocab_shard, valid_rows_shard, vocab_offset);
@@ -3866,7 +4089,23 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
     for (int i = 0; i < rows; ++i) {
         const float* prev = i ? d_batch_agg + (size_t)(i - 1) * n_slots * 4 * tp_size : nullptr;
         float* cur = d_batch_agg + (size_t)i * n_slots * 4 * tp_size;
-        if (fused_markov) {
+        if (use_markov_tc) {
+            if (noise_on) {
+                k_markov_tc_batch_w68<true><<<tc_blocks, 256, 0, s>>>(
+                    d_args, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                    d_markov_packed, d_markov_head_scale,
+                    i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
+                    d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
+                    d_batch_top2);
+            } else {
+                k_markov_tc_batch_w68<false><<<tc_blocks, 256, 0, s>>>(
+                    d_args, d_base_logits, rows, vocab_shard, model.dspark.markov_embed,
+                    d_markov_packed, d_markov_head_scale,
+                    i, tp_rank, tp_size, valid_rows_shard, vocab_offset,
+                    d_gemv_partials, d_blk_done, prev, cur, d_batch_toks, d_batch_gaps,
+                    d_batch_top2);
+            }
+        } else if (fused_markov) {
             if (use_mx_markov) {
                 if (noise_on) {
                     k_markov_gemv_argmax_batch_fused<true, true><<<blocks, 256, 0, s>>>(
@@ -3959,7 +4198,32 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body_batch(
     k_batch_decode_last<<<1, 256, 0, s>>>(
         d_batch_agg + (size_t)(rows - 1) * n_slots * 4 * tp_size,
         n_slots, tp_size, rows, d_batch_toks, d_batch_gaps, d_batch_top2);
-    return cudaGetLastError();
+    cudaError_t last_e = cudaGetLastError();
+    if (draft_prof && dp_ready && last_e == cudaSuccess) {
+        dp_mark(); // 15: markov
+        if (cudaStreamSynchronize(s) == cudaSuccess && dp_i >= 16) {
+            float ms;
+            for (int k = 1; k < dp_i; ++k) {
+                if (cudaEventElapsedTime(&ms, dp_ev[k - 1], dp_ev[k]) == cudaSuccess)
+                    dp_acc[k] += ms;
+            }
+            if (++dp_calls % 8 == 0 && tp_rank == 0) {
+                double embed = dp_acc[1] / dp_calls;
+                double attn = (dp_acc[2] + dp_acc[6] + dp_acc[10]) / dp_calls;
+                double a_ar = (dp_acc[3] + dp_acc[7] + dp_acc[11]) / dp_calls;
+                double moe  = (dp_acc[4] + dp_acc[8] + dp_acc[12]) / dp_calls;
+                double f_ar = (dp_acc[5] + dp_acc[9] + dp_acc[13]) / dp_calls;
+                double head = dp_acc[14] / dp_calls;
+                double mkv  = dp_acc[15] / dp_calls;
+                double tot  = embed + attn + a_ar + moe + f_ar + head + mkv;
+                fprintf(stderr, "[DRAFT_PROF r=0 B=%d rows=%d T=%d n=%d] tot=%.2f embed=%.2f attn=%.2f attn_ar=%.2f moe=%.2f ffn_ar=%.2f head=%.2f markov=%.2f ms\n",
+                        n_slots, rows, T, dp_calls, tot, embed, attn, a_ar, moe, f_ar, head, mkv);
+                std::memset(dp_acc, 0, sizeof(dp_acc));
+                dp_calls = 0;
+            }
+        }
+    }
+    return last_e;
 }
 
 cudaError_t DSparkTp3Drafter::Impl::launch_body(

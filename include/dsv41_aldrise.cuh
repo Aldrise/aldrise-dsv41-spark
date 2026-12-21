@@ -851,7 +851,7 @@ public:
     cudaError_t init(int max_rows = MAX_PREFILL_CHUNK, int tp_size = 3, bool v2_tight = false);
     void shutdown();
 
-    cudaError_t route_sp(const __nv_bfloat16* x, const LayerMoeWeights& moe, void* local_routes, int rows, cudaStream_t s, int m_block = 0, bool force_mma_split = false);
+    cudaError_t route_sp(const __nv_bfloat16* x, const LayerMoeWeights& moe, void* local_routes, int rows, cudaStream_t s, int m_block = 0, bool force_mma_split = false, void* opt_plan = nullptr, int opt_plan_w = 4);
     // Only DSpark can request block-shared routing. Ordinary TP calls
     // always use the checkpoint's router width.
     cudaError_t forward_mtp(const __nv_bfloat16* x, const LayerMoeWeights& moe,

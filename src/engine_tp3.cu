@@ -2686,9 +2686,6 @@ struct AldriseDsv41Engine::Impl {
             if (e != cudaSuccess) return e;
         }
         w45m_mark(); // m2 after shared fork
-        e = moe_ws.route_sp(x_norm_in, moe, v2.decode_routes, M, s, 0, v2_route_mma_suffix);
-        if (e != cudaSuccess) return e;
-        w45m_mark(); // m3 after route_sp
         const bool tma_path = M >= v2.dec_tma_min_m;
         // Wave 44: Hybrid Blackwell TC decode MoE (device-side hot/cold split,
         // CUDA-graph safe). DSV41_DEC_TC_MOE_MIN_M=0 disables (kill switch).
@@ -2717,6 +2714,13 @@ struct AldriseDsv41Engine::Impl {
         // k_build_hybrid_plan puts counts strictly below tc_t in cold.
         const bool scalar4 = narrow && M <= 16;
         const bool cold3 = narrow && tc_t <= 4;
+        // Wave 67-A: Fuse router_topk + k_v2_build_decode_plan for M<=16 (0 diffs, 1.52x).
+        const bool fuse_plan = w66_fuse_topk_plan_enabled() && !tc_path && !tma_path &&
+            M >= 1 && M <= 16 && moe.num_experts == 384 && moe.topk == 6 && !v2_route_mma_suffix;
+        e = moe_ws.route_sp(x_norm_in, moe, v2.decode_routes, M, s, 0, v2_route_mma_suffix,
+                            fuse_plan ? v2.decode_plan : nullptr, 4);
+        if (e != cudaSuccess) return e;
+        w45m_mark(); // m3 after route_sp
         v2_decode_moe_tc::TcParams tp{};
         if (tc_path) {
             tp.w1_packed = r.w1_weight;
@@ -2752,11 +2756,13 @@ struct AldriseDsv41Engine::Impl {
             e = cudaGetLastError();
             if (e != cudaSuccess) return e;
         } else {
-            k_v2_build_decode_plan<<<1, 512, 0, s>>>(
-                v2.decode_plan,
-                reinterpret_cast<const v2_decode_plan_detail::Route48*>(v2.decode_routes), M);
-            e = cudaGetLastError();
-            if (e != cudaSuccess) return e;
+            if (!fuse_plan) {
+                k_v2_build_decode_plan<<<1, 512, 0, s>>>(
+                    v2.decode_plan,
+                    reinterpret_cast<const v2_decode_plan_detail::Route48*>(v2.decode_routes), M);
+                e = cudaGetLastError();
+                if (e != cudaSuccess) return e;
+            }
             if (w45m && d_w45_moe_stats_)
                 w45_moe_stats_scalar_k<<<1, 1, 0, s>>>(v2.decode_plan,
                     d_w45_moe_stats_ + (size_t)l * 8);
@@ -2793,7 +2799,8 @@ struct AldriseDsv41Engine::Impl {
                 if (e != cudaSuccess) return e;
             }
             w45m_mark(); // m6 after shared wait
-            e = v2_decode_moe_tc::launch_v2_decode_moe_tc_down(tp, tc_bm, s, cold3);
+            e = v2_decode_moe_tc::launch_v2_decode_moe_tc_down(
+                tp, tc_bm, s, cold3, shared_stream, ev_shared_fork, ev_shared_done);
             if (e != cudaSuccess) return e;
             w45m_mark(); // m7 after down
             return e;

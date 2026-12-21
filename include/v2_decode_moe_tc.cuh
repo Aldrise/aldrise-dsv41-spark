@@ -1884,11 +1884,58 @@ inline cudaError_t launch_v2_decode_moe_tc_gate_up(const TcParams& p, int bm,
     return bm == 16 ? launch_hot_gate_up<16>(p, s) : launch_hot_gate_up<32>(p, s);
 }
 
+inline bool w67_tc_2stream_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DSV41_W67_TC_2STREAM");
+        if (e && *e) return std::atoi(e) != 0;
+        return true;
+    }();
+    return on;
+}
+
+inline int w67_tc_2stream_min_m() {
+    static const int v = [] {
+        const char* e = std::getenv("DSV41_W67_TC_2STREAM_MIN_M");
+        return (e && *e) ? std::atoi(e) : 48;
+    }();
+    return v;
+}
+
 // Phase 2: cold scalar W2 -> FP32, hot TC W2 -> FP32 pair, epilogue -> BF16.
+// Wave 67-A: when hot_stream/ev_fork/ev_done are supplied and M >= min_m (default 48),
+// overlaps down_cold_w52_fp32_kernel (on s) with down_tc_w52_kernel<32,1> (on hot_stream)
+// with explicit fork+join events (CUDA-graph safe, 0 byte diffs, -2.5..-5.3 ms/40L at M=56..64).
 inline cudaError_t launch_v2_decode_moe_tc_down(const TcParams& p, int bm,
-                                                cudaStream_t s, bool cold3 = false) {
+                                                cudaStream_t s, bool cold3 = false,
+                                                cudaStream_t hot_stream = nullptr,
+                                                cudaEvent_t ev_fork = nullptr,
+                                                cudaEvent_t ev_done = nullptr) {
     bm = tc_tile_size(bm, p.m);
     if (p.m < 1 || p.m > 64 || (bm != 8 && bm != 16 && bm != 32)) return cudaErrorInvalidValue;
+    if (w67_tc_2stream_enabled() && p.m >= w67_tc_2stream_min_m() &&
+        bm == 32 && w52_moe_fast() && cold3 &&
+        p.cold_out && p.hot_out && hot_stream && ev_fork && ev_done) {
+        Params cp = make_cold_params(p, false);
+        cudaError_t e = cudaEventRecord(ev_fork, s);
+        if (e != cudaSuccess) return e;
+        e = cudaStreamWaitEvent(hot_stream, ev_fork, 0);
+        if (e != cudaSuccess) return e;
+        down_cold_w52_fp32_kernel<<<H / 16, 32, (size_t)p.m * 16 * sizeof(float), s>>>(cp, p.cold_out);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+        e = launch_hot_down<32>(p, hot_stream);
+        if (e != cudaSuccess) return e;
+        e = cudaEventRecord(ev_done, hot_stream);
+        if (e != cudaSuccess) return e;
+        e = cudaStreamWaitEvent(s, ev_done, 0);
+        if (e != cudaSuccess) return e;
+        const int threads = 256;
+        int blocks = (int)(((size_t)p.m * H + threads - 1) / threads);
+        if (blocks > 2048) blocks = 2048;
+        if (blocks < 1) blocks = 1;
+        hybrid_epilogue_kernel<<<blocks, threads, 0, s>>>(p);
+        return cudaGetLastError();
+    }
     const int w66_mode = w66_tc_moe_fused_mode();
     if (w66_mode > 0 && w52_moe_fast() && cold3 && p.m >= 16 &&
         p.m <= (w66_mode >= 2 ? 64 : 48) &&

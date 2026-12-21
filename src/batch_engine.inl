@@ -3151,7 +3151,15 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                 int last_m = 0;
                 int n = 0;
             };
-            static std::array<WfAdaptState, batch::kMaxBatch + 1> wf_adapt_st{};
+            static const double wf_slope_init = [] {
+                const char* e = std::getenv("DSV41_WF_SLOPE_INIT");
+                return (e && *e) ? std::max(0.35, std::min(3.5, std::atof(e))) : 0.65;
+            }();
+            static std::array<WfAdaptState, batch::kMaxBatch + 1> wf_adapt_st = [] {
+                std::array<WfAdaptState, batch::kMaxBatch + 1> a{};
+                for (auto& s : a) s.slope_ms = wf_slope_init;
+                return a;
+            }();
             const bool need_clock = rtime || wf_log || wf_adaptive || wf_trace;
             // Conditional logistic fits on actually reached MTP proposals.
             // Preserve global calibration overrides on both sides of B=4.
@@ -3568,6 +3576,11 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                 float wf_min_p_live = wf_min_p;
                 if (wf_adaptive) {
                     M_budget = scfg.max_packed_rows;
+                    static const bool wf_cap_adapt_b8 = [] {
+                        const char* e = std::getenv("DSV41_WF_MAX_M_B8_ADAPT");
+                        return e && *e && std::atoi(e) != 0;
+                    }();
+                    if (wf_cap_adapt_b8 && B >= 5) M_budget = std::min(M_budget, wf_max_m_b8);
                     const bool prefill_busy = sched.prefilling_count() > 0 ||
                         (batch_queue_ && batch_queue_->has_pending());
                     const bool b4_steady = (B == 4) && !prefill_busy;
@@ -3584,7 +3597,15 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                         const char* e = std::getenv("DSV41_WF_HI_CAP_B4_STAG");
                         return (e && *e) ? float(std::atof(e)) : 0.14f;
                     }();
-                    float lo_cap = b4_steady ? 0.06f : 0.08f;
+                    static const float b4_lo_cap = []() {
+                        const char* e = std::getenv("DSV41_WF_LO_CAP_B4");
+                        return (e && *e) ? float(std::atof(e)) : 0.06f;
+                    }();
+                    static const float b8_lo_cap = []() {
+                        const char* e = std::getenv("DSV41_WF_LO_CAP_B8");
+                        return (e && *e) ? float(std::atof(e)) : 0.08f;
+                    }();
+                    float lo_cap = b4_steady ? b4_lo_cap : b8_lo_cap;
                     float hi_cap = b4_steady ? b4_hi_cap : ((B <= 4) ? b4_stag_hi_cap : b8_hi_cap);
                     if (any_noisy_round) {
                         if (B >= 5) {
@@ -3630,6 +3651,10 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                             ti.alt_root_tok = w.alt_root_tok;
                             ti.alt_root_p = w.alt_root_p;
                         }
+                        const auto& sp_rem = plan.slots[size_t(i)];
+                        ti.remaining = sp_rem.req
+                            ? std::max(1, sp_rem.req->cfg.max_tokens - sp_rem.req->output_count)
+                            : std::max(0, sp_rem.output_budget_remaining);
                     }
                     std::vector<batch::WfTreeSlotOutput> tout;
                     static const bool wf_pad_bucket = []() {
@@ -3644,9 +3669,18 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                         const char* v = std::getenv("DSV41_WF_SWAP_THR");
                         return (v && *v) ? std::max(0.0f, std::min(0.30f, float(std::atof(v)))) : 0.0f;
                     }();
+                    static const float wf_rem_gamma = []() {
+                        const char* v = std::getenv("DSV41_WF_REM_GAMMA");
+                        return (v && *v) ? std::max(0.0f, std::min(4.0f, float(std::atof(v)))) : 0.0f;
+                    }();
+                    static const float wf_rem_gate = []() {
+                        const char* v = std::getenv("DSV41_WF_REM_GATE");
+                        return (v && *v) ? std::max(0.0f, std::min(4.0f, float(std::atof(v)))) : 0.0f;
+                    }();
                     const int tot_rows = batch::build_waterfill_tree_plan(
                         tin, M_budget, wf_min_p_live, true, eff_fork_cost, eff_fork_gap_max,
-                        VOCAB_SIZE, tout, wf_pad_bucket, wf_max_fork_j, wf_swap_thr);
+                        VOCAB_SIZE, tout, wf_pad_bucket, wf_max_fork_j, wf_swap_thr, wf_rem_gamma,
+                        wf_rem_gate);
                     int off = 0;
                     for (int i = 0; i < B; ++i) {
                         batch::SlotDecodePlan& sp = plan.slots[size_t(i)];

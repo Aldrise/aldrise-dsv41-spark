@@ -1820,6 +1820,137 @@ __global__ void fp8_decode_w54_kernel(
     }
 }
 
+// Wave 67-A (Day-3 rtx88 backport): shared_w2 (N=5120, K=576) MXFP8 reg MMA
+// with SK=5 & 2B-aligned uint16_t scale loads (REG:40/46 STACK:0 LOCAL:0, cos=1.000000000000).
+static inline bool w66_shw2_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W66_SHW2");
+        if (e && *e) return std::atoi(e) != 0;
+        return true;
+    }();
+    return on;
+}
+
+template <typename OutT, int SK = 5, bool M16 = false>
+__global__ void fp8_shw2_reg_w66(
+        const uint8_t* __restrict__ A, const uint8_t* __restrict__ sA,
+        const uint8_t* __restrict__ B, const uint8_t* __restrict__ sB,
+        OutT* __restrict__ C, int M, int N, int K,
+        const DeviceStepState* skip_step, int skip_max_sp, int ldb, int ldsb) {
+    if (!ldb) ldb = K;
+    if (!ldsb) ldsb = K / 32;
+    if (skip_step && skip_step->start_pos <= skip_max_sp) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = lane >> 2, t = lane & 3;
+    const int col = blockIdx.x * 8;
+    if (col >= N) return;
+    const int row0 = (r < M) ? r : 0;
+    const int row1 = (M16 && r + 8 < M) ? (r + 8) : 0;
+    const uint8_t* Ap0 = A + size_t(row0) * K;
+    const uint8_t* sAp0 = sA + size_t(row0) * (K / 32);
+    const uint8_t* Ap1 = M16 ? (A + size_t(row1) * K) : nullptr;
+    const uint8_t* sAp1 = M16 ? (sA + size_t(row1) * (K / 32)) : nullptr;
+    const uint8_t* Bp = B + size_t(col + r) * ldb;
+    const uint8_t* sBp = sB + size_t(col / 32) * ldsb;
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+    auto tr4 = [&](unsigned x[4]) {
+        const bool odd = (t & 1) != 0;
+        const unsigned s1 = __shfl_xor_sync(~0u, odd ? x[0] : x[1], 1);
+        const unsigned s3 = __shfl_xor_sync(~0u, odd ? x[2] : x[3], 1);
+        if (odd) { x[0]=s1; x[2]=s3; } else { x[1]=s1; x[3]=s3; }
+        const bool hi = (t & 2) != 0;
+        const unsigned q2 = __shfl_xor_sync(~0u, hi ? x[0] : x[2], 2);
+        const unsigned q3 = __shfl_xor_sync(~0u, hi ? x[1] : x[3], 2);
+        if (hi) { x[0]=q2; x[1]=q3; } else { x[2]=q2; x[3]=q3; }
+    };
+    const int s = warp;
+    uint32_t w0=0,w1=0,w2=0,w3=0,w4=0,w5=0,w6=0,w7=0;
+    uint32_t a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
+    uint32_t b0=0,b1=0,b2=0,b3=0,b4=0,b5=0,b6=0,b7=0;
+    unsigned swc = 0, sxc0 = 0, sxc1 = 0;
+    if (s < 4) {
+        const int off = s * 128 + t * 32;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=r"(w0),"=r"(w1),"=r"(w2),"=r"(w3),"=r"(w4),"=r"(w5),"=r"(w6),"=r"(w7) : "l"(Bp + off));
+        asm volatile("ld.global.nc.L2::evict_last.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=r"(a0),"=r"(a1),"=r"(a2),"=r"(a3),"=r"(a4),"=r"(a5),"=r"(a6),"=r"(a7) : "l"(Ap0 + off));
+        if constexpr (M16) {
+            asm volatile("ld.global.nc.L2::evict_last.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                : "=r"(b0),"=r"(b1),"=r"(b2),"=r"(b3),"=r"(b4),"=r"(b5),"=r"(b6),"=r"(b7) : "l"(Ap1 + off));
+            sxc1 = unsigned(__ldg(reinterpret_cast<const uint16_t*>(sAp1 + s * 4))) |
+                   (unsigned(__ldg(reinterpret_cast<const uint16_t*>(sAp1 + s * 4 + 2))) << 16);
+        }
+        swc = unsigned(__ldg(reinterpret_cast<const uint16_t*>(sBp + s * 4))) |
+              (unsigned(__ldg(reinterpret_cast<const uint16_t*>(sBp + s * 4 + 2))) << 16);
+        sxc0 = unsigned(__ldg(reinterpret_cast<const uint16_t*>(sAp0 + s * 4))) |
+               (unsigned(__ldg(reinterpret_cast<const uint16_t*>(sAp0 + s * 4 + 2))) << 16);
+    } else {
+        if (t < 2) {
+            const int off = 512 + t * 32;
+            asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                : "=r"(w0),"=r"(w1),"=r"(w2),"=r"(w3),"=r"(w4),"=r"(w5),"=r"(w6),"=r"(w7) : "l"(Bp + off));
+            asm volatile("ld.global.nc.L2::evict_last.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                : "=r"(a0),"=r"(a1),"=r"(a2),"=r"(a3),"=r"(a4),"=r"(a5),"=r"(a6),"=r"(a7) : "l"(Ap0 + off));
+            if constexpr (M16) {
+                asm volatile("ld.global.nc.L2::evict_last.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                    : "=r"(b0),"=r"(b1),"=r"(b2),"=r"(b3),"=r"(b4),"=r"(b5),"=r"(b6),"=r"(b7) : "l"(Ap1 + off));
+            }
+        }
+        swc = unsigned(__ldg(reinterpret_cast<const uint16_t*>(sBp + 16)));
+        sxc0 = unsigned(__ldg(reinterpret_cast<const uint16_t*>(sAp0 + 16)));
+        if constexpr (M16) sxc1 = unsigned(__ldg(reinterpret_cast<const uint16_t*>(sAp1 + 16)));
+    }
+    unsigned bl[4]={w0,w1,w2,w3}, bh[4]={w4,w5,w6,w7}, al[4]={a0,a1,a2,a3}, ah[4]={a4,a5,a6,a7};
+    tr4(bl); tr4(bh); tr4(al); tr4(ah);
+    unsigned a1l[4]={b0,b1,b2,b3}, a1h[4]={b4,b5,b6,b7};
+    if constexpr (M16) { tr4(a1l); tr4(a1h); }
+    const int nj = (s < 4) ? 4 : 2;
+    for (int j = 0; j < nj; ++j) {
+        const unsigned sx_row = (M16 && (t & 1)) ? sxc1 : sxc0;
+        asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
+            "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{%11,%11},%12,{%11,%11};"
+            : "+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3)
+            : "r"(al[j]),"r"(M16 ? a1l[j] : 0u),"r"(ah[j]),"r"(M16 ? a1h[j] : 0u),"r"(bl[j]),"r"(bh[j]),
+              "r"(unsigned(uint8_t(sx_row >> (8 * j)))),"h"(uint16_t(0)),"r"(unsigned(uint8_t(swc >> (8 * j)))));
+    }
+    if constexpr (!M16) {
+        __shared__ float2 part[SK][32];
+        part[warp][lane] = make_float2(c0, c1);
+        __syncthreads();
+        if (warp != 0) return;
+        c0 = c1 = 0.f;
+        #pragma unroll
+        for (int k = 0; k < SK; ++k) { c0 += part[k][lane].x; c1 += part[k][lane].y; }
+        if (t < 4 && r < M) {
+            OutT* out = C + col + t * 2 + r * N;
+            if constexpr (std::is_same_v<OutT, float>) *reinterpret_cast<float2*>(out) = make_float2(c0, c1);
+            else *reinterpret_cast<__nv_bfloat162*>(out) = __floats2bfloat162_rn(c0, c1);
+        }
+    } else {
+        __shared__ float4 part[SK][32];
+        part[warp][lane] = make_float4(c0, c1, c2, c3);
+        __syncthreads();
+        if (warp != 0) return;
+        c0 = c1 = c2 = c3 = 0.f;
+        #pragma unroll
+        for (int k = 0; k < SK; ++k) {
+            const float4 p = part[k][lane];
+            c0 += p.x; c1 += p.y; c2 += p.z; c3 += p.w;
+        }
+        if (t < 4 && r < M) {
+            OutT* out = C + col + t * 2 + r * N;
+            if constexpr (std::is_same_v<OutT, float>) *reinterpret_cast<float2*>(out) = make_float2(c0, c1);
+            else *reinterpret_cast<__nv_bfloat162*>(out) = __floats2bfloat162_rn(c0, c1);
+        }
+        if (t < 4 && r + 8 < M) {
+            OutT* out = C + col + t * 2 + (r + 8) * N;
+            if constexpr (std::is_same_v<OutT, float>) *reinterpret_cast<float2*>(out) = make_float2(c2, c3);
+            else *reinterpret_cast<__nv_bfloat162*>(out) = __floats2bfloat162_rn(c2, c3);
+        }
+    }
+}
+
 template <typename OutT, bool MX>
 static bool try_fp8_w54(const uint8_t* x, const uint8_t* xs, const Fp8Block32Mat& w, OutT* y,
         int M, int groups, cudaStream_t s, const DeviceStepState* step, int skip_max_sp,
@@ -1871,6 +2002,13 @@ static bool try_fp8_w54(const uint8_t* x, const uint8_t* xs, const Fp8Block32Mat
                 return true;
             }
             if (k == 576 && n == 5120) {
+                if constexpr (MX && T == 1 && !H) {
+                    if (w66_shw2_enabled()) {
+                        fp8_shw2_reg_w66<OutT, 5, true><<<dim3(n / 8, 1), 5 * 32, 0, s>>>(
+                            x, xs, w.weight, w.scale, y, M, n, k, step, skip_max_sp, ldb, ldsb);
+                        return true;
+                    }
+                }
                 fp8_decode_w54_kernel<OutT, 1, 4, 64, T, H, MX, RE2><<<dim3((n / 8 + 3) / 4, 1), 4 * 32, 0, s>>>(
                     x, xs, w.weight, w.scale, y, M, n, k, 1, step, skip_max_sp, ldb, ldsb);
                 return true;
@@ -2102,6 +2240,13 @@ static bool try_fp8_w55(const uint8_t* x, const uint8_t* xs, const Fp8Block32Mat
                 x, xs, w.weight, w.scale, y, M, n, k, 1, step, skip_max_sp, ldb, ldsb);
             return true;
         }
+        if constexpr (MX) {
+            if (k == 576 && n == 5120 && w66_shw2_enabled()) {
+                fp8_shw2_reg_w66<OutT, 5, false><<<dim3(n / 8, 1), 5 * 32, 0, s>>>(
+                    x, xs, w.weight, w.scale, y, M, n, k, step, skip_max_sp, ldb, ldsb);
+                return true;
+            }
+        }
         return false;
     }
     if (n == 1024 && k == 4096 && groups >= 2 && groups <= 8) {
@@ -2300,7 +2445,15 @@ static cudaError_t gemm_prequant_impl(WsState* im, const uint8_t* x_fp8, const u
         return cudaGetLastError();
     }
     const bool fast_prefill = im->fast_prefill_lt && M >= 256;
-    if (im->invariant_lt && w.fp8h && w.fp8h->valid() && M >= 1 && M <= 64
+    static const int w68_fp8h_max_m = []() {
+        const char* ev = std::getenv("DSV41_W68_FP8H_MAX_M");
+        return (ev && *ev) ? std::atoi(ev) : 64;
+    }();
+    static const bool w68_skip_mx_m33 = []() {
+        const char* ev = std::getenv("DSV41_W68_SKIP_MX_M33");
+        return ev && *ev && std::atoi(ev) != 0;
+    }();
+    if (im->invariant_lt && w.fp8h && w.fp8h->valid() && M >= 1 && M <= w68_fp8h_max_m
             && (M <= 24 || K != 5120)) {
         const int32_t* skip_sp = skip_step ? &skip_step->start_pos : nullptr;
         const size_t f32_cap = im->f32_out_bytes / sizeof(float);
@@ -2321,7 +2474,7 @@ static cudaError_t gemm_prequant_impl(WsState* im, const uint8_t* x_fp8, const u
                                          M, im->d_f32_out, f32_cap, s, skip_sp, skip_max_sp);
         if (fe == cudaSuccess) return cudaSuccess;
     }
-    const int mx_max_m = w53_dense_fast_enabled() ? 64 : 48;
+    const int mx_max_m = w68_skip_mx_m33 ? 32 : (w53_dense_fast_enabled() ? 64 : 48);
     if (im->invariant_lt && N <= im->max_n && (M <= mx_max_m || w49_short_pack) && (out_dtype
             ? try_mx_decode(x_fp8,x_scale,w,static_cast<__nv_bfloat16*>(y),M,1,s,skip_step,skip_max_sp)
             : try_mx_decode(x_fp8,x_scale,w,static_cast<float*>(y),M,1,s,skip_step,skip_max_sp)))
@@ -2537,7 +2690,13 @@ cudaError_t Fp8GemmWorkspace::grouped_woa_prequant_bf16(const Fp8Block32Mat& w,
         scatter_woa<<<dim3(Ng/256,M,g_local),256,0,s>>>(tmp,y,M,g_local,Ng);
         return cudaGetLastError();
     }
-    if (im->invariant_lt && w.fp8h && w.fp8h->valid() && M >= 1 && M <= 64) {
+    static const int w68_fp8h_woa_max_m = []() {
+        const char* ev = std::getenv("DSV41_W68_FP8H_WOA_MAX_M");
+        if (ev && *ev) return std::atoi(ev);
+        const char* ev2 = std::getenv("DSV41_W68_FP8H_MAX_M");
+        return (ev2 && *ev2) ? std::atoi(ev2) : 64;
+    }();
+    if (im->invariant_lt && w.fp8h && w.fp8h->valid() && M >= 1 && M <= w68_fp8h_woa_max_m) {
         const size_t f32_cap = im->f32_out_bytes / sizeof(float);
         if (v2_fp8h::fp8h_grouped_woa_bf16_out(im->d_act_fp8, im->d_act_scale, *w.fp8h,
                                                y, M, g_local, im->d_f32_out, f32_cap, s) == cudaSuccess)

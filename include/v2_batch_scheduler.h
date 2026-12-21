@@ -1861,6 +1861,7 @@ struct WfTreeSlotInput {
     int32_t alt_root_tok = -1;                   // e.g. mtp[0] when shared_sam overrides root
     float   alt_root_p = 0.0f;                   // probability of alt_root_tok
     bool    has_top2[kMaxDraftPerSlot] = {};     // true iff top2_tok[j] is valid & != chain_tok[j]
+    int     remaining = 0;                       // Wave 68: optional remaining output budget (0 = ignore)
 };
 
 struct WfTreeSlotOutput {
@@ -1890,7 +1891,9 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
                                      std::vector<WfTreeSlotOutput>& out,
                                      bool pad_to_bucket = true,
                                      int max_fork_depth = 2,
-                                     float swap_tail_thr = 0.0f) {
+                                     float swap_tail_thr = 0.0f,
+                                     float rem_gamma = 0.0f,
+                                     float rem_gate = 0.0f) {
     const int B = int(in.size());
     out.assign(size_t(B), WfTreeSlotOutput{});
     if (B <= 0) return 0;
@@ -1924,6 +1927,11 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
         }
     }
 
+    int max_rem = 0;
+    if (rem_gamma > 0.0f || rem_gate > 0.0f) {
+        for (int i = 0; i < B; ++i)
+            if (in[size_t(i)].remaining > max_rem) max_rem = in[size_t(i)].remaining;
+    }
     int total = B;
     auto pick_best = [&](float min_score) -> bool {
         int best_slot = -1;
@@ -1938,6 +1946,12 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
             const auto& sw = st[size_t(i)];
             const int added = int(sw.nodes.size()) - 1;
             if (added >= si.max_v || added >= kMaxDraftPerSlot) continue;
+            const float w_rem = (rem_gamma > 0.0f && max_rem > 0 && si.remaining > 0)
+                ? std::pow(float(si.remaining) / float(max_rem), rem_gamma)
+                : 1.0f;
+            const float min_score_i = (rem_gate > 0.0f && min_score > 0.0f && max_rem > 0 && si.remaining > 0)
+                ? std::min(0.75f, min_score / std::max(0.20f, std::pow(float(si.remaining) / float(max_rem), rem_gate)))
+                : min_score;
 
             // Candidate 1: next primary depth extension.
             const int j = sw.chain_added;
@@ -1945,8 +1959,9 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
                 const int32_t tok = si.chain_tok[j];
                 if (tok >= 0 && tok < vocab_size) {
                     const float gain = sw.chain_psurv[j];
-                    const float score = gain / 1.0f;
-                    if (score >= min_score && score > best_score) {
+                    const float eff_gain = gain / 1.0f;
+                    const float score = eff_gain * w_rem;
+                    if (eff_gain >= min_score_i && score > best_score) {
                         best_score = score;
                         best_slot = i;
                         const int8_t par = (j == 0) ? int8_t(0) : int8_t(sw.chain_node[j - 1]);
@@ -1963,8 +1978,9 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
                 if (!sw.alt_root_added && si.alt_root_tok >= 0 && si.alt_root_tok < vocab_size &&
                     si.chain_len > 0 && si.alt_root_tok != si.chain_tok[0] && sw.chain_added >= 1) {
                     const float gain = std::max(0.01f, si.alt_root_p);
-                    const float score = gain / c_fork;
-                    if (score >= min_score && score > best_score) {
+                    const float eff_gain = gain / c_fork;
+                    const float score = eff_gain * w_rem;
+                    if (eff_gain >= min_score_i && score > best_score) {
                         best_score = score;
                         best_slot = i;
                         best_cand = CandNode{si.alt_root_tok, 0, 1, gain, c_fork, true};
@@ -1985,8 +2001,9 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
                     const float p1 = si.chain_pstep[fj];
                     const float p2_given_miss = wf_fork_prob_given_miss(p1, si.chain_gap[fj]);
                     const float gain = p_surv_parent * std::max(0.0f, 1.0f - p1) * p2_given_miss;
-                    const float score = gain / c_fork;
-                    if (score >= min_score && score > best_score) {
+                    const float eff_gain = gain / c_fork;
+                    const float score = eff_gain * w_rem;
+                    if (eff_gain >= min_score_i && score > best_score) {
                         best_score = score;
                         best_slot = i;
                         const int8_t par = (fj == 0) ? int8_t(0) : int8_t(sw.chain_node[fj - 1]);
