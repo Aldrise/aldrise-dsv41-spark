@@ -1727,21 +1727,30 @@ __global__ void k_sparse_attn_split_fp4(const B* q, const B* ring, const B* cat,
 
 
 
-__device__ __noinline__ void decode_comp_key_bf16(const uint8_t* __restrict__ nib,
-                                                  const uint8_t* __restrict__ scale,
-                                                  int g, int lane, uint4& out0, uint4& out1) {
+// Wave 65-B: inline low-register E2M1->BF16 decode eliminates __noinline__ CALL + 32B stack
+// while keeping REG=80 under __launch_bounds__(256, 3) (0 bit diffs).
+__device__ __forceinline__ void decode_comp_key_bf16(const uint8_t* __restrict__ nib,
+                                                     const uint8_t* __restrict__ scale,
+                                                     int g, int lane, uint4& out0, uint4& out1) {
     const uint2 nw = *reinterpret_cast<const uint2*>(nib + (size_t)g * 256 + lane * 8);
-    const uint8_t sb = scale[(size_t)g * 32 + lane];
-    float v[16];
-    decode_comp16(nw, e4m3_to_float(sb), v);
-    uint32_t p[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        __nv_bfloat162 b = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
-        memcpy(&p[i], &b, 4);
-    }
-    out0 = make_uint4(p[0], p[1], p[2], p[3]);
-    out1 = make_uint4(p[4], p[5], p[6], p[7]);
+    const float sc = e4m3_to_float(scale[(size_t)g * 32 + lane]);
+    auto cvt4 = [&](uint32_t word) -> uint4 {
+        uint32_t h0, h1, h2, h3;
+        asm("{.reg .b8 q0,q1,q2,q3; mov.b32 {q0,q1,q2,q3}, %4;\n\t"
+            "cvt.rn.f16x2.e2m1x2 %0, q0;\n\t"
+            "cvt.rn.f16x2.e2m1x2 %1, q1;\n\t"
+            "cvt.rn.f16x2.e2m1x2 %2, q2;\n\t"
+            "cvt.rn.f16x2.e2m1x2 %3, q3;}"
+            : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3) : "r"(word));
+        auto pack = [&](uint32_t hr) -> uint32_t {
+            float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+            __nv_bfloat162 b = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+            uint32_t u; memcpy(&u, &b, 4); return u;
+        };
+        return make_uint4(pack(h0), pack(h1), pack(h2), pack(h3));
+    };
+    out0 = cvt4(nw.x);
+    out1 = cvt4(nw.y);
 }
 
 // Shared-head FP4 sparse attention: one CTA (16 warps = 512 threads) owns one
@@ -1760,7 +1769,7 @@ void k_sparse_attn_split_fp4_sh(const B* q, const B* ring, const B* cat,
                                 int M, int heads, int start_pos, int ratio,
                                 const DeviceStepState* step,
                                 float* pm, float* pl, float* pacc,
-                                const float* freq, const Fp4SparseTable ms = {}) {
+                                const float* freq, const __grid_constant__ Fp4SparseTable ms = {}) {
     (void)sink;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1916,6 +1925,24 @@ void k_sparse_attn_split_fp4_sh(const B* q, const B* ring, const B* cat,
         for (int kk = warp; kk < 16; kk += 8)
             if (t0 + kk < nkeys) decode_key_to_shared(kk, t0 + kk);
         __syncthreads();
+        // Wave 65-B: k+1 tile lookahead L2 prefetch during head compute (-410..-451 us/40L at M=48).
+        if (t0 + 16 < nkeys) {
+            #pragma unroll
+            for (int kk = warp; kk < 16; kk += 8) {
+                const int tn = t0 + 16 + kk;
+                if (tn < nkeys) {
+                    const int gn = keys_fp4[tn];
+                    if (gn >= 0) {
+                        if (lane == 0 || lane == 16)
+                            asm volatile("prefetch.global.L2 [%0];" :: "l"(nib_v + (size_t)gn * 256 + lane * 8));
+                        else if (lane == 1)
+                            asm volatile("prefetch.global.L2 [%0];" :: "l"(scale_v + (size_t)gn * 32));
+                    } else if (keys_bf[tn] != nullptr && (lane & 3) == 0) {
+                        asm volatile("prefetch.global.L2 [%0];" :: "l"(keys_bf[tn] + lane * 16));
+                    }
+                }
+            }
+        }
         if (head_active) {
             const int ntile = min(16, nkeys - t0);
             #pragma unroll 1

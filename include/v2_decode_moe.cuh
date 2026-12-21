@@ -562,7 +562,19 @@ __device__ __forceinline__ void stage2(const Params &p, int col, Group a, Group 
 template <int M, int Limit = 8> static __global__ void down(Params p) {
     if (p.pdl) aldrise_dsv41::pdl::trigger();
     int col = blockIdx.x * 16, h = col + channel<8>(threadIdx.x);
-    float sum[M] = {};
+    // Wave 65-B: for M>=16, accumulating in __shared__ s_sum[M][16] replaces the
+    // O(M) predicated register compare chain (CONSTANT[2] 24KB->36B) and saves
+    // -122.7 us/layer (-4.91 ms/40L) at M=64 with STACK=0 and 0 bit diffs!
+    constexpr bool UseSmemAcc = (M >= 16);
+    __shared__ __align__(16) float s_sum[UseSmemAcc ? M : 1][16];
+    float sum[UseSmemAcc ? 1 : M] = {};
+    if constexpr (UseSmemAcc) {
+        if (threadIdx.x < 16) {
+            #pragma unroll 4
+            for (int t = 0; t < M; ++t) s_sum[t][threadIdx.x] = 0.f;
+        }
+        __syncwarp();
+    }
     // Wave 16-B: while gate_up finishes, prefetch the first tile pair's W2
     // weight rows into L2 (plan was produced before gate_up started).
     if (p.pdl && p.plan->tiles() > 0) {
@@ -588,45 +600,71 @@ template <int M, int Limit = 8> static __global__ void down(Params p) {
         }
         aldrise_dsv41::pdl::wait();
     }
+    auto step_smem = [&](auto T_tag, Group a, Group b) {
+        constexpr int T = decltype(T_tag)::value;
+        Group cur = (threadIdx.x < 16 ? a : b);
+        float g[T];
+        project<T, false>(p, cur.expert, col, cur.begin, g, cur.count);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = __shfl_down_sync(~0u, g[t], 16);
+            if (threadIdx.x < 16) {
+                if (t < a.count) {
+                    int tok = p.plan->token[a.begin + t];
+                    s_sum[tok][threadIdx.x] = __fadd_rn(s_sum[tok][threadIdx.x], g[t]);
+                }
+                if (t < b.count) {
+                    int tok = p.plan->token[b.begin + t];
+                    s_sum[tok][threadIdx.x] = __fadd_rn(s_sum[tok][threadIdx.x], v);
+                }
+            }
+        }
+    };
     for (int id = 0; id < p.plan->tiles(); id += 2) {
         Group a = p.plan->groups[id];
         Group b = id + 1 < p.plan->tiles() ? p.plan->groups[id + 1] : Group{a.expert, a.begin, 0, 0};
-        switch (max(a.count, b.count)) {
+        if constexpr (UseSmemAcc) {
+            switch (max(a.count, b.count)) {
 #if DSV41_DEC_MAX_TILE_ROWS >= 8
-        case 8:
-            if constexpr (Limit >= 8) stage2<8>(p, col, a, b, sum);
-            break;
+            case 8: if constexpr (Limit >= 8) step_smem(std::integral_constant<int, 8>{}, a, b); break;
 #endif
-        case 7:
-            if constexpr (Limit >= 7) stage2<7>(p, col, a, b, sum);
-            break;
-        case 6:
-            if constexpr (Limit >= 6) stage2<6>(p, col, a, b, sum);
-            break;
-        case 5:
-            if constexpr (Limit >= 5) stage2<5>(p, col, a, b, sum);
-            break;
-        case 4:
-            stage2<4>(p, col, a, b, sum);
-            break;
-        case 3:
-            stage2<3>(p, col, a, b, sum);
-            break;
-        case 2:
-            stage2<2>(p, col, a, b, sum);
-            break;
-        case 1:
-            stage2<1>(p, col, a, b, sum);
-            break;
+            case 7: if constexpr (Limit >= 7) step_smem(std::integral_constant<int, 7>{}, a, b); break;
+            case 6: if constexpr (Limit >= 6) step_smem(std::integral_constant<int, 6>{}, a, b); break;
+            case 5: if constexpr (Limit >= 5) step_smem(std::integral_constant<int, 5>{}, a, b); break;
+            case 4: step_smem(std::integral_constant<int, 4>{}, a, b); break;
+            case 3: step_smem(std::integral_constant<int, 3>{}, a, b); break;
+            case 2: step_smem(std::integral_constant<int, 2>{}, a, b); break;
+            case 1: step_smem(std::integral_constant<int, 1>{}, a, b); break;
+            }
+        } else {
+            switch (max(a.count, b.count)) {
+#if DSV41_DEC_MAX_TILE_ROWS >= 8
+            case 8: if constexpr (Limit >= 8) stage2<8>(p, col, a, b, sum); break;
+#endif
+            case 7: if constexpr (Limit >= 7) stage2<7>(p, col, a, b, sum); break;
+            case 6: if constexpr (Limit >= 6) stage2<6>(p, col, a, b, sum); break;
+            case 5: if constexpr (Limit >= 5) stage2<5>(p, col, a, b, sum); break;
+            case 4: stage2<4>(p, col, a, b, sum); break;
+            case 3: stage2<3>(p, col, a, b, sum); break;
+            case 2: stage2<2>(p, col, a, b, sum); break;
+            case 1: stage2<1>(p, col, a, b, sum); break;
+            }
         }
     }
     if (threadIdx.x >= 16) return;
-#pragma unroll
-    for (int t = 0; t < M; t++)
-        if (t < p.m) {
+    if constexpr (UseSmemAcc) {
+        for (int t = 0; t < p.m; ++t) {
             int idx = t * H + h;
-            p.out[idx] = __float2bfloat16_rn(__fadd_rn(sum[t], p.shared ? p.shared[idx] : 0.f));
+            p.out[idx] = __float2bfloat16_rn(__fadd_rn(s_sum[t][threadIdx.x], p.shared ? p.shared[idx] : 0.f));
         }
+    } else {
+#pragma unroll
+        for (int t = 0; t < M; t++)
+            if (t < p.m) {
+                int idx = t * H + h;
+                p.out[idx] = __float2bfloat16_rn(__fadd_rn(sum[t], p.shared ? p.shared[idx] : 0.f));
+            }
+    }
 }
 
 // Input and output may not alias. On one rank shared is added after
@@ -907,6 +945,68 @@ static __global__ void down_w58_single(Params p) {
         }
 }
 
+// Wave 66: 0-ULP single-warp SMEM accumulator down (M=4..16, Limit=4).
+// Replaces register float sum[M] + O(M) predicated compare chain (CONSTANT[2]:
+// 492..1932 B) with __shared__ float s_sum[M][16] (CONSTANT[2]: 12 B, 576 B @ M=9),
+// preserving exact a-then-b __fadd_rn order (0 diffs vs down_w58_single/down<M,4>),
+// STACK:0, LOCAL:0, zero __syncthreads(), and single-wave 320-CTA residency on GB10.
+template <int M, int Limit = 4, int L2Mode = 2>
+static __global__ __launch_bounds__(32, 1)
+void down_w58_smem(Params p) {
+    const int lane = threadIdx.x & 31;
+    const int col = blockIdx.x * 16;
+    const int h = col + channel<8>(lane);
+    __shared__ __align__(16) float s_sum[M][16];
+    if (lane < 16) {
+#pragma unroll
+        for (int t = 0; t < M; ++t) s_sum[t][lane] = 0.f;
+    }
+    __syncwarp();
+    const int ntiles = p.plan->tiles();
+    for (int id = 0; id < ntiles; id += 2) {
+        const Group a = p.plan->groups[id];
+        const Group b = (id + 1 < ntiles) ? p.plan->groups[id + 1] : Group{a.expert, a.begin, 0, 0};
+        const bool retain = (lane < 16)
+            ? (id + 1 < ntiles && b.expert == a.expert)
+            : (id + 2 < ntiles && p.plan->groups[id + 2].expert == b.expert);
+        auto step2 = [&](auto tag) {
+            constexpr int T = decltype(tag)::value;
+            const Group cur = (lane < 16 ? a : b);
+            float g[T];
+            project<T, false, true, L2Mode>(p, cur.expert, col, cur.begin, g, cur.count, retain);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                if (lane < 16 && t < a.count) {
+                    const int tok = p.plan->token[a.begin + t];
+                    s_sum[tok][lane] = __fadd_rn(s_sum[tok][lane], g[t]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float v = __shfl_down_sync(~0u, g[t], 16);
+                if (lane < 16 && t < b.count) {
+                    const int tok = p.plan->token[b.begin + t];
+                    s_sum[tok][lane] = __fadd_rn(s_sum[tok][lane], v);
+                }
+            }
+        };
+        switch (max(a.count, b.count)) {
+        case 4: step2(std::integral_constant<int, 4>{}); break;
+        case 3: step2(std::integral_constant<int, 3>{}); break;
+        case 2: step2(std::integral_constant<int, 2>{}); break;
+        case 1: step2(std::integral_constant<int, 1>{}); break;
+        }
+    }
+    if (lane >= 16) return;
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        if (t < p.m) {
+            const int idx = t * H + h;
+            p.out[idx] = __float2bfloat16_rn(__fadd_rn(s_sum[t][lane], p.shared ? p.shared[idx] : 0.f));
+        }
+    }
+}
+
 template<class Workspace>
 inline cudaError_t quantize_decode(Workspace& ws, const bf16* x, u8* q, u8* scales,
                                    int m, int k, cudaStream_t s) {
@@ -1010,15 +1110,16 @@ inline cudaError_t launch_v2_decode_moe_down(Params p, cudaStream_t stream = nul
         }
         p.pdl = 0;
         switch (p.m) {
-        case 5:  down_w58_single<5, 4><<<H / 16, 32, 0, stream>>>(p); break;
-        case 6:  down_w58_single<6, 4><<<H / 16, 32, 0, stream>>>(p); break;
-        case 7:  down_w58_single<7, 4><<<H / 16, 32, 0, stream>>>(p); break;
-        case 8:  down_w58_single<8, 4><<<H / 16, 32, 0, stream>>>(p); break;
-        case 9:  down_w58_single<9, 4><<<H / 16, 32, 0, stream>>>(p); break;
-        case 10: down_w58_single<10, 4><<<H / 16, 32, 0, stream>>>(p); break;
-        case 11: down_w58_single<11, 4><<<H / 16, 32, 0, stream>>>(p); break;
-        case 12: down_w58_single<12, 4><<<H / 16, 32, 0, stream>>>(p); break;
-        default: down_w58_single<16, 4><<<H / 16, 32, 0, stream>>>(p); break;
+        case 4:  down_w58_smem<4, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
+        case 5:  down_w58_smem<5, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
+        case 6:  down_w58_smem<6, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
+        case 7:  down_w58_smem<7, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
+        case 8:  down_w58_smem<8, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
+        case 9:  down_w58_smem<9, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
+        case 10: down_w58_smem<10, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
+        case 11: down_w58_smem<11, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
+        case 12: down_w58_smem<12, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
+        default: down_w58_smem<16, 4, 2><<<H / 16, 32, 0, stream>>>(p); break;
         }
         return cudaGetLastError();
     }

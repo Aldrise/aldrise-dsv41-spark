@@ -375,19 +375,18 @@ static __global__ void shortlist(const uint32_t *all, const uint32_t *allhist,
     int base = 0;
     for (; base + 2048 * 4 <= valid; base += 2048 * 4) {
         const int i0 = base + t * 4;
-        uint32_t kk[16];
+        uint32_t mhi = 0, meq = 0;
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const uint4 kv = __ldg(reinterpret_cast<const uint4 *>(keys + i0 + u * 2048));
-            kk[u * 4 + 0] = kv.x; kk[u * 4 + 1] = kv.y;
-            kk[u * 4 + 2] = kv.z; kk[u * 4 + 3] = kv.w;
-        }
-        uint32_t mhi = 0, meq = 0;
-        #pragma unroll
-        for (int u = 0; u < 16; ++u) {
-            const int d = int(kk[u] >> 20);
-            if (d > digit) mhi |= 1u << u;
-            else if (d == digit) meq |= 1u << u;
+            const uint32_t vals[4] = {kv.x, kv.y, kv.z, kv.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = int(vals[j] >> 20);
+                const int idx = u * 4 + j;
+                if (d > digit) mhi |= 1u << idx;
+                else if (d == digit) meq |= 1u << idx;
+            }
         }
         while (mhi) {
             const int u = __ffs(mhi) - 1; mhi &= mhi - 1u;
@@ -399,7 +398,7 @@ static __global__ void shortlist(const uint32_t *all, const uint32_t *allhist,
             const int u = __ffs(meq) - 1; meq &= meq - 1u;
             const int ii = i0 + (u >> 2) * 2048 + (u & 3);
             const int p = atomicAdd(&matches, 1);
-            if (p < 1024) cache[p] = (Key(kk[u]) << 16) | (65535u - unsigned(ii));
+            if (p < 1024) cache[p] = (Key(__ldg(keys + ii)) << 16) | (65535u - unsigned(ii));
         }
     }
     for (; base < valid; base += stride) {

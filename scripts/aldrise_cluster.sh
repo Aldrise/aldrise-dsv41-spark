@@ -11,7 +11,7 @@ NODES_CSV="${ALDRISE_NODES:-}"
 HEAD_IP="${ALDRISE_HEAD_IP:-}"
 MODEL_DIR="${ALDRISE_MODEL_DIR:-}"
 ENGRAM_DIR="${ALDRISE_ENGRAM_DIR:-}"
-PRESET_JSON="${ALDRISE_PRESET_JSON:-configs/golden_w54_flags.json}"
+PRESET_JSON="${ALDRISE_PRESET_JSON:-configs/golden_w66_flags.json}"
 PORT="${ALDRISE_PORT:-21888}"
 RDMA_PORT="${ALDRISE_RDMA_PORT:-29540}"
 REMOTE_DIR="${ALDRISE_REMOTE_DIR:-$REPO_DIR}"
@@ -41,7 +41,7 @@ done
 usage() {
   cat >&2 <<EOF
 Usage:
-  $0 start  --nodes host0,host1,host2,host3 --head-ip RANK0_IP --model-dir DIRS --engram-dir DIRS [--preset-json configs/golden_w54_flags.json] [--port 21888] [--rdma-port 29540] [--workdir DIR]
+  $0 start  --nodes host0,host1,host2,host3 --head-ip RANK0_IP --model-dir DIRS --engram-dir DIRS [--preset-json configs/golden_w66_flags.json] [--port 21888] [--rdma-port 29540] [--workdir DIR]
   $0 stop   --nodes host0,host1,host2[,host3]
   $0 status --nodes host0,host1,host2[,host3]
   $0 health --head-ip RANK0_IP [--port 21888]
@@ -49,7 +49,7 @@ Usage:
 Notes:
   - Pass 4 hosts in --nodes for TP=4 (recommended) or 3 hosts for TP=3.
   - --model-dir and --engram-dir accept either one shared path or one comma-separated path per host.
-  - --preset-json defaults to configs/golden_w54_flags.json (pass "" to disable).
+  - --preset-json defaults to configs/golden_w66_flags.json (pass "" to disable).
   - Any DSV41_* variables already set in the caller environment override the preset JSON.
 EOF
 }

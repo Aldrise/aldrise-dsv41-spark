@@ -564,6 +564,14 @@ public:
             }
         }
         fd_ = fd;
+        if (fd_direct_ >= 0) { ::close(fd_direct_); fd_direct_ = -1; }
+        {
+            const char* od = std::getenv("DSV41_PACKED_CACHE_ODIRECT");
+            const bool want_od = !(od && od[0] == '0' && !od[1]);
+            if (want_od) {
+                fd_direct_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            }
+        }
         header_ = h;
         regions_ = std::move(re);
         chunks_ = std::move(ce);
@@ -840,7 +848,40 @@ public:
 
     uint64_t last_written_bytes() const { return last_written_bytes_; }
 
+    void free_direct_pool() {
+        for (uint8_t* p : direct_pool_) {
+            if (!p) continue;
+            if (direct_pool_from_cb_ && cb_.free_host_buffer) cb_.free_host_buffer(p, cb_.user);
+            else std::free(p);
+        }
+        direct_pool_.clear();
+        direct_pool_bytes_ = 0;
+        direct_pool_from_cb_ = false;
+    }
+
+    bool ensure_direct_pool(int nthreads, size_t buf_bytes) {
+        if (int(direct_pool_.size()) >= nthreads && direct_pool_bytes_ >= buf_bytes) return true;
+        free_direct_pool();
+        direct_pool_.resize(size_t(nthreads), nullptr);
+        direct_pool_bytes_ = buf_bytes;
+        direct_pool_from_cb_ = (cb_.alloc_host_buffer != nullptr);
+        for (int t = 0; t < nthreads; ++t) {
+            uint8_t* p = nullptr;
+            if (direct_pool_from_cb_) {
+                p = static_cast<uint8_t*>(cb_.alloc_host_buffer(buf_bytes, cb_.user));
+            } else {
+                void* vp = nullptr;
+                if (::posix_memalign(&vp, 4096, buf_bytes) == 0) p = static_cast<uint8_t*>(vp);
+            }
+            if (!p) { free_direct_pool(); return false; }
+            direct_pool_[size_t(t)] = p;
+        }
+        return true;
+    }
+
     void close() {
+        free_direct_pool();
+        if (fd_direct_ >= 0) { ::close(fd_direct_); fd_direct_ = -1; }
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
         regions_.clear();
         chunks_.clear();
@@ -887,23 +928,22 @@ private:
         }
         const size_t cbytes = size_t(header_.chunk_bytes);
         const int nthreads = std::min<int>(load_threads_, int(r.chunk_count));
+        const bool use_direct = (fd_direct_ >= 0);
+        // 4K-aligned O_DIRECT window needs at most cbytes + 8192 bytes;
+        // reuse persistent pinned pool across all regions (eliminates 82x alloc/free churn).
+        const size_t pool_buf_bytes = detail::align_up(cbytes + 8192u, 4096u);
+        if (kind == RegionKind::Device || use_direct) {
+            if (!ensure_direct_pool(nthreads, pool_buf_bytes)) {
+                set_error("staging pool allocation failed for region " + name);
+                return false;
+            }
+        }
         std::atomic<uint32_t> next{0};
         std::atomic<bool> failed{false};
         std::mutex mu;
         std::string werr;
-        auto worker = [&]() {
-            uint8_t* staging = nullptr;
-            if (kind == RegionKind::Device) {
-                staging = cb_.alloc_host_buffer
-                    ? static_cast<uint8_t*>(cb_.alloc_host_buffer(cbytes, cb_.user))
-                    : new uint8_t[cbytes];
-                if (!staging) {
-                    std::lock_guard<std::mutex> lk(mu);
-                    if (werr.empty()) werr = "staging allocation failed";
-                    failed.store(true);
-                    return;
-                }
-            }
+        auto worker = [&](int tid) {
+            uint8_t* staging = (size_t(tid) < direct_pool_.size()) ? direct_pool_[size_t(tid)] : nullptr;
             while (!failed.load(std::memory_order_relaxed)) {
                 const uint32_t c = next.fetch_add(1, std::memory_order_relaxed);
                 if (c >= r.chunk_count) break;
@@ -911,15 +951,44 @@ private:
                 // Compute region-relative offset from prefix chunk sizes.
                 // Chunks are contiguous and all but the last equal chunk_bytes.
                 const uint64_t chunk_rel = uint64_t(c) * uint64_t(cbytes);
-                uint8_t* dst_host = kind == RegionKind::Host
-                    ? static_cast<uint8_t*>(ptr) + chunk_rel : staging;
-                if (!detail::pread_full(fd_, dst_host, ce.bytes, ce.file_offset)) {
-                    std::lock_guard<std::mutex> lk(mu);
-                    if (werr.empty()) werr = "pread failed for region " + name;
-                    failed.store(true);
-                    break;
+                const uint8_t* src_ptr = nullptr;
+                if (use_direct && staging) {
+                    const uint64_t a_off = ce.file_offset & ~4095ULL;
+                    const size_t lead = size_t(ce.file_offset - a_off);
+                    const size_t a_len = size_t((lead + ce.bytes + 4095ULL) & ~4095ULL);
+                    if (a_off + a_len <= header_.file_size && a_len <= direct_pool_bytes_) {
+                        if (!detail::pread_full(fd_direct_, staging, a_len, a_off)) {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (werr.empty()) werr = "O_DIRECT pread failed for region " + name;
+                            failed.store(true);
+                            break;
+                        }
+                        src_ptr = staging + lead;
+                    } else {
+                        // Partial-4K final tail of file: fall back to buffered fd_.
+                        if (!detail::pread_full(fd_, staging, ce.bytes, ce.file_offset)) {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (werr.empty()) werr = "tail pread failed for region " + name;
+                            failed.store(true);
+                            break;
+                        }
+                        src_ptr = staging;
+                    }
+                    if (kind == RegionKind::Host) {
+                        std::memcpy(static_cast<uint8_t*>(ptr) + chunk_rel, src_ptr, ce.bytes);
+                    }
+                } else {
+                    uint8_t* dst_host = kind == RegionKind::Host
+                        ? static_cast<uint8_t*>(ptr) + chunk_rel : staging;
+                    if (!detail::pread_full(fd_, dst_host, ce.bytes, ce.file_offset)) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (werr.empty()) werr = "pread failed for region " + name;
+                        failed.store(true);
+                        break;
+                    }
+                    src_ptr = dst_host;
                 }
-                if (fast_hash64(dst_host, ce.bytes) != ce.checksum) {
+                if (fast_hash64(src_ptr, ce.bytes) != ce.checksum) {
                     std::lock_guard<std::mutex> lk(mu);
                     if (werr.empty()) werr = "checksum mismatch in region " + name;
                     failed.store(true);
@@ -928,28 +997,24 @@ private:
                 if (kind == RegionKind::Device) {
                     uint8_t* dst = static_cast<uint8_t*>(ptr) + chunk_rel;
                     if (cb_.copy_to_dev) {
-                        if (!cb_.copy_to_dev(dst, staging, ce.bytes, cb_.user)) {
+                        if (!cb_.copy_to_dev(dst, src_ptr, ce.bytes, cb_.user)) {
                             std::lock_guard<std::mutex> lk(mu);
                             if (werr.empty()) werr = "device H2D copy failed for region " + name;
                             failed.store(true);
                             break;
                         }
                     } else {
-                        std::memcpy(dst, staging, ce.bytes);
+                        std::memcpy(dst, src_ptr, ce.bytes);
                     }
                 }
             }
-            if (staging) {
-                if (cb_.free_host_buffer) cb_.free_host_buffer(staging, cb_.user);
-                else delete[] staging;
-            }
         };
         if (nthreads <= 1) {
-            worker();
+            worker(0);
         } else {
             std::vector<std::thread> ts;
             ts.reserve(size_t(nthreads));
-            for (int t = 0; t < nthreads; ++t) ts.emplace_back(worker);
+            for (int t = 0; t < nthreads; ++t) ts.emplace_back(worker, t);
             for (auto& t : ts) t.join();
         }
         if (failed.load()) {
@@ -968,6 +1033,10 @@ private:
 
     Mode mode_ = Mode::None;
     int fd_ = -1;
+    int fd_direct_ = -1;
+    std::vector<uint8_t*> direct_pool_;
+    size_t direct_pool_bytes_ = 0;
+    bool direct_pool_from_cb_ = false;
     Callbacks cb_{};
     WriterOptions opts_{};
     std::string dir_;

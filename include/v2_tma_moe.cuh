@@ -409,7 +409,7 @@ __global__ __launch_bounds__(512, 1) void w2(
     const __grid_constant__ CUtensorMap tail, const byte* __restrict__ ys, const byte* __restrict__ ws,
     const Tile* tiles, int nt_host, const int* nt_dev, const int* pair, int rows, const float* __restrict__ shared, float* tmp,
     __nv_bfloat16* __restrict__ mr, u32* ready, u32 sequence, const u32* ready_value,
-    aldrise_dsv41::V2RankMap rmap, int loc_pad) {
+    const __grid_constant__ aldrise_dsv41::V2RankMap rmap, int loc_pad) {
     const int nt = nt_dev ? *nt_dev : nt_host;
     auto grid = cooperative_groups::this_grid();
     extern __shared__ __align__(1024) byte data[];
@@ -483,16 +483,13 @@ __global__ __launch_bounds__(512, 1) void w2(
                 if (t < 144)
                     reinterpret_cast<uint4*>(scales + 128 * 9)[t] =
                         reinterpret_cast<const uint4*>(ws + (tile.e * H + col) * 18)[t];
-                int id[8];
-#pragma unroll
-                for (int h = 0; h < 8; ++h) id[h] = pair[first + min(warp + h * 16, cnt - 1)];
-                int sig = pair[first + min(warp + (l & 7) * 16, cnt - 1)];
-                int* flag = flags + slice * rows + sig / K;
-                // Each of the eight rows has four 128-byte lines. Only
-                // its last expert needs the independent shared addend.
-                if (shared && sig % K == K - 1)
-                    asm volatile("prefetch.global.L2 [%0];" ::"l"(shared + (sig / K) * H + col + (l / 8) * 32)
-                                 : "memory");
+                // Wave 65-B: prefetch shared addend without keeping id[8]/sig/flag live across MMA.
+                if (shared) {
+                    int sig_pf = pair[first + min(warp + (l & 7) * 16, cnt - 1)];
+                    if (sig_pf % K == K - 1)
+                        asm volatile("prefetch.global.L2 [%0];" ::"l"(shared + (sig_pf / K) * H + col + (l / 8) * 32)
+                                     : "memory");
+                }
                 Acc acc[2][4] = {};
                 __syncthreads();
 #pragma unroll
@@ -540,56 +537,68 @@ __global__ __launch_bounds__(512, 1) void w2(
                     }
                 }
                 __syncthreads();
+                // Wave 65-B: reload sig/flag/id after MMA accumulators die -> 0B STACK across all 8 variants!
+                int sig = pair[first + min(warp + (l & 7) * 16, cnt - 1)];
+                int* flag = flags + slice * rows + sig / K;
                 // Only the eight responsible lanes wait. The warp barrier
                 // carries their acquires to the lanes doing the FP32 reads.
                 if (l < 8 && warp + 16 * l < cnt && sig % K) acquire(flag, epoch + sig % K);
                 __syncwarp();
-                float4 prev[8] = {};
+                constexpr int Halves = FlatOut ? 2 : 1;
+                constexpr int Chunk = 8 / Halves;
+#pragma unroll 1
+                for (int half_h = 0; half_h < Halves; ++half_h) {
+                    int id[Chunk];
+                    float4 prev[Chunk] = {};
 #pragma unroll
-                for (int h = 0; h < 8; ++h) {
-                    int token = id[h] / K;
-                    if (warp + h * 16 < cnt && id[h] % K)
-                        prev[h] = read4(tmp + (slice * rows + token) * 128 + l * 4, keep_hint());
-                }
+                    for (int hh = 0; hh < Chunk; ++hh) {
+                        int h = half_h * Chunk + hh;
+                        id[hh] = pair[first + min(warp + h * 16, cnt - 1)];
+                        int token = id[hh] / K;
+                        if (warp + h * 16 < cnt && id[hh] % K)
+                            prev[hh] = read4(tmp + (slice * rows + token) * 128 + l * 4, keep_hint());
+                    }
 #pragma unroll
-                for (int h = 0; h < 8; ++h) {
-                    int r = warp + 16 * h;
-                    if (r >= cnt) continue;
-                    int token = id[h] / K;
-                    float* ptr = tmp + (slice * rows + token) * 128 + l * 4;
-                    float4 a = reinterpret_cast<float4*>(data)[r * 32 + (l ^ ((r & 7) * 2))];
-                    float4 p = prev[h];
-                    float4 v = {p.x + a.x, p.y + a.y, p.z + a.z, p.w + a.w};
-                    if (id[h] % K == K - 1) {
-                        float4 z = shared ? read4(shared + token * H + col + l * 4, cold())
-                                          : make_float4(0.f, 0.f, 0.f, 0.f);
-                        struct alignas(8) Pack {
-                            __nv_bfloat162 x, y;
-                        };
-                        Pack vv = {__floats2bfloat162_rn(v.x + z.x, v.y + z.y),
-                                   __floats2bfloat162_rn(v.z + z.z, v.w + z.w)};
-                        u64 bits;
-                        memcpy(&bits, &vv, sizeof(bits));
-                        if constexpr (FlatOut) {
-                            asm volatile("st.global.L2::cache_hint.u64 [%0],%1,%2;" ::"l"(
-                                             mr + (size_t)token * H + col + l * 4),
-                                         "l"(bits), "l"(cold())
-                                         : "memory");
-                        } else {
-                            int owner = 0, lrow = 0;
-                            w2_scatter_owner_local(rmap, token, owner, lrow);
-                            int pos = ((owner * bands + b) * loc_pad + lrow) * width + start +
-                                      slice * 128 + l * 4;
-                            asm volatile("st.global.L2::cache_hint.u64 [%0],%1,%2;" ::"l"(mr + pos), "l"(bits),
-                                         "l"(cold())
-                                         : "memory");
-                        }
-                        __syncwarp();
-                        // Rank five is the last reader. Every group of eight
-                        // lanes consumed one aligned 128-byte scratch line.
-                        if (!(l & 7)) asm volatile("discard.global.L2 [%0],128;" ::"l"(ptr) : "memory");
-                    } else
-                        write4(ptr, v);
+                    for (int hh = 0; hh < Chunk; ++hh) {
+                        int h = half_h * Chunk + hh;
+                        int r = warp + 16 * h;
+                        if (r >= cnt) continue;
+                        int token = id[hh] / K;
+                        float* ptr = tmp + (slice * rows + token) * 128 + l * 4;
+                        float4 a = reinterpret_cast<float4*>(data)[r * 32 + (l ^ ((r & 7) * 2))];
+                        float4 p = prev[hh];
+                        float4 v = {p.x + a.x, p.y + a.y, p.z + a.z, p.w + a.w};
+                        if (id[hh] % K == K - 1) {
+                            float4 z = shared ? read4(shared + token * H + col + l * 4, cold())
+                                              : make_float4(0.f, 0.f, 0.f, 0.f);
+                            struct alignas(8) Pack {
+                                __nv_bfloat162 x, y;
+                            };
+                            Pack vv = {__floats2bfloat162_rn(v.x + z.x, v.y + z.y),
+                                       __floats2bfloat162_rn(v.z + z.z, v.w + z.w)};
+                            u64 bits;
+                            memcpy(&bits, &vv, sizeof(bits));
+                            if constexpr (FlatOut) {
+                                asm volatile("st.global.L2::cache_hint.u64 [%0],%1,%2;" ::"l"(
+                                                 mr + (size_t)token * H + col + l * 4),
+                                             "l"(bits), "l"(cold())
+                                             : "memory");
+                            } else {
+                                int owner = 0, lrow = 0;
+                                w2_scatter_owner_local(rmap, token, owner, lrow);
+                                int pos = ((owner * bands + b) * loc_pad + lrow) * width + start +
+                                          slice * 128 + l * 4;
+                                asm volatile("st.global.L2::cache_hint.u64 [%0],%1,%2;" ::"l"(mr + pos), "l"(bits),
+                                             "l"(cold())
+                                             : "memory");
+                            }
+                            __syncwarp();
+                            // Rank five is the last reader. Every group of eight
+                            // lanes consumed one aligned 128-byte scratch line.
+                            if (!(l & 7)) asm volatile("discard.global.L2 [%0],128;" ::"l"(ptr) : "memory");
+                        } else
+                            write4(ptr, v);
+                    }
                 }
                 __syncwarp();
                 if (l < 8 && warp + 16 * l < cnt && sig % K != K - 1) release(flag, epoch + sig % K + 1);

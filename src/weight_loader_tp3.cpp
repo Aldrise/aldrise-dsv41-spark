@@ -2254,8 +2254,37 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
                     return false;
                 }
             }
+            // Wave 65-C: only repack cuBLASLt weight scales whose raw buffer was
+            // actually overwritten by the HOT-OVERLAY shard (skip untouched backbone layers).
+            std::vector<std::pair<const uint8_t*, const uint8_t*>> hot_ranges;
+            hot_ranges.reserve(c.tasks[size_t(hot_ov_sid)].size() + c.vtasks.size());
+            for (const auto& t : c.tasks[size_t(hot_ov_sid)]) {
+                if (t.kind == TaskKind::STRIDED) {
+                    const size_t n = size_t(t.rows) * size_t(t.row_bytes);
+                    if (t.dst && n > 0) hot_ranges.emplace_back(t.dst, t.dst + n);
+                } else if (t.kind == TaskKind::QUANT_HEAD) {
+                    const size_t n = size_t(t.rows) * size_t(t.cols);
+                    const size_t ns = size_t(t.rows) * size_t(t.cols / 32);
+                    if (t.dst && n > 0) hot_ranges.emplace_back(t.dst, t.dst + n);
+                    if (t.dst_scale && ns > 0) hot_ranges.emplace_back(t.dst_scale, t.dst_scale + ns);
+                } else {
+                    const size_t n = size_t(t.nbytes);
+                    if (t.dst && n > 0) hot_ranges.emplace_back(t.dst, t.dst + n);
+                }
+            }
+            for (const auto& vt : c.vtasks) {
+                const size_t n = vt.strided ? size_t(vt.rows) * size_t(vt.row_bytes) : size_t(vt.nbytes);
+                if (vt.dst && n > 0) hot_ranges.emplace_back(vt.dst, vt.dst + n);
+            }
+            size_t hot_lt_ran = 0;
             for (const auto& j : c.lt_jobs) {
                 if (!j.lt) continue;
+                bool touched = false;
+                for (const auto& rg : hot_ranges) {
+                    if (j.raw >= rg.first && j.raw < rg.second) { touched = true; break; }
+                }
+                if (!touched) continue;
+                ++hot_lt_ran;
                 ce = Fp8GemmWorkspace::pack_weight_scales_for_lt(j.raw, j.lt, j.rows, j.cols,
                                                                  upload_stream);
                 if (ce != cudaSuccess) {
@@ -2275,8 +2304,8 @@ bool Tp3WeightLoader::load(const char* model_dir, int tp_rank,
                 *out_weights = ResidentModelWeights();
                 return false;
             }
-            fprintf(stderr, "[Tp3WeightLoader] HOT-OVERLAY rank=%d: applied %s (%zu tasks, %.2f GiB, %zu lt_jobs) on top of FASTBOOT slab\n",
-                    tp_rank, hot_ov_env, hot_tasks, (double)hot_bytes / kBytesPerGiB, c.lt_jobs.size());
+            fprintf(stderr, "[Tp3WeightLoader] HOT-OVERLAY rank=%d: applied %s (%zu tasks, %.2f GiB, %zu/%zu lt_jobs) on top of FASTBOOT slab\n",
+                    tp_rank, hot_ov_env, hot_tasks, (double)hot_bytes / kBytesPerGiB, hot_lt_ran, c.lt_jobs.size());
         }
         return true;
     }

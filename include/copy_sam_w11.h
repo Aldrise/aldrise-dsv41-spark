@@ -2,7 +2,7 @@
 // ALDRISE DSV41 W11-A + Wave 19-B CopySam (host only).
 //
 // Models the Wave 4 copy-draft machinery (CopyIndex/CopyCorpus/CopySrc in
-// bonelli_ref/base/copy.h + wave4-ds1214-ratchet.patch 5e511d4):
+// reference copy SAM + wave4-ds1214-ratchet.patch 5e511d4):
 //   * separate prompt + self-generated corpora (COPY_SELF=1) and an
 //     optional client prediction corpus (set_prediction)
 //   * longest-suffix reverse 4-gram chain match (up to kBack=64 tokens)
@@ -81,7 +81,7 @@ struct CopyKnobsW11 {
         CopyKnobsW11 k;
         k.n0 = std::max(1, env_int("DSV41_COPY_N0", k.n0));
         // Keep the live 127-row direct-copy span by default (dec_t0_edit46/120
-        // >= 550 tok/s); DSV41_COPY_ROWS=64 selects the Bonelli Wave4 cap.
+        // >= 550 tok/s); DSV41_COPY_ROWS=64 selects the reference Wave4 cap.
         k.rows = std::max(2, env_int("DSV41_COPY_ROWS", 127));
         k.match = std::max(1, env_int("DSV41_COPY_MATCH", k.match));
         k.enter = std::max(1, env_int("DSV41_COPY_ENTER", k.enter));
@@ -354,7 +354,7 @@ public:
         st_ = CopyStatsW11{};
     }
 
-    // Optional external prediction corpus (Bonelli src=1).
+    // Optional external prediction corpus (reference src=1).
     void set_prediction(const int32_t* pred, int n) {
         pred_c_.clear();
         pred_ix_.clear();

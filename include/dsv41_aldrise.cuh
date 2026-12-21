@@ -31,6 +31,9 @@ namespace dsv41_v2 { class Ring; }
 
 namespace v2_dec_fp4 { struct DecFp4DenseLayer; }
 namespace v2_pf_dense { struct PfDenseFp4Layer; }
+namespace v2_fp8x { struct Fp8xMat; }
+namespace v2_fp8h { struct Fp8hMat; }
+namespace v2_router_bf16x { struct RouterMat; }
 
 namespace aldrise_dsv41 {
 
@@ -461,6 +464,8 @@ struct Fp8Block32Mat {
     // Zero preserves the original dense row-major contract.
     int ld = 0;
     int ld_scale = 0;
+    const v2_fp8x::Fp8xMat* fp8x = nullptr; // Wave 65-E: lossless FP8X-Bit6-Inline29 decode view
+    const v2_fp8h::Fp8hMat* fp8h = nullptr; // Wave 66: lossless FP8H-P2144 zero-SMEM entropy decode view
 };
 
 // W10-A drafter-only MXFP4 (E2M1 + UE8M0 block-32) view. Present only on
@@ -538,6 +543,7 @@ struct LayerAttnWeights {
 
 struct LayerMoeWeights {
     const __nv_bfloat16* gate_weight  = nullptr; // [E, 5120] BF16 replicated (384 or 128)
+    const v2_router_bf16x::RouterMat* router_bf16x = nullptr; // Wave 66 lossless BF16X-A5 router
     const float*         gate_bias    = nullptr; // [E] FP32
     const float*         gate_bias_vl = nullptr; // [E] FP32 (optional)
     int num_experts   = 384;
@@ -929,6 +935,8 @@ public:
     int  selected_slot() const;
     int  slot_count() const;
     int  slot_capacity(int slot) const;
+    // Wave 65 Qwen4 V8.2 Port #1: hint max position for multi-CTA parallel Top-512 radix.
+    void set_par_topk_hint(int max_pos);
     size_t slot_vram_bytes() const;
 
     // Initialize pre_mix to identity [1, 0, 0, 0] for M rows
@@ -938,7 +946,7 @@ public:
     cudaError_t mhc_compute_coeffs(const __nv_bfloat16* h_stream,
                                    const float* hc_fn, const float* hc_scale, const float* hc_base,
                                    float* out_next_pre, float* out_post, float* out_comb,
-                                   int M, cudaStream_t s);
+                                   int M, cudaStream_t s, bool allow_mtiled_wide = false);
     // Fused mHC coefficients + Sinkhorn + current-sublayer hc_pre collapse + RMSNorm (saves 1 kernel launch per sublayer = 86 launches/step!)
     cudaError_t mhc_coeffs_and_collapse(const __nv_bfloat16* h_stream,
                                         const float* hc_fn, const float* hc_scale, const float* hc_base,
@@ -1388,6 +1396,9 @@ public:
     cudaError_t init(int tp_rank, int max_seq_len = 33792, int tp_size = 3,
                      int block_size = 0);
     int block_size() const;
+    // Wave 65-B: prepare FP8 Markov head early & return its device span for GB10 L2 pinning.
+    cudaError_t prepare_markov_l2_pin(const ResidentModelWeights& model, cudaStream_t s,
+                                      const void** out_ptr, size_t* out_bytes);
     void shutdown();
     cudaError_t reset(cudaStream_t s);
     // Wave 12-B: previous verify step accepted-draft count for DSV41_DRAFT_DYN.
@@ -1507,6 +1518,19 @@ public:
     // count are provably bit-identical across all TP ranks.
     const float* last_cf_conf_logits() const;
     int last_cf_nd() const;
+
+    // Wave 66 PCTree: on-demand batched parent-conditioned Markov query (Q <= 8)
+    // reusing L2-pinned d_markov_packed, d_base_logits, d_gumbel, and scratch
+    // buffers (0 extra MiB VRAM, 0 extra SMEM, 0 draft_block5 graph recapture).
+    cudaError_t query_pctree_markov(int n_queries,
+                                    const int32_t* rows,
+                                    const int32_t* parent_toks,
+                                    int32_t* out_top1,
+                                    float* out_gap,
+                                    int32_t* out_top2,
+                                    float* out_top1_logit,
+                                    Tp3RdmaComm& comm,
+                                    cudaStream_t s);
 
     // Zero-overhead provisional MTP KV ring push/pop for 2-block DSpark-5x2 chaining (backs up & restores 15 KiB)
     cudaError_t push_provisional_rings(int anchor_pos, NsaMhcState& nsa_state, cudaStream_t s);

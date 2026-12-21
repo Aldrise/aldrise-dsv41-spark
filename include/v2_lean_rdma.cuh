@@ -26,6 +26,8 @@
 #include <thread>
 #include <type_traits>
 #include "v2_rank_map.cuh"
+#include "v2_fused_ar_mhc.cuh"
+#include "v2_bcast_host_rdma.cuh"
 
 namespace dsv41_v2 {
 using BF16 = __nv_bfloat16;
@@ -845,6 +847,60 @@ __device__ inline bool b1_exchange(Control* c, u32 bytes, u32 seq) {
     store_sys(&c->seq, seq);
     return wait_done(c, seq, PipeFence ? &c->done : &c->decode_received);
 }
+// Wave 65-A: non-blocking Decode kick (wrap-safe decode_received reset for B1).
+static __global__ void dsv41_v2_kick_decode(Control* c, u32 bytes, u32 width, bool reset_recvd) {
+    if (!threadIdx.x) {
+        __threadfence_system();
+        const u32 seq = load_sys(&c->seq) + 1;
+        c->op = Decode;
+        c->bytes = bytes;
+        c->bands = 1;
+        c->width = width;
+        if (reset_recvd) c->decode_received = seq - 1;
+        store_sys(&c->seq, seq);
+    }
+}
+// Wave 65-A: single-CTA TX copy + non-blocking Decode kick for small M (<= 11),
+// cutting 80 tiny kick launches/step while still exposing full RDMA/mHC overlap.
+static __global__ void small_decode_copy_and_kick(View v, const void* local, u32 m,
+                                                  u32 width, bool reset_recvd) {
+    __shared__ u32 sh_seq;
+    const u32 tid = threadIdx.x;
+    if (!tid) sh_seq = load_sys(&v.ctrl->seq) + 1;
+    __syncthreads();
+    const u32 seq = sh_seq;
+    const u32 n = m * H * 2;
+    Byte* txb = v.tx_for(seq);
+    if ((const void*)local != (const void*)txb) {
+        const uint4* s = (const uint4*)local;
+        uint4* d = (uint4*)txb;
+        for (u32 i = tid; i < n / 16; i += blockDim.x) __stcs(d + i, __ldcg(s + i));
+        __syncthreads();
+    }
+    if (!tid) {
+        __threadfence_system();
+        if (v.dflag) {
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(v.dflag), "r"(0u) : "memory");
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(v.dflag + 1), "r"(seq) : "memory");
+        }
+        v.ctrl->op = Decode;
+        v.ctrl->bytes = n;
+        v.ctrl->bands = 1;
+        v.ctrl->width = width;
+        if (reset_recvd) v.ctrl->decode_received = seq - 1;
+        store_sys(&v.ctrl->seq, seq);
+    }
+}
+// Wave 65-A: non-blocking phase-2 Owner-AG kick so AG wire transfer overlaps
+// cudaStreamWaitEvent(ev_mhc_join) before fused_ring_wait_ar_mhc_rmsnorm_kernel.
+static __global__ void dsv41_v2_kick_owner_ag(Control* c, const u32* dflag) {
+    if (!threadIdx.x) {
+        u32 state, seq;
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(state) : "l"(dflag) : "memory");
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(seq) : "l"(dflag + 1) : "memory");
+        if (state == 1u) store_sys(&c->owner_ready, seq);
+    }
+}
 
 template<int K, bool PUBLISH_ONLY = false, bool Fast = false, bool B1 = false, bool PipeFence = false>
 static __global__ void small(View v, const void* local, void* out, u32 m) {
@@ -1131,7 +1187,7 @@ static __global__ void decode_owner(View v, const uint4* local, uint4* out, u32 
             } else {
                 const uint4 val = sum8_local(rx + i, shard, v.rank, self);
                 __stcs(ag + own + i, val);
-                out[own + i] = val;
+                if (out) out[own + i] = val;
             }
         }
         __threadfence_system();
@@ -1498,7 +1554,7 @@ struct Rail {
         if (!rcq) rcq = ibv_create_cq(ctx, 512, nullptr, nullptr, 0);
         syscheck(scq && rcq, "ibv_create_cq");
         if (ppd) {
-            for (uint32_t want_inl : {912u, 768u, 512u, 256u}) {
+            for (uint32_t want_inl : {924u, 768u, 512u, 256u}) {
                 ibv_qp_init_attr_ex qia{};
                 qia.send_cq = scq;
                 qia.recv_cq = rcq;
@@ -1516,13 +1572,16 @@ struct Rail {
                 if (qp) {
                     qpx = ibv_qp_to_qp_ex(qp);
                     if (!qpx) { ibv_destroy_qp(qp); qp = nullptr; continue; }
-                    max_inline = want_inl;
+                    // Wave 65-A: ConnectX-7 single-shot BlueFlame inline cliff is 220 B
+                    // (<= 220 B saves ~0.46 us/hop vs DMA; > 220 B on registered MR is
+                    // ~0.10-0.19 us/hop faster via DMA SGE). Cap hardware inline <= 924 B.
+                    max_inline = std::min(qia.cap.max_inline_data, 220u);
                     break;
                 }
             }
         }
         if (!qp) {
-            for (uint32_t want_inl : {912u, 768u, 512u, 256u}) {
+            for (uint32_t want_inl : {924u, 768u, 512u, 256u}) {
                 ibv_qp_init_attr init{};
                 init.qp_type = IBV_QPT_RC;
                 init.send_cq = scq;
@@ -1533,7 +1592,7 @@ struct Rail {
                 init.cap.max_recv_sge = 1;
                 init.cap.max_inline_data = want_inl;
                 qp = ibv_create_qp(pd, &init);
-                if (qp) { max_inline = want_inl; break; }
+                if (qp) { max_inline = std::min(init.cap.max_inline_data, 220u); break; }
             }
         }
         syscheck(qp, "ibv_create_qp");
@@ -1583,10 +1642,48 @@ struct Rail {
     }
     // Batch the first-hop writes. Only the final relay is signaled on each
     // SQ, fencing all earlier reads of TX and relay buffers before reuse.
+    // Wave 65-A: direct lockless TD ibv_qp_ex path bypasses legacy ibv_send_wr
+    // stack assembly and batches any 2-WR pair into one MMIO doorbell.
     void send(Piece first, Piece next, int lane, int lanes, u32 tag, bool final, uint64_t wr_id = 0) {
+        const int count = 1 + bool(next.bytes);
+        if (qpx) {
+            for (;;) {
+                ibv_wr_start(qpx);
+                for (int i = 0; i < count; ++i) {
+                    const Piece p = i ? next : first;
+                    const u32 len = p.bytes / lanes, off = lane * len;
+                    const bool is_inl = (len <= max_inline);
+                    const uint32_t flags = ((final && i == count - 1) ? uint32_t(IBV_SEND_SIGNALED) : 0u) |
+                                           (is_inl ? uint32_t(IBV_SEND_INLINE) : 0u);
+                    qpx->wr_id = wr_id;
+                    qpx->wr_flags = flags;
+                    ibv_wr_rdma_write_imm(qpx, there.rkey, there.base + p.dst + off, htonl(tag + i));
+                    if (is_inl)
+                        ibv_wr_set_inline_data(qpx, const_cast<Byte*>(p.src + off), len);
+                    else
+                        ibv_wr_set_sge(qpx, mr->lkey, uintptr_t(p.src + off), len);
+                }
+                const int e = ibv_wr_complete(qpx);
+                if (!e) break;
+                if (e != ENOMEM)
+                    throw std::runtime_error(std::string("ibv_wr_complete: ") + strerror(e));
+                for (;;) {
+                    ibv_wc wc[8];
+                    int n = ibv_poll_cq(scq, 8, wc);
+                    require(n >= 0, "poll CQ during send retry");
+                    if (n <= 0) break;
+                    for (int j = 0; j < n; ++j) {
+                        require(wc[j].status == IBV_WC_SUCCESS, ibv_wc_status_str(wc[j].status));
+                        ++sig_done;
+                    }
+                    if (n < 8) break;
+                }
+            }
+            if (final) ++sig_posted;
+            return;
+        }
         ibv_send_wr w[2]{}, *bad;
         ibv_sge sg[2];
-        const int count = 1 + bool(next.bytes);
         for (int i = 0; i < count; ++i) {
             Piece p = i ? next : first;
             u32 len = p.bytes / lanes, off = lane * len;
@@ -1600,50 +1697,6 @@ struct Rail {
             w[i].imm_data = htonl(tag + i);
             w[i].wr.rdma.remote_addr = there.base + p.dst + off;
             w[i].wr.rdma.rkey = there.rkey;
-        }
-        if (qpx) {
-            static const bool batch_decode = [] {
-                const char* v = std::getenv("DSV41_W48_AR_PAIR");
-                return w51_ar_fast() || (v && v[0] == '1' && !v[1]);
-            }();
-            // One extended-verbs batch for the two unsignaled first-hop
-            // Decode writes on this QP. Keep both immediates and RC order.
-            const u32 op = (tag >> 6) & 7u;
-            const int batch = count == 2 && !final &&
-                              (op == DecodeOwner || (batch_decode && op == Decode)) ? 2 : 1;
-            for (int i = 0; i < count; i += batch) {
-                for (;;) {
-                    ibv_wr_start(qpx);
-                    for (int j = i; j < i + batch; ++j) {
-                        qpx->wr_id = wr_id;
-                        qpx->wr_flags = w[j].send_flags;
-                        ibv_wr_rdma_write_imm(qpx, w[j].wr.rdma.rkey,
-                                              w[j].wr.rdma.remote_addr, w[j].imm_data);
-                        if (w[j].send_flags & IBV_SEND_INLINE)
-                            ibv_wr_set_inline_data(qpx, reinterpret_cast<void*>(sg[j].addr), sg[j].length);
-                        else
-                            ibv_wr_set_sge(qpx, sg[j].lkey, sg[j].addr, sg[j].length);
-                    }
-                    int e = ibv_wr_complete(qpx);
-                    if (!e) break;
-                    if (batch == 1) ibv_wr_abort(qpx);
-                    if (e != ENOMEM)
-                        throw std::runtime_error(std::string("ibv_wr_complete: ") + strerror(e));
-                    for (;;) {
-                        ibv_wc wc[8];
-                        int n = ibv_poll_cq(scq, 8, wc);
-                        require(n >= 0, "poll CQ during send retry");
-                        if (n <= 0) break;
-                        for (int j = 0; j < n; ++j) {
-                            require(wc[j].status == IBV_WC_SUCCESS, ibv_wc_status_str(wc[j].status));
-                            ++sig_done;
-                        }
-                        if (n < 8) break;
-                    }
-                }
-                if (w[i].send_flags & IBV_SEND_SIGNALED) ++sig_posted;
-            }
-            return;
         }
         if (next.bytes) w[0].next = w + 1;
         require(!ibv_post_send(qp, w, &bad), "post WRITE_WITH_IMM");
@@ -2188,6 +2241,8 @@ class Ring {
     detail::Progress poller;
     detail::View gpu{};
     u32* dflag_ = nullptr;
+    HostBcastRing bcast_ring_;
+    fused_ar_mhc::SplitScratch mhc_split_{};
     std::thread worker;
     aldrise_dsv41::V2RankMap rank_map_{};
     size_t bank_bytes_ = 0;
@@ -2232,6 +2287,9 @@ public:
         poller.stop.store(true);
         if (worker.joinable()) worker.join();
         if (dflag_) { cudaFree(dflag_); dflag_ = nullptr; }
+        if (mhc_split_.sq_buf) { cudaFree(mhc_split_.sq_buf); mhc_split_.sq_buf = nullptr; }
+        if (mhc_split_.arr_cnt) { cudaFree(mhc_split_.arr_cnt); mhc_split_.arr_cnt = nullptr; }
+        if (mhc_split_.dep_cnt) { cudaFree(mhc_split_.dep_cnt); mhc_split_.dep_cnt = nullptr; }
     }
     void init(int rank, const char* head, int port, int cpu=19,
               detail::Catalog local=detail::discover(),
@@ -2267,6 +2325,13 @@ public:
             cudaMemset(dflag_, 0, 16);
             gpu.dflag = dflag_;
         }
+        // Wave 65-A: tiny SplitC scratch for M<=9 fused AR+mHC+RMSNorm (~5.6 KiB).
+        if (cudaMalloc(&mhc_split_.sq_buf, 64 * 20 * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&mhc_split_.arr_cnt, 64 * sizeof(uint32_t)) == cudaSuccess &&
+            cudaMalloc(&mhc_split_.dep_cnt, 64 * sizeof(uint32_t)) == cudaSuccess) {
+            cudaMemset(mhc_split_.arr_cnt, 0, 64 * sizeof(uint32_t));
+            cudaMemset(mhc_split_.dep_cnt, 0, 64 * sizeof(uint32_t));
+        }
         using Links = std::array<std::array<Endpoint,2>,2>;
         Links links{};
         for (int side = 0; side < 2; ++side) for (int k = 0; k < 2; ++k) {
@@ -2278,6 +2343,20 @@ public:
         auto all = tcp.exchange(links);
         for (int side = 0; side < 2; ++side) for (int k = 0; k < 2; ++k)
             poller.rails[side][k].connect(all[poller.route.peer[side]][1-side][k]);
+        // Wave 65-A: dedicated 2-QP host-control ring for lockless 2-hop bcast_host.
+        {
+            const auto& n_cw  = local[poller.route.nic[0][0]];
+            const auto& n_ccw = local[poller.route.nic[1][0]];
+            auto my_bc = bcast_ring_.setup(
+                rank, poller.route.peer[0], poller.route.peer[1], poller.route.opposite,
+                n_cw.name, n_cw.idx, n_cw.mtu, n_cw.gid,
+                n_ccw.name, n_ccw.idx, n_ccw.mtu, n_ccw.gid);
+            auto all_bc = tcp.exchange(my_bc);
+            bcast_ring_.connect({
+                all_bc[poller.route.peer[0]][1],
+                all_bc[poller.route.peer[1]][0]
+            });
+        }
         const char* rt = std::getenv("DSV41_RDMA_RT_PIN");
         const bool want_rt = rt && rt[0] == '1' && !rt[1];
         // W51 RT binding overrode the engine's separate ring core with
@@ -2315,6 +2394,22 @@ public:
     }
     void check() const {
         detail::require(arena && !detail::acquire(&poller.host.ctrl->error), "RDMA transport error");
+    }
+    // Wave 65-A: Lockless ConnectX-7 2-hop host broadcast (3.2-4.8 us all-4).
+    bool bcast_host(void* payload, uint32_t bytes, bool sleep_if_idle = false) {
+        return bcast_ring_.bcast_host(payload, bytes, sleep_if_idle);
+    }
+    bool bcast_host_var(void* payload, uint32_t send_bytes, uint32_t max_bytes,
+                        uint32_t* out_bytes, bool sleep_if_idle = false) {
+        return bcast_ring_.bcast_host_var(payload, send_bytes, max_bytes, out_bytes, sleep_if_idle);
+    }
+    bool bcast_host_ready() const { return bcast_ring_.ready(); }
+    bool fused_ar_mhc_ready() const {
+        static const bool loopback = [] {
+            const char* v = std::getenv("DSV41_V2_RING_LOOPBACK");
+            return v && v[0] == '1' && !v[1];
+        }();
+        return dflag_ != nullptr && !loopback;
     }
     const aldrise_dsv41::V2RankMap& rank_map() const { return rank_map_; }
     bool asymmetric() const { return !rank_map_.balanced; }
@@ -2768,6 +2863,97 @@ public:
         }
         detail::small<0><<<1,1024,0,s>>>(gpu, local, out, m);
         detail::cu(cudaGetLastError());
+    }
+    // Wave 65-A: Non-blocking stage + RDMA kick for decode AllReduce so
+    // cudaStreamWaitEvent(stream, ev_mhc_join) overlaps mhc_stream with RDMA.
+    // Returns true when W52 Owner-AG path was kicked (M=16..64 + W52_AR_RING=1).
+    bool allreduce_stage_kick(const BF16* local, int m, cudaStream_t s) {
+        aligned(local);
+        detail::require(m > 0 && m <= 64 && gpu.dflag, "fused decode AR stage M/dflag");
+        const u32 n = u32(m) * H * 2u;
+        const bool use_owner = (m >= 16 && m <= 64 && detail::w52_ar_ring());
+        if (use_owner) {
+            const int blocks = std::min(48, (m * (H / 8) * 3 / 4 + 255) / 256);
+            const int reducers = std::min(48, (m * (H / 32) + 255) / 256);
+            detail::small_decode_copy<true, true, true><<<blocks, 256, 0, s>>>(gpu, local, nullptr, u32(m));
+            detail::cu(cudaGetLastError());
+            detail::decode_owner<true, false><<<reducers, 256, 0, s>>>(gpu, (const uint4*)local, nullptr, n);
+            detail::cu(cudaGetLastError());
+            detail::dsv41_v2_kick_owner_ag<<<1, 32, 0, s>>>(gpu.ctrl, gpu.dflag);
+            detail::cu(cudaGetLastError());
+            return true;
+        }
+        const bool b1 = (m <= 11 && detail::w55_ar_b1());
+        const bool pipe = detail::w57_pipe_fence();
+        if (m <= 11) {
+            detail::small_decode_copy_and_kick<<<1, m == 1 ? 640 : 1024, 0, s>>>(
+                gpu, local, u32(m), b1 ? detail::B1DecodeWidth : 0u, b1 && !pipe);
+            detail::cu(cudaGetLastError());
+            return false;
+        }
+        const int blocks = std::min(48, (m * (H / 8) + 255) / 256);
+        detail::small_decode_copy<true, true><<<blocks, 256, 0, s>>>(gpu, local, nullptr, u32(m));
+        detail::cu(cudaGetLastError());
+        detail::dsv41_v2_kick_decode<<<1, 32, 0, s>>>(gpu.ctrl, n, 0u, false);
+        detail::cu(cudaGetLastError());
+        return false;
+    }
+    // Wave 65-A: Fused RDMA-wait + 4-rank canonical BF16 sum (or Owner-AG read) +
+    // mHC-Post + Next-Collapse + RMSNorm (+ optional DSpark tap L37-39 + optional FP8 quant)
+    // in ONE kernel launch without bouncing attn_allred/ffn_allred through DRAM.
+    // 0-ULP bit-exact to separate allreduce + mhc_post_and_next_collapse.
+    cudaError_t allreduce_wait_mhc_post_collapse(
+            const BF16* local, const BF16* residual, const float* post,
+            const float* comb, BF16* out_h, const float* next_pre_mix,
+            const BF16* next_rms_weight, BF16* out_next_x,
+            BF16* opt_tap_15360, int opt_tap_slot, int m, cudaStream_t s,
+            uint8_t* out_fp8 = nullptr, uint8_t* out_scale = nullptr,
+            bool owner_ag = false) {
+        if (m <= 0 || m > 64) return cudaErrorInvalidValue;
+        const bool b1 = (!owner_ag && m <= 11 && detail::w55_ar_b1());
+        const bool pipe = detail::w57_pipe_fence();
+        const bool wait_send_fence = (b1 && !pipe);
+        fused_ar_mhc::RingWaitDesc desc{};
+        desc.ctrl_seq = &gpu.ctrl->seq;
+        desc.ctrl_completion = (b1 && !pipe) ? &gpu.ctrl->decode_received : &gpu.ctrl->done;
+        desc.ctrl_done = &gpu.ctrl->done;
+        desc.ctrl_error = &gpu.ctrl->error;
+        desc.tx_base = gpu.tx;
+        desc.bank_bytes = gpu.bank;
+        desc.dflag = gpu.dflag;
+        desc.rank = gpu.rank;
+
+        const bool do_collapse = (out_next_x != nullptr && next_pre_mix != nullptr);
+        const bool has_tap = (opt_tap_15360 != nullptr && opt_tap_slot >= 0);
+        const bool has_fp8 = (out_fp8 != nullptr && out_scale != nullptr);
+
+        #define LAUNCH_RING_FUSED(NT, DC, HT, QM, WF, OA) \
+            fused_ar_mhc::fused_ring_wait_ar_mhc_rmsnorm_kernel<NT, DC, HT, QM, WF, OA><<<m, NT, 0, s>>>( \
+                desc, local, residual, post, comb, out_h, next_pre_mix, next_rms_weight, \
+                out_next_x, opt_tap_15360, opt_tap_slot, m, out_fp8, out_scale)
+        #define DISPATCH_RING_WF(NT, DC, HT, QM) do { \
+            if (owner_ag)            LAUNCH_RING_FUSED(NT, DC, HT, QM, false, true); \
+            else if (wait_send_fence) LAUNCH_RING_FUSED(NT, DC, HT, QM, true,  false); \
+            else                     LAUNCH_RING_FUSED(NT, DC, HT, QM, false, false); \
+        } while (0)
+        #define DISPATCH_RING_NT(NT) do { \
+            if (!do_collapse)      DISPATCH_RING_WF(NT, false, false, 0); \
+            else if (has_tap) { \
+                if (has_fp8)       DISPATCH_RING_WF(NT, true,  true,  1); \
+                else               DISPATCH_RING_WF(NT, true,  true,  0); \
+            } else { \
+                if (has_fp8)       DISPATCH_RING_WF(NT, true,  false, 1); \
+                else               DISPATCH_RING_WF(NT, true,  false, 0); \
+            } \
+        } while (0)
+
+        if (m > 32) DISPATCH_RING_NT(320);
+        else        DISPATCH_RING_NT(640);
+
+        #undef DISPATCH_RING_NT
+        #undef DISPATCH_RING_WF
+        #undef LAUNCH_RING_FUSED
+        return cudaGetLastError();
     }
     void allreduce_bf16_n(const BF16* local, BF16* out, int m, int dim, cudaStream_t s) {
         aligned(local);

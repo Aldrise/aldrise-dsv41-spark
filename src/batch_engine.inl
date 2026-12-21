@@ -2004,12 +2004,19 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
     bool any_long_ctx = false;
     bool any_noisy = false;
     bool any_filtered = false;
+    int max_batch_pos = 0;
     for (const auto& a : act) {
         const int max_slot_pos = a.pos + a.rows - 1;
+        if (max_slot_pos > max_batch_pos) max_batch_pos = max_slot_pos;
         if (((max_slot_pos + 1) / 1) > INDEX_TOPK) any_long_ctx = true;
         if (a.temperature > 0.0f) any_noisy = true;
         if (is_filtered_sampling(a.temperature, a.top_p, a.top_k)) any_filtered = true;
     }
+    static const int par_topk_min_vis = [] {
+        const char* v = std::getenv("DSV41_W65_PAR_TOPK_MIN_VIS");
+        return (v && v[0]) ? std::atoi(v) : 8192;
+    }();
+    const int ctx_tier = !any_long_ctx ? 0 : ((max_batch_pos + 1 >= par_topk_min_vis) ? 2 : 1);
     const batch::BatchDecodePlan plan_view = batch::plan_from_decode_cmd(cmd);
     uint64_t sig = 0;
     if (dyn_core_on) {
@@ -2018,15 +2025,17 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         sig = 0x57414646ull;
         auto mix = [&](uint64_t v) { sig ^= v + 0x9e3779b97f4a7c15ull + (sig << 6) + (sig >> 2); };
         mix(uint64_t(total_rows));
-        mix(uint64_t(any_long_ctx ? 1 : 0));
+        mix(uint64_t(ctx_tier));
         mix(uint64_t(identical_streams ? 1 : 0));
         mix(uint64_t(any_filtered ? 2 : (any_noisy ? 1 : 0)));
     } else {
         sig = batch::layout_signature(plan_view);
+        if (ctx_tier == 2) sig ^= 0x243f6a8885a308d3ull;
         if (identical_streams) sig ^= 0x9e3779b97f4a7c15ull;
         if (any_noisy) sig ^= 0x517cc1b727220a95ull;
         if (any_filtered) sig ^= 0x6a09e667f3bcc908ull;
     }
+    nsa_state.set_par_topk_hint(ctx_tier == 2 ? max_batch_pos : -1);
 
     // Capture/replay the packed body keyed by stable (banks, rows, offsets).
     BatchGraphEntry* ge = nullptr;
@@ -2072,6 +2081,26 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         float* pre_cur = pre_buf0;
         float* pre_attn = pre_buf1;
         float* pre_ffn = pre_buf2;
+        auto& sov = batch_seed_ov();
+        const bool do_seed_ov = batch_seed_overlap_enabled() && dspark_active &&
+                                !dspark16_active_ && sov.ready &&
+                                total_rows <= WINDOW_SIZE && d_verify_taps &&
+                                dspark.seed_scratch_buf() && dspark.seed_overlap_stream();
+        bool seed_ov_kicked = false;
+        auto kick_seed_ov = [&]() -> cudaError_t {
+            cudaStream_t ss = dspark.seed_overlap_stream();
+            cudaError_t se = cudaEventRecord(sov.ev_taps, stream);
+            if (se != cudaSuccess) return se;
+            se = cudaStreamWaitEvent(ss, sov.ev_taps, 0);
+            if (se != cudaSuccess) return se;
+            se = dspark.seed_scratch(d_verify_taps, weights, dspark.seed_scratch_buf(),
+                                     total_rows, ss);
+            if (se != cudaSuccess) return se;
+            se = cudaEventRecord(sov.ev_done, ss);
+            if (se != cudaSuccess) return se;
+            seed_ov_kicked = true;
+            return cudaSuccess;
+        };
         for (int l = 0; l < cfg.num_layers; ++l) {
             const LayerWeights& lw = weights.layers[l];
             if (lw.engram.active) {
@@ -2105,7 +2134,7 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
                 if (e != cudaSuccess) return e;
                 e = nsa_state.mhc_compute_coeffs(
                     h_buf_a, lw.mhc.hc_attn_fn, lw.mhc.hc_attn_scale, lw.mhc.hc_attn_base,
-                    pre_attn, post_buf, comb_buf, total_rows, mhc_stream);
+                    pre_attn, post_buf, comb_buf, total_rows, mhc_stream, true);
                 if (e != cudaSuccess) return e;
                 e = cudaEventRecord(ev_mhc_join, mhc_stream);
                 if (e != cudaSuccess) return e;
@@ -2170,24 +2199,60 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
                                                      total_rows, attn_partial, stream);
             if (e != cudaSuccess) return e;
             if (wp) w45_mark_layer(); // phase 4: out
-            try {
-                if (defer_attn && (e = fork_attn()) != cudaSuccess) return e;
-                v2.ring->allreduce(attn_partial, attn_allred, total_rows, stream);
-                e = cudaGetLastError();
-            } catch (const std::exception& ex) {
-                fprintf(stderr, "[dsv41-batch] allreduce(attn): %s\n", ex.what());
-                return cudaErrorUnknown;
-            }
-            if (e != cudaSuccess) return e;
-            if (wp) w45_mark_layer(); // phase 5: attnred
+            const bool use_fused_ar_mhc = w65_fused_ar_mhc() && v2.ring &&
+                                          v2.ring->fused_ar_mhc_ready() &&
+                                          total_rows >= w65_fused_ar_mhc_min_m() && total_rows <= 64;
+            static const bool batch_fuse_mhc_q = []() {
+                const char* b = std::getenv("DSV41_BATCH_MHC2_Q");
+                if (b && *b) return std::atoi(b) != 0;
+                const char* e = std::getenv("DSV41_W56_MHC2_Q");
+                return !e || std::atoi(e) != 0;
+            }();
+            const bool preq_moe = batch_fuse_mhc_q && v2.dec_qfp8 && v2.dec_qsc && total_rows <= 64;
+            if (use_fused_ar_mhc) {
+                bool owner_ag = false;
+                try {
+                    if (defer_attn && (e = fork_attn()) != cudaSuccess) return e;
+                    owner_ag = v2.ring->allreduce_stage_kick(attn_partial, total_rows, stream);
+                    e = cudaGetLastError();
+                } catch (const std::exception& ex) {
+                    fprintf(stderr, "[dsv41-batch] allreduce_stage_kick(attn): %s\n", ex.what());
+                    return cudaErrorUnknown;
+                }
+                if (e != cudaSuccess) return e;
+                if (wp) w45_mark_layer(); // phase 5: attnred kick
 
-            e = cudaStreamWaitEvent(stream, ev_mhc_join, 0);
-            if (e != cudaSuccess) return e;
-            e = nsa_state.mhc_post_and_next_collapse(
-                attn_allred, h_buf_a, post_buf, comb_buf, h_buf_b,
-                pre_attn, lw.ffn_norm, x_norm, nullptr, -1, total_rows, stream);
-            if (e != cudaSuccess) return e;
-            if (wp) w45_mark_layer(); // phase 6: mhcp1
+                e = cudaStreamWaitEvent(stream, ev_mhc_join, 0);
+                if (e != cudaSuccess) return e;
+                e = v2.ring->allreduce_wait_mhc_post_collapse(
+                    attn_partial, h_buf_a, post_buf, comb_buf, h_buf_b,
+                    pre_attn, lw.ffn_norm, x_norm, nullptr, -1, total_rows, stream,
+                    preq_moe ? v2.dec_qfp8 : nullptr,
+                    preq_moe ? v2.dec_qsc : nullptr, owner_ag);
+                if (e != cudaSuccess) return e;
+                if (wp) w45_mark_layer(); // phase 6: fused attnred+mhcp1
+            } else {
+                try {
+                    if (defer_attn && (e = fork_attn()) != cudaSuccess) return e;
+                    v2.ring->allreduce(attn_partial, attn_allred, total_rows, stream);
+                    e = cudaGetLastError();
+                } catch (const std::exception& ex) {
+                    fprintf(stderr, "[dsv41-batch] allreduce(attn): %s\n", ex.what());
+                    return cudaErrorUnknown;
+                }
+                if (e != cudaSuccess) return e;
+                if (wp) w45_mark_layer(); // phase 5: attnred
+
+                e = cudaStreamWaitEvent(stream, ev_mhc_join, 0);
+                if (e != cudaSuccess) return e;
+                e = nsa_state.mhc_post_and_next_collapse(
+                    attn_allred, h_buf_a, post_buf, comb_buf, h_buf_b,
+                    pre_attn, lw.ffn_norm, x_norm, nullptr, -1, total_rows, stream,
+                    nullptr, preq_moe ? v2.dec_qfp8 : nullptr,
+                    preq_moe ? v2.dec_qsc : nullptr);
+                if (e != cudaSuccess) return e;
+                if (wp) w45_mark_layer(); // phase 6: mhcp1
+            }
 
             const bool defer_ffn = (w48_mhc_mask() & 2);
             auto fork_ffn = [&]() -> cudaError_t {
@@ -2197,7 +2262,7 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
                 if (e != cudaSuccess) return e;
                 e = nsa_state.mhc_compute_coeffs(
                     h_buf_b, lw.mhc.hc_ffn_fn, lw.mhc.hc_ffn_scale, lw.mhc.hc_ffn_base,
-                    pre_ffn, post_buf, comb_buf, total_rows, mhc_stream);
+                    pre_ffn, post_buf, comb_buf, total_rows, mhc_stream, true);
                 if (e != cudaSuccess) return e;
                 e = cudaEventRecord(ev_mhc_join, mhc_stream);
                 if (e != cudaSuccess) return e;
@@ -2206,46 +2271,93 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
             if (!defer_ffn && (e = fork_ffn()) != cudaSuccess) return e;
 
             // Shared packed decode MoE (one 552B weight pass for all rows).
-            e = v2_decode_moe_layer(l, lw.moe, x_norm, total_rows, attn_partial, stream);
+            e = v2_decode_moe_layer(l, lw.moe, x_norm, total_rows, attn_partial, stream, preq_moe);
             if (e != cudaSuccess) return e;
             if (wp) w45_mark_layer(); // phase 7: moe
-            try {
-                if (defer_ffn && (e = fork_ffn()) != cudaSuccess) return e;
-                v2.ring->allreduce(attn_partial, ffn_allred, total_rows, stream);
-                e = cudaGetLastError();
-            } catch (const std::exception& ex) {
-                fprintf(stderr, "[dsv41-batch] allreduce(ffn): %s\n", ex.what());
-                return cudaErrorUnknown;
-            }
-            if (e != cudaSuccess) return e;
-            if (wp) w45_mark_layer(); // phase 8: ffnred
-
-            e = cudaStreamWaitEvent(stream, ev_mhc_join, 0);
-            if (e != cudaSuccess) return e;
             const int next_l = l + 1;
-            if (next_l < cfg.num_layers && !weights.layers[next_l].engram.active) {
-                const int tap_slot =
-                    ((dspark_active || dspark16_active_) &&
-                     (next_l == 37 || next_l == 38 || next_l == 39))
-                        ? (next_l - 37) : -1;
-                e = nsa_state.mhc_post_and_next_collapse(
-                    ffn_allred, h_buf_b, post_buf, comb_buf, h_buf_a,
-                    pre_ffn, weights.layers[next_l].attn_norm, x_norm,
-                    (tap_slot >= 0) ? d_verify_taps : nullptr, tap_slot,
-                    total_rows, stream);
-            } else if (next_l == cfg.num_layers) {
-                e = nsa_state.mhc_post_and_next_collapse(
-                    ffn_allred, h_buf_b, post_buf, comb_buf, h_buf_a,
-                    pre_ffn, weights.final_norm, final_normed,
-                    nullptr, -1, total_rows, stream);
-            } else {
-                e = nsa_state.mhc_post_expand(
-                    ffn_allred, h_buf_b, post_buf, comb_buf, h_buf_a,
-                    total_rows, stream);
-            }
-            if (e != cudaSuccess) return e;
-            if (wp) w45_mark_layer(); // phase 9: mhcp2
+            if (use_fused_ar_mhc) {
+                bool owner_ag_ffn = false;
+                try {
+                    if (defer_ffn && (e = fork_ffn()) != cudaSuccess) return e;
+                    owner_ag_ffn = v2.ring->allreduce_stage_kick(attn_partial, total_rows, stream);
+                    e = cudaGetLastError();
+                } catch (const std::exception& ex) {
+                    fprintf(stderr, "[dsv41-batch] allreduce_stage_kick(ffn): %s\n", ex.what());
+                    return cudaErrorUnknown;
+                }
+                if (e != cudaSuccess) return e;
+                if (wp) w45_mark_layer(); // phase 8: ffnred kick
 
+                e = cudaStreamWaitEvent(stream, ev_mhc_join, 0);
+                if (e != cudaSuccess) return e;
+                if (next_l < cfg.num_layers && !weights.layers[next_l].engram.active) {
+                    const int tap_slot =
+                        ((dspark_active || dspark16_active_) &&
+                         (next_l == 37 || next_l == 38 || next_l == 39))
+                            ? (next_l - 37) : -1;
+                    e = v2.ring->allreduce_wait_mhc_post_collapse(
+                        attn_partial, h_buf_b, post_buf, comb_buf, h_buf_a,
+                        pre_ffn, weights.layers[next_l].attn_norm, x_norm,
+                        (tap_slot >= 0) ? d_verify_taps : nullptr, tap_slot,
+                        total_rows, stream, nullptr, nullptr, owner_ag_ffn);
+                } else if (next_l == cfg.num_layers) {
+                    e = v2.ring->allreduce_wait_mhc_post_collapse(
+                        attn_partial, h_buf_b, post_buf, comb_buf, h_buf_a,
+                        pre_ffn, weights.final_norm, final_normed,
+                        nullptr, -1, total_rows, stream, nullptr, nullptr, owner_ag_ffn);
+                } else {
+                    e = v2.ring->allreduce_wait_mhc_post_collapse(
+                        attn_partial, h_buf_b, post_buf, comb_buf, h_buf_a,
+                        nullptr, nullptr, nullptr,
+                        nullptr, -1, total_rows, stream, nullptr, nullptr, owner_ag_ffn);
+                }
+                if (e != cudaSuccess) return e;
+                if (wp) w45_mark_layer(); // phase 9: fused ffnred+mhcp2
+            } else {
+                try {
+                    if (defer_ffn && (e = fork_ffn()) != cudaSuccess) return e;
+                    v2.ring->allreduce(attn_partial, ffn_allred, total_rows, stream);
+                    e = cudaGetLastError();
+                } catch (const std::exception& ex) {
+                    fprintf(stderr, "[dsv41-batch] allreduce(ffn): %s\n", ex.what());
+                    return cudaErrorUnknown;
+                }
+                if (e != cudaSuccess) return e;
+                if (wp) w45_mark_layer(); // phase 8: ffnred
+
+                e = cudaStreamWaitEvent(stream, ev_mhc_join, 0);
+                if (e != cudaSuccess) return e;
+                if (next_l < cfg.num_layers && !weights.layers[next_l].engram.active) {
+                    const int tap_slot =
+                        ((dspark_active || dspark16_active_) &&
+                         (next_l == 37 || next_l == 38 || next_l == 39))
+                            ? (next_l - 37) : -1;
+                    e = nsa_state.mhc_post_and_next_collapse(
+                        ffn_allred, h_buf_b, post_buf, comb_buf, h_buf_a,
+                        pre_ffn, weights.layers[next_l].attn_norm, x_norm,
+                        (tap_slot >= 0) ? d_verify_taps : nullptr, tap_slot,
+                        total_rows, stream);
+                } else if (next_l == cfg.num_layers) {
+                    e = nsa_state.mhc_post_and_next_collapse(
+                        ffn_allred, h_buf_b, post_buf, comb_buf, h_buf_a,
+                        pre_ffn, weights.final_norm, final_normed,
+                        nullptr, -1, total_rows, stream);
+                } else {
+                    e = nsa_state.mhc_post_expand(
+                        ffn_allred, h_buf_b, post_buf, comb_buf, h_buf_a,
+                        total_rows, stream);
+                }
+                if (e != cudaSuccess) return e;
+                if (wp) w45_mark_layer(); // phase 9: mhcp2
+            }
+
+            // Wave 66: kick seed_scratch immediately after L38 writes tap_slot=2 (next_l==39)
+            // so 100% of 86.5 MB seed_scratch hides behind all of L39 + lm_head!
+            if (do_seed_ov && !seed_ov_kicked && next_l == 39 &&
+                next_l < cfg.num_layers && !weights.layers[next_l].engram.active) {
+                e = kick_seed_ov();
+                if (e != cudaSuccess) return e;
+            }
             float* old_cur = pre_cur;
             float* old_attn = pre_attn;
             pre_cur = pre_ffn;
@@ -2257,24 +2369,9 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
                 h_buf_a, pre_cur, weights.final_norm, final_normed, total_rows, stream);
             if (e != cudaSuccess) return e;
         }
-        // Wave 50 Lever 3A: overlap seed_scratch behind lm_head + allmax.
-        // Both streams join back onto `stream` before return so CUDA graph
-        // capture stays strictly DAG-valid with zero unjoined branches!
-        auto& sov = batch_seed_ov();
-        const bool do_seed_ov = batch_seed_overlap_enabled() && dspark_active &&
-                                !dspark16_active_ && sov.ready &&
-                                total_rows <= WINDOW_SIZE && d_verify_taps &&
-                                dspark.seed_scratch_buf() && dspark.seed_overlap_stream();
-        if (do_seed_ov) {
-            cudaStream_t ss = dspark.seed_overlap_stream();
-            e = cudaEventRecord(sov.ev_taps, stream);
-            if (e != cudaSuccess) return e;
-            e = cudaStreamWaitEvent(ss, sov.ev_taps, 0);
-            if (e != cudaSuccess) return e;
-            e = dspark.seed_scratch(d_verify_taps, weights, dspark.seed_scratch_buf(),
-                                    total_rows, ss);
-            if (e != cudaSuccess) return e;
-            e = cudaEventRecord(sov.ev_done, ss);
+        // Wave 50 Lever 3A / Wave 66: fallback kick if num_layers < 40 or L39 has engram.
+        if (do_seed_ov && !seed_ov_kicked) {
+            e = kick_seed_ov();
             if (e != cudaSuccess) return e;
         }
         if (any_filtered) {
@@ -3158,8 +3255,12 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
             };
             int rows_mtp = 1;
             if (wf_active) {
-                const int wf_max_rows = std::min(batch::kMaxDraftPerSlot,
+                int wf_max_rows = std::min(batch::kMaxDraftPerSlot,
                     std::max(1, env_int("DSV41_WF_DRAFT_ROWS_MAX", DSPARK_BLOCK_SIZE)));
+                if (plan.n_slots >= 5) {
+                    const int b8_cap = env_int("DSV41_WF_DRAFT_ROWS_MAX_B8", wf_max_rows);
+                    wf_max_rows = std::min(wf_max_rows, std::max(1, b8_cap));
+                }
                 int want = wf_adaptive
                     ? std::min(std::max(1, dspark.block_size()), wf_max_rows)
                     : ((plan.n_slots <= 4)
@@ -3471,8 +3572,20 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                         (batch_queue_ && batch_queue_->has_pending());
                     const bool b4_steady = (B == 4) && !prefill_busy;
                     const auto& st = wf_adapt_st[size_t(std::clamp(B, 1, batch::kMaxBatch))];
+                    static const float b4_hi_cap = []() {
+                        const char* e = std::getenv("DSV41_WF_HI_CAP_B4");
+                        return (e && *e) ? float(std::atof(e)) : 0.12f;
+                    }();
+                    static const float b8_hi_cap = []() {
+                        const char* e = std::getenv("DSV41_WF_HI_CAP_B8");
+                        return (e && *e) ? float(std::atof(e)) : 0.24f;
+                    }();
+                    static const float b4_stag_hi_cap = []() {
+                        const char* e = std::getenv("DSV41_WF_HI_CAP_B4_STAG");
+                        return (e && *e) ? float(std::atof(e)) : 0.14f;
+                    }();
                     float lo_cap = b4_steady ? 0.06f : 0.08f;
-                    float hi_cap = b4_steady ? 0.12f : ((B <= 4) ? 0.14f : 0.24f);
+                    float hi_cap = b4_steady ? b4_hi_cap : ((B <= 4) ? b4_stag_hi_cap : b8_hi_cap);
                     if (any_noisy_round) {
                         if (B >= 5) {
                             if (wf_adapt_lo_b8_t1 > 0.f) lo_cap = wf_adapt_lo_b8_t1;
@@ -3519,9 +3632,21 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                         }
                     }
                     std::vector<batch::WfTreeSlotOutput> tout;
+                    static const bool wf_pad_bucket = []() {
+                        const char* v = std::getenv("DSV41_WF_NO_BUCKET_PAD");
+                        return !(v && *v && std::atoi(v) != 0);
+                    }();
+                    static const int wf_max_fork_j = []() {
+                        const char* v = std::getenv("DSV41_WF_MAX_FORK_J");
+                        return (v && *v) ? std::max(1, std::min(4, std::atoi(v))) : 2;
+                    }();
+                    static const float wf_swap_thr = []() {
+                        const char* v = std::getenv("DSV41_WF_SWAP_THR");
+                        return (v && *v) ? std::max(0.0f, std::min(0.30f, float(std::atof(v)))) : 0.0f;
+                    }();
                     const int tot_rows = batch::build_waterfill_tree_plan(
                         tin, M_budget, wf_min_p_live, true, eff_fork_cost, eff_fork_gap_max,
-                        VOCAB_SIZE, tout);
+                        VOCAB_SIZE, tout, wf_pad_bucket, wf_max_fork_j, wf_swap_thr);
                     int off = 0;
                     for (int i = 0; i < B; ++i) {
                         batch::SlotDecodePlan& sp = plan.slots[size_t(i)];
@@ -3559,7 +3684,11 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                         wf[size_t(bi)].alloc++;
                         total++;
                     }
-                    if (total < M_budget) {
+                    static const bool wf_pad_lin = []() {
+                        const char* v = std::getenv("DSV41_WF_NO_BUCKET_PAD");
+                        return !(v && *v && std::atoi(v) != 0);
+                    }();
+                    if (wf_pad_lin && total < M_budget) {
                         static const int kBuckets[] = {8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64};
                         int target = 0;
                         for (int bk : kBuckets) {
@@ -3623,7 +3752,7 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                 for (int i = 0; i < plan.n_slots; ++i) {
                     const auto& sp = plan.slots[size_t(i)];
                     if (!(sp.flags & batch::kPlanFlagUseDspark) ||
-                        sp.pos < 2 || sp.output_budget_remaining <= 2 * batch::kMaxDraftPerSlot) {
+                        sp.pos < 2 || sp.output_budget_remaining <= rows_mtp + 2) {
                         can_fuse = false;
                         break;
                     }

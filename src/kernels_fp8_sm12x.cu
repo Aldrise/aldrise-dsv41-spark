@@ -1,6 +1,10 @@
 #include "dsv41_aldrise.cuh"
 #include "tp4_fast_dense.cuh"
+#include "v2_fp8x.cuh"
+#include "v2_fp8h.cuh"
 #include <map>
+#include <memory>
+#include <string>
 #include <cstdlib>
 #include <math_constants.h>
 #include <tuple>
@@ -945,31 +949,70 @@ cudaError_t Fp8GemmWorkspace::prewarm_tp4(cudaStream_t s, const Fp8GemmWorkspace
         {4608,5120,1,0}, {5120,2304,1,1}
     };
     double worst = 1.;
+    std::string sidecar_path;
+    uint64_t sidecar_sig = 0;
+    bool loaded_sidecar = false;
+    bool tuned_any = false;
+    {
+        const char* pdir = std::getenv("DSV41_PACKED_CACHE_DIR");
+        const char* dis = std::getenv("DSV41_LT_CACHE");
+        const bool want_cache = pdir && pdir[0] && !(dis && dis[0] == '0' && !dis[1]);
+        if (want_cache) {
+            int dev = 0, maj = 0, min = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+            const size_t ltver = cublasLtGetVersion();
+            const uint64_t fbits = (im->invariant_lt ? 1ull : 0ull) | (im->fast_prefill_lt ? 2ull : 0ull);
+            sidecar_sig = (uint64_t(maj) << 48) ^ (uint64_t(min) << 40) ^
+                          (uint64_t(ltver) << 8) ^ fbits ^ 0x414c44524c5431ull;
+            char fname[512];
+            snprintf(fname, sizeof(fname), "%s/lt_tuned_v1_%016llx.bin",
+                     pdir, static_cast<unsigned long long>(sidecar_sig));
+            sidecar_path = fname;
+            loaded_sidecar = im->tuned.load_file(sidecar_path.c_str(), sidecar_sig);
+        }
+    }
     try {
-        constexpr size_t wbytes = 32768*1280;
-        tp4::detail::Buffer weights(wbytes);
-        auto* w = static_cast<uint8_t*>(weights.p);
-        fill_tuning_data<<<512,256,0,s>>>(w,wbytes,777,false);
-        fill_tuning_data<<<512,256,0,s>>>(im->d_act_fp8,im->act_fp8_bytes,351,false);
-        fill_tuning_data<<<512,256,0,s>>>(im->d_w_lt_scale,im->w_lt_bytes,285,true);
-        fill_tuning_data<<<512,256,0,s>>>(im->d_act_lt_scale,im->act_lt_bytes,913,true);
-        tp4::detail::check(cudaGetLastError());
+        std::unique_ptr<tp4::detail::Buffer> weights;
+        auto ensure_tune_data = [&]() {
+            if (weights) return;
+            constexpr size_t wbytes = 32768*1280;
+            weights.reset(new tp4::detail::Buffer(wbytes));
+            auto* w = static_cast<uint8_t*>(weights->p);
+            fill_tuning_data<<<512,256,0,s>>>(w,wbytes,777,false);
+            fill_tuning_data<<<512,256,0,s>>>(im->d_act_fp8,im->act_fp8_bytes,351,false);
+            fill_tuning_data<<<512,256,0,s>>>(im->d_w_lt_scale,im->w_lt_bytes,285,true);
+            fill_tuning_data<<<512,256,0,s>>>(im->d_act_lt_scale,im->act_lt_bytes,913,true);
+            tp4::detail::check(cudaGetLastError());
+        };
+        auto resolve_shape = [&](int n, int k, int m, int g, int bf16) -> cudaError_t {
+            if (k*g > im->max_k || n*g > im->max_n) return cudaSuccess;
+            cudaError_t err;
+            auto* e = get_lt_entry(im, {n,k,m,k*g,n*g,bf16,uintptr_t(im->d_w_lt_scale),
+                                         uintptr_t(im->d_act_lt_scale)}, err);
+            if (!e) return err;
+            const bool inv = im->invariant_lt && !im->fast_prefill_lt;
+            tp4::Call chk_call{e->desc,e->ldA,e->ldB,e->ldC,nullptr,im->d_act_fp8,im->d_f32_out};
+            tp4::CublasLtAlgoCache::Winner best{};
+            if (!loaded_sidecar || !im->tuned.find_exact_checked(im->lt, chk_call, inv, best)) {
+                ensure_tune_data();
+                tp4::Call call{e->desc,e->ldA,e->ldB,e->ldC,weights->p,im->d_act_fp8,im->d_f32_out};
+                best = im->tuned.get(im->lt, call, im->lt_ws, im->lt_ws_bytes, s, inv);
+                tuned_any = true;
+            }
+            e->heur = best.algo;
+            e->workspace_bytes = im->lt_ws_bytes;
+            worst = std::min(worst, best.validation.cosine);
+            return cudaSuccess;
+        };
         // SP4's wire projection sees a quarter of the panel. Include
         // 1024 and 2048 in addition to the three full panel sizes.
         for (int m : {1024,2048,4096,8192,16384}) {
             if (m > im->max_rows) continue;
             for (auto [n,k,g,bf16] : shapes) {
-                if (k*g > im->max_k || n*g > im->max_n) continue;
-                cudaError_t err;
-                auto* e = get_lt_entry(im, {n,k,m,k*g,n*g,bf16,uintptr_t(im->d_w_lt_scale),
-                                             uintptr_t(im->d_act_lt_scale)}, err);
-                if (!e) return err;
-                tp4::Call call{e->desc,e->ldA,e->ldB,e->ldC,w,im->d_act_fp8,im->d_f32_out};
-                const auto& best = im->tuned.get(im->lt,call,im->lt_ws,im->lt_ws_bytes,s,
-                                                 im->invariant_lt && !im->fast_prefill_lt);
-                e->heur = best.algo;
-                e->workspace_bytes = im->lt_ws_bytes;
-                worst = std::min(worst,best.validation.cosine);
+                cudaError_t r = resolve_shape(n, k, m, g, bf16);
+                if (r != cudaSuccess) return r;
             }
         }
         // D2 prefill: full-head SP-64 projections (64 heads, 8 o-groups).
@@ -982,26 +1025,20 @@ cudaError_t Fp8GemmWorkspace::prewarm_tp4(cudaStream_t s, const Fp8GemmWorkspace
         for (int m : {1024,2048,4096}) {
             if (m > im->max_rows) continue;
             for (auto [n,k,g,bf16] : v2_shapes) {
-                if (k*g > im->max_k || n*g > im->max_n) continue;
-                cudaError_t err;
-                auto* e = get_lt_entry(im, {n,k,m,k*g,n*g,bf16,uintptr_t(im->d_w_lt_scale),
-                                             uintptr_t(im->d_act_lt_scale)}, err);
-                if (!e) return err;
-                tp4::Call call{e->desc,e->ldA,e->ldB,e->ldC,w,im->d_act_fp8,im->d_f32_out};
-                const auto& best = im->tuned.get(im->lt,call,im->lt_ws,im->lt_ws_bytes,s,
-                                                 im->invariant_lt && !im->fast_prefill_lt);
-                e->heur = best.algo;
-                e->workspace_bytes = im->lt_ws_bytes;
-                worst = std::min(worst,best.validation.cosine);
+                cudaError_t r = resolve_shape(n, k, m, g, bf16);
+                if (r != cudaSuccess) return r;
             }
+        }
+        if (tuned_any && !sidecar_path.empty()) {
+            (void)im->tuned.save_file(sidecar_path.c_str(), sidecar_sig);
         }
     } catch (cublasStatus_t e) {
         if (e != CUBLAS_STATUS_NOT_SUPPORTED && e != CUBLAS_STATUS_ALLOC_FAILED)
             return cudaErrorUnknown;
         fprintf(stderr,"[dsv41] TP4 tuning stopped (Lt status %d), using stock fallback on misses\n",int(e));
     }
-    fprintf(stderr,"[dsv41] TP4 Lt prewarm %zu layouts, 0-ULP repeats, minimum cosine %.11f\n",
-            im->tuned.size(),worst);
+    fprintf(stderr,"[dsv41] TP4 Lt prewarm %zu layouts (%s), 0-ULP repeats, minimum cosine %.11f\n",
+            im->tuned.size(), (loaded_sidecar && !tuned_any) ? "cached" : "tuned", worst);
     return cudaSuccess;
 }
 void Fp8GemmWorkspace::shutdown() {
@@ -2263,6 +2300,27 @@ static cudaError_t gemm_prequant_impl(WsState* im, const uint8_t* x_fp8, const u
         return cudaGetLastError();
     }
     const bool fast_prefill = im->fast_prefill_lt && M >= 256;
+    if (im->invariant_lt && w.fp8h && w.fp8h->valid() && M >= 1 && M <= 64
+            && (M <= 24 || K != 5120)) {
+        const int32_t* skip_sp = skip_step ? &skip_step->start_pos : nullptr;
+        const size_t f32_cap = im->f32_out_bytes / sizeof(float);
+        cudaError_t fe = out_dtype
+            ? v2_fp8h::fp8h_gemm_bf16_out(x_fp8, x_scale, *w.fp8h, static_cast<__nv_bfloat16*>(y),
+                                          M, im->d_f32_out, f32_cap, s, skip_sp, skip_max_sp)
+            : v2_fp8h::fp8h_gemm_f32_out(x_fp8, x_scale, *w.fp8h, static_cast<float*>(y),
+                                         M, im->d_f32_out, f32_cap, s, skip_sp, skip_max_sp);
+        if (fe == cudaSuccess) return cudaSuccess;
+    }
+    if (im->invariant_lt && w.fp8x && w.fp8x->valid() && M >= 1 && M <= 64) {
+        const int32_t* skip_sp = skip_step ? &skip_step->start_pos : nullptr;
+        const size_t f32_cap = im->f32_out_bytes / sizeof(float);
+        cudaError_t fe = out_dtype
+            ? v2_fp8x::fp8x_gemm_bf16_out(x_fp8, x_scale, *w.fp8x, static_cast<__nv_bfloat16*>(y),
+                                          M, im->d_f32_out, f32_cap, s, skip_sp, skip_max_sp)
+            : v2_fp8x::fp8x_gemm_f32_out(x_fp8, x_scale, *w.fp8x, static_cast<float*>(y),
+                                         M, im->d_f32_out, f32_cap, s, skip_sp, skip_max_sp);
+        if (fe == cudaSuccess) return cudaSuccess;
+    }
     const int mx_max_m = w53_dense_fast_enabled() ? 64 : 48;
     if (im->invariant_lt && N <= im->max_n && (M <= mx_max_m || w49_short_pack) && (out_dtype
             ? try_mx_decode(x_fp8,x_scale,w,static_cast<__nv_bfloat16*>(y),M,1,s,skip_step,skip_max_sp)
@@ -2478,6 +2536,18 @@ cudaError_t Fp8GemmWorkspace::grouped_woa_prequant_bf16(const Fp8Block32Mat& w,
             return cudaErrorUnknown;
         scatter_woa<<<dim3(Ng/256,M,g_local),256,0,s>>>(tmp,y,M,g_local,Ng);
         return cudaGetLastError();
+    }
+    if (im->invariant_lt && w.fp8h && w.fp8h->valid() && M >= 1 && M <= 64) {
+        const size_t f32_cap = im->f32_out_bytes / sizeof(float);
+        if (v2_fp8h::fp8h_grouped_woa_bf16_out(im->d_act_fp8, im->d_act_scale, *w.fp8h,
+                                               y, M, g_local, im->d_f32_out, f32_cap, s) == cudaSuccess)
+            return cudaSuccess;
+    }
+    if (im->invariant_lt && w.fp8x && w.fp8x->valid() && M >= 1 && M <= 64) {
+        const size_t f32_cap = im->f32_out_bytes / sizeof(float);
+        if (v2_fp8x::fp8x_grouped_woa_bf16_out(im->d_act_fp8, im->d_act_scale, *w.fp8x,
+                                               y, M, g_local, im->d_f32_out, f32_cap, s) == cudaSuccess)
+            return cudaSuccess;
     }
     if (im->invariant_lt && try_mx_decode(im->d_act_fp8,im->d_act_scale,w,y,M,g_local,s))
         return cudaGetLastError();

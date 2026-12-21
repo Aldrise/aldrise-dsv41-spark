@@ -1887,7 +1887,10 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
                                      float fork_cost,
                                      float fork_gap_max,
                                      int vocab_size,
-                                     std::vector<WfTreeSlotOutput>& out) {
+                                     std::vector<WfTreeSlotOutput>& out,
+                                     bool pad_to_bucket = true,
+                                     int max_fork_depth = 2,
+                                     float swap_tail_thr = 0.0f) {
     const int B = int(in.size());
     out.assign(size_t(B), WfTreeSlotOutput{});
     if (B <= 0) return 0;
@@ -1970,8 +1973,8 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
                         best_alt_root = true;
                     }
                 }
-                // Candidate 3: 1-level top2 sibling fork at root (j=0) or depth-1 (j=1).
-                const int max_fork_j = std::min(2, sw.chain_added);
+                // Candidate 3: 1-level top2 sibling fork at root..max_fork_depth-1.
+                const int max_fork_j = std::min(std::max(1, max_fork_depth), sw.chain_added);
                 for (int fj = 0; fj < max_fork_j; ++fj) {
                     if (sw.fork_added[fj] || !si.has_top2[fj]) continue;
                     const int32_t t2 = si.top2_tok[fj];
@@ -2015,7 +2018,7 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
     while (total < M_budget) {
         if (!pick_best(wf_min_p)) break;
     }
-    if (total < M_budget) {
+    if (pad_to_bucket && total < M_budget) {
         static const int kBuckets[] = {8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64};
         int target = 0;
         for (int bk : kBuckets) {
@@ -2024,6 +2027,63 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
         target = std::min(target ? target : total, M_budget);
         while (total < target) {
             if (!pick_best(0.0f)) break;
+        }
+    }
+
+    // Wave 66: In-row zero-extra-row branching — trade dead tail chain rows
+    // (p_surv < swap_tail_thr, no children) for higher-EV rank-2 sibling forks
+    // at identical total_rows (lower unique MoE experts AND higher E[acc/rnd]).
+    if (enable_forks && swap_tail_thr > 0.0f) {
+        const int max_fj_cap = std::max(1, max_fork_depth);
+        for (int iter = 0; iter < B; ++iter) {
+            int tail_s = -1, tail_idx = -1;
+            float worst_p = swap_tail_thr;
+            for (int i = 0; i < B; ++i) {
+                const auto& sw = st[size_t(i)];
+                if (sw.chain_added < 2) continue;
+                const int cj = sw.chain_added - 1;
+                const int nidx = sw.chain_node[cj];
+                if (nidx <= 0 || nidx >= int(sw.nodes.size())) continue;
+                bool has_child = false;
+                for (const auto& nd : sw.nodes) {
+                    if (nd.parent == nidx) { has_child = true; break; }
+                }
+                if (has_child) continue;
+                const float ps = sw.chain_psurv[cj];
+                if (ps < worst_p) { worst_p = ps; tail_s = i; tail_idx = nidx; }
+            }
+            if (tail_s < 0) break;
+            int fk_s = -1, fk_j = -1;
+            float best_gain = worst_p;
+            for (int i = 0; i < B; ++i) {
+                const auto& si = in[size_t(i)];
+                const auto& sw = st[size_t(i)];
+                const int added_eff = int(sw.nodes.size()) - 1 - (i == tail_s ? 1 : 0);
+                if (added_eff >= si.max_v || added_eff >= kMaxDraftPerSlot) continue;
+                const int lim_j = std::min(max_fj_cap, sw.chain_added - (i == tail_s ? 1 : 0));
+                for (int fj = 0; fj < lim_j; ++fj) {
+                    if (sw.fork_added[fj] || !si.has_top2[fj]) continue;
+                    const int32_t t2 = si.top2_tok[fj];
+                    if (t2 < 0 || t2 >= vocab_size || t2 == si.chain_tok[fj]) continue;
+                    if (si.chain_gap[fj] >= fork_gap_max) continue;
+                    if (fj == 0 && sw.alt_root_added && t2 == si.alt_root_tok) continue;
+                    const float p_par = (fj == 0) ? 1.0f : sw.chain_psurv[fj - 1];
+                    const float p1 = si.chain_pstep[fj];
+                    const float g = p_par * std::max(0.0f, 1.0f - p1) * wf_fork_prob_given_miss(p1, si.chain_gap[fj]);
+                    if (g > best_gain) { best_gain = g; fk_s = i; fk_j = fj; }
+                }
+            }
+            if (fk_s < 0) break;
+            auto& st_tail = st[size_t(tail_s)];
+            st_tail.chain_node[st_tail.chain_added - 1] = -1;
+            st_tail.chain_added--;
+            st_tail.nodes.erase(st_tail.nodes.begin() + tail_idx);
+            for (auto& nd : st_tail.nodes) if (nd.parent > tail_idx) nd.parent--;
+            for (int j = 0; j < st_tail.chain_added; ++j) if (st_tail.chain_node[j] > tail_idx) st_tail.chain_node[j]--;
+            auto& st_fk = st[size_t(fk_s)];
+            const int8_t par = (fk_j == 0) ? int8_t(0) : int8_t(st_fk.chain_node[fk_j - 1]);
+            st_fk.nodes.push_back(CandNode{in[size_t(fk_s)].top2_tok[fk_j], par, int8_t(fk_j + 1), best_gain, c_fork, true});
+            st_fk.fork_added[fk_j] = true;
         }
     }
 

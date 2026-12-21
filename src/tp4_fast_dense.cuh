@@ -9,10 +9,13 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
+#include <string>
 #include <tuple>
 #include <vector>
+#include <unistd.h>
 
 namespace tp4 {
 using Result = cublasLtMatmulHeuristicResult_t;
@@ -58,12 +61,13 @@ inline int attr(cublasLtMatmulDesc_t d,cublasLtMatmulDescAttributes_t id){
     check(cublasLtMatmulDescGetAttribute(d,id,&v,sizeof v,&n));
     return v;
 }
-struct Key {
+    struct Key {
     int m,n,k,at,bt,ct,ta,tb,epilogue;
     // Distinguish scalar FP8, MXFP8 and grouped WO layouts on identical shapes.
     int sa,sb;
     int64_t lda,ldb,ldc;
     int inv;
+    Key() = default;
     auto fields() const { return std::tie(m,n,k,at,bt,ct,ta,tb,epilogue,sa,sb,lda,ldb,ldc,inv); }
     bool operator<(const Key& o) const { return fields()<o.fields(); }
     explicit Key(const Call& p) {
@@ -171,6 +175,80 @@ public:
     struct Winner { Result algo; Accuracy validation; int returned,timed; };
     void clear(){ entries.clear(); }
     size_t size() const {return entries.size();}
+    static uint64_t fnv1a64(const void* data, size_t n) {
+        uint64_t h = 14695981039346656037ull;
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+        return h;
+    }
+    struct DiskHeader {
+        char magic[8];
+        uint64_t sig;
+        uint32_t count;
+        uint32_t entry_bytes;
+        uint64_t checksum;
+    };
+    struct DiskEntry { detail::Key key; Winner win; };
+    bool save_file(const char* path, uint64_t sig) const {
+        if (!path || !*path || entries.empty()) return false;
+        std::vector<DiskEntry> vec;
+        vec.reserve(entries.size());
+        for (const auto& kv : entries) vec.push_back({kv.first, kv.second});
+        DiskHeader hdr{};
+        std::memcpy(hdr.magic, "ALDRLT1", 8);
+        hdr.sig = sig;
+        hdr.count = uint32_t(vec.size());
+        hdr.entry_bytes = uint32_t(sizeof(DiskEntry));
+        hdr.checksum = fnv1a64(vec.data(), vec.size() * sizeof(DiskEntry));
+        std::string tmp = std::string(path) + ".tmp." + std::to_string(unsigned(::getpid()));
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return false;
+        bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+                  std::fwrite(vec.data(), sizeof(DiskEntry), vec.size(), f) == vec.size() &&
+                  std::fflush(f) == 0;
+        if (std::fclose(f) != 0) ok = false;
+        if (!ok) { std::remove(tmp.c_str()); return false; }
+        if (std::rename(tmp.c_str(), path) != 0) { std::remove(tmp.c_str()); return false; }
+        return true;
+    }
+    bool load_file(const char* path, uint64_t sig) {
+        if (!path || !*path) return false;
+        FILE* f = std::fopen(path, "rb");
+        if (!f) return false;
+        DiskHeader hdr{};
+        if (std::fread(&hdr, sizeof(hdr), 1, f) != 1 ||
+            std::memcmp(hdr.magic, "ALDRLT1", 8) != 0 ||
+            hdr.sig != sig || hdr.entry_bytes != uint32_t(sizeof(DiskEntry)) ||
+            hdr.count == 0 || hdr.count > 4096) {
+            std::fclose(f);
+            return false;
+        }
+        std::vector<DiskEntry> vec(hdr.count);
+        const bool rd_ok = std::fread(vec.data(), sizeof(DiskEntry), vec.size(), f) == vec.size();
+        std::fclose(f);
+        if (!rd_ok || fnv1a64(vec.data(), vec.size() * sizeof(DiskEntry)) != hdr.checksum)
+            return false;
+        entries.clear();
+        for (const auto& e : vec) entries.emplace(e.key, e.win);
+        return true;
+    }
+    bool find_exact_checked(cublasLtHandle_t h, const Call& p, bool invariant, Winner& out) {
+        detail::Key key(p);
+        key.inv = invariant ? 1 : 0;
+        auto it = entries.find(key);
+        if (it == entries.end()) return false;
+        const auto& algo = it->second.algo.algo;
+        Result checked{};
+        if (cublasLtMatmulAlgoCheck(h, p.op, p.a, p.b, p.c, p.c, &algo, &checked) != CUBLAS_STATUS_SUCCESS ||
+            checked.state != CUBLAS_STATUS_SUCCESS || checked.workspaceSize > workspace_bytes) {
+            entries.erase(it);
+            return false;
+        }
+        it->second.algo = checked;
+        it->second.algo.algo = algo;
+        out = it->second;
+        return true;
+    }
     static constexpr int bucket(int m) {
         return m<=1536 ? 1024 : m<=3072 ? 2048 : m<=6144 ? 4096 : m<=12288 ? 8192 : 16384;
     }

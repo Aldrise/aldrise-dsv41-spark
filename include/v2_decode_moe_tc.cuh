@@ -53,6 +53,7 @@ struct HybridPlan {
     // cold.groups[]/order[]/tile_count contain ONLY cold experts (each <= 7
     // rows so the scalar path never splits one expert into multiple tiles).
     Plan cold;
+    int active_m; // Wave 66: live row count (<= m); padded rows active_m..m-1 skipped
     int hot_count;
     int hot_expert[E];
     int hot_begin[E];
@@ -67,7 +68,8 @@ struct HybridPlan {
 // compaction (replaces the serial thread-0 E=384 loop; identical output).
 __global__ void k_build_hybrid_plan(HybridPlan* __restrict__ hp,
                                    const aldrise_dsv41::v2_decode_plan_detail::Route48* __restrict__ routes,
-                                   int m, int t_tc) {
+                                   int m, int t_tc,
+                                   const int* __restrict__ d_active_rows = nullptr) {
     const int tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
     __shared__ int counts[E];
@@ -77,7 +79,10 @@ __global__ void k_build_hybrid_plan(HybridPlan* __restrict__ hp,
     if (tid < E) counts[tid] = 0;
     if (tid == 0) { s_hot = 0; s_cold = 0; }
     __syncthreads();
-    const int pairs = m * TopK;
+    // Wave 66: In-Graph Verify-Truncation MoE Masking (skip unused rows act_m..m-1
+    // so they add 0 unique routed experts and 0 hot-tile rows; bit-exact on 0..act_m-1).
+    const int act_m = d_active_rows ? max(1, min(m, *d_active_rows)) : m;
+    const int pairs = act_m * TopK;
     for (int p = tid; p < pairs; p += blockDim.x) {
         const int t = p / TopK, j = p - t * TopK;
         const int e = routes[t].ids[j];
@@ -134,6 +139,7 @@ __global__ void k_build_hybrid_plan(HybridPlan* __restrict__ hp,
     }
     __syncthreads();
     if (tid == 0) {
+        hp->active_m = act_m;
         hp->hot_count = s_hot;
         hp->cold.tile_count = s_cold;
         hp->cold.active = s_cold;
@@ -154,10 +160,11 @@ __global__ void k_build_hybrid_plan(HybridPlan* __restrict__ hp,
 
 inline cudaError_t launch_build_hybrid_plan(HybridPlan* plan,
                                             const aldrise_dsv41::v2_decode_plan_detail::Route48* routes,
-                                            int m, int t_tc, cudaStream_t s) {
+                                            int m, int t_tc, cudaStream_t s,
+                                            const int* d_active_rows = nullptr) {
     if (!plan || !routes || m < 1 || m > MaxM || t_tc < 2 || t_tc > 8)
         return cudaErrorInvalidValue;
-    k_build_hybrid_plan<<<1, 512, 0, s>>>(plan, routes, m, t_tc);
+    k_build_hybrid_plan<<<1, 512, 0, s>>>(plan, routes, m, t_tc, d_active_rows);
     return cudaGetLastError();
 }
 
@@ -620,27 +627,75 @@ template <int M, int Limit = 8>
 __global__ void down_cold_fp32_kernel(Params p, float* __restrict__ cold_out) {
     const int col = blockIdx.x * 16;
     const int h = col + channel<8>(threadIdx.x);
-    float sum[M] = {};
+    constexpr bool UseSmemAcc = (M >= 16);
+    __shared__ __align__(16) float s_sum[UseSmemAcc ? M : 1][16];
+    float sum[UseSmemAcc ? 1 : M] = {};
+    if constexpr (UseSmemAcc) {
+        if (threadIdx.x < 16) {
+            #pragma unroll 4
+            for (int tt = 0; tt < M; ++tt) s_sum[tt][threadIdx.x] = 0.f;
+        }
+        __syncwarp();
+    }
+    auto step_smem = [&](auto T_tag, Group a, Group b) {
+        constexpr int T = decltype(T_tag)::value;
+        Group cur = (threadIdx.x < 16 ? a : b);
+        float g[T];
+        project<T, false>(p, cur.expert, col, cur.begin, g, cur.count);
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = __shfl_down_sync(~0u, g[t], 16);
+            if (threadIdx.x < 16) {
+                if (t < a.count) {
+                    int tok = p.plan->token[a.begin + t];
+                    s_sum[tok][threadIdx.x] = __fadd_rn(s_sum[tok][threadIdx.x], g[t]);
+                }
+                if (t < b.count) {
+                    int tok = p.plan->token[b.begin + t];
+                    s_sum[tok][threadIdx.x] = __fadd_rn(s_sum[tok][threadIdx.x], v);
+                }
+            }
+        }
+    };
     for (int id = 0; id < p.plan->tiles(); id += 2) {
         Group a = p.plan->groups[id];
         Group b = (id + 1 < p.plan->tiles())
                       ? p.plan->groups[id + 1]
                       : Group{a.expert, a.begin, 0, 0};
-        switch (max(a.count, b.count)) {
-        case 8: if constexpr (Limit >= 8) stage2<8, M>(p, col, a, b, sum); break;
-        case 7: if constexpr (Limit >= 7) stage2<7, M>(p, col, a, b, sum); break;
-        case 6: if constexpr (Limit >= 6) stage2<6, M>(p, col, a, b, sum); break;
-        case 5: if constexpr (Limit >= 5) stage2<5, M>(p, col, a, b, sum); break;
-        case 4: if constexpr (Limit >= 4) stage2<4, M>(p, col, a, b, sum); break;
-        case 3: stage2<3, M>(p, col, a, b, sum); break;
-        case 2: stage2<2, M>(p, col, a, b, sum); break;
-        case 1: stage2<1, M>(p, col, a, b, sum); break;
-        default: break;
+        if constexpr (UseSmemAcc) {
+            switch (max(a.count, b.count)) {
+            case 8: if constexpr (Limit >= 8) step_smem(std::integral_constant<int, 8>{}, a, b); break;
+            case 7: if constexpr (Limit >= 7) step_smem(std::integral_constant<int, 7>{}, a, b); break;
+            case 6: if constexpr (Limit >= 6) step_smem(std::integral_constant<int, 6>{}, a, b); break;
+            case 5: if constexpr (Limit >= 5) step_smem(std::integral_constant<int, 5>{}, a, b); break;
+            case 4: if constexpr (Limit >= 4) step_smem(std::integral_constant<int, 4>{}, a, b); break;
+            case 3: step_smem(std::integral_constant<int, 3>{}, a, b); break;
+            case 2: step_smem(std::integral_constant<int, 2>{}, a, b); break;
+            case 1: step_smem(std::integral_constant<int, 1>{}, a, b); break;
+            default: break;
+            }
+        } else {
+            switch (max(a.count, b.count)) {
+            case 8: if constexpr (Limit >= 8) stage2<8, M>(p, col, a, b, sum); break;
+            case 7: if constexpr (Limit >= 7) stage2<7, M>(p, col, a, b, sum); break;
+            case 6: if constexpr (Limit >= 6) stage2<6, M>(p, col, a, b, sum); break;
+            case 5: if constexpr (Limit >= 5) stage2<5, M>(p, col, a, b, sum); break;
+            case 4: if constexpr (Limit >= 4) stage2<4, M>(p, col, a, b, sum); break;
+            case 3: stage2<3, M>(p, col, a, b, sum); break;
+            case 2: stage2<2, M>(p, col, a, b, sum); break;
+            case 1: stage2<1, M>(p, col, a, b, sum); break;
+            default: break;
+            }
         }
     }
     if (threadIdx.x >= 16) return;
-    for (int tt = 0; tt < M; ++tt)
-        if (tt < p.m) cold_out[(size_t)tt * H + h] = sum[tt];
+    const int act_m = reinterpret_cast<const HybridPlan*>(p.plan)->active_m;
+    if constexpr (UseSmemAcc) {
+        for (int tt = 0; tt < act_m; ++tt) cold_out[(size_t)tt * H + h] = s_sum[tt][threadIdx.x];
+    } else {
+        for (int tt = 0; tt < M; ++tt)
+            if (tt < act_m) cold_out[(size_t)tt * H + h] = sum[tt];
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -836,7 +891,8 @@ __global__ __launch_bounds__(256, 2) void down_tc_kernel(TcParams p) {
 // Epilogue: cold FP32 + hot per-pair FP32 (fixed route order) + shared -> BF16
 // ----------------------------------------------------------------------------
 __global__ void hybrid_epilogue_kernel(TcParams p) {
-    const size_t total = (size_t)p.m * H;
+    const int act_m = p.plan->active_m;
+    const size_t total = (size_t)act_m * H;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (size_t)gridDim.x * blockDim.x) {
         const int tok = (int)(i / H);
@@ -1208,8 +1264,9 @@ __global__ void down_cold_w52_fp32_kernel(Params p, float* __restrict__ cold_out
     const int lane = threadIdx.x & 31, l = lane & 15;
     const int col = blockIdx.x * 16, h = col + channel<8>(l);
     const int ntiles = p.plan->tiles();
+    const int act_m = reinterpret_cast<const HybridPlan*>(p.plan)->active_m;
     extern __shared__ float s_sum[];
-    if (lane < 16) for (int m = 0; m < p.m; ++m) s_sum[m * 16 + l] = 0.f;
+    if (lane < 16) for (int m = 0; m < act_m; ++m) s_sum[m * 16 + l] = 0.f;
     __syncwarp();
     for (int id = 0; id < ntiles; id += 2) {
         Group a = p.plan->groups[id];
@@ -1241,8 +1298,453 @@ __global__ void down_cold_w52_fp32_kernel(Params p, float* __restrict__ cold_out
         else accum(std::integral_constant<int, 3>{});
     }
     if (lane < 16)
-        for (int m = 0; m < p.m; ++m)
+        for (int m = 0; m < act_m; ++m)
             cold_out[(size_t)m * H + h] = s_sum[m * 16 + l];
+}
+
+
+// ----------------------------------------------------------------------------
+// Wave 66: Option A — 0-ULP Column-Owner Zero-Stage All-Warp Fused Down + Epi
+// (Opt-in via DSV41_W66_TC_MOE_FUSED=1 for M<=48, =2 for M<=64; 0=off).
+// Eliminates hot_out/cold_out DRAM round-trips and hybrid_epilogue_kernel
+// launches while pinning y/ys in GB10's 24 MiB L2 (0 B sA/sYs/sB SMEM).
+// STACK:0, LOCAL:0, literal 0-ULP bit-exact vs down_cold_w52_fp32_kernel +
+// down_tc_w52_kernel + hybrid_epilogue_kernel.
+// ----------------------------------------------------------------------------
+inline int w66_tc_moe_fused_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("DSV41_W66_TC_MOE_FUSED");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    return v;
+}
+
+namespace detail_w66 {
+using namespace detail_tc;
+
+__device__ __forceinline__ void ld_v4_ef_tc(const void* p, u32 (&v)[4]) {
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3])
+                 : "l"(p), "l"(pol));
+}
+
+__device__ __forceinline__ u32 ld_u32_l2keep(const u8* p) {
+    u32 v;
+    asm("{ .reg .b64 pol; createpolicy.fractional.L2::evict_last.b64 pol, 1.0; "
+        "ld.global.nc.L2::cache_hint.u32 %0, [%1], pol; }"
+        : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ u16 ld_u16_l2keep(const u8* p) {
+    u16 v;
+    asm("{ .reg .b64 pol; createpolicy.fractional.L2::evict_last.b64 pol, 1.0; "
+        "ld.global.nc.L2::cache_hint.u16 %0, [%1], pol; }"
+        : "=h"(v) : "l"(p));
+    return v;
+}
+
+template <int BarId, int NumThreads>
+__device__ __forceinline__ void bar_named() {
+    if constexpr (NumThreads == 32) {
+        __syncwarp();
+    } else {
+        asm volatile("bar.sync %0, %1;" :: "n"(BarId), "n"(NumThreads) : "memory");
+    }
+}
+
+__device__ __forceinline__ void unpack_w_e2m1_from_v8(
+    const u32 (&wreg)[8], int src, bool odd_b, int t, u32& bw0, u32& bw1) {
+    const u32 r0 = odd_b ? wreg[4] : wreg[0];
+    const u32 r1 = odd_b ? wreg[5] : wreg[1];
+    const u32 r2 = odd_b ? wreg[6] : wreg[2];
+    const u32 r3 = odd_b ? wreg[7] : wreg[3];
+    const u32 p0 = __shfl_sync(0xffffffffu, r0, src);
+    const u32 p1 = __shfl_sync(0xffffffffu, r1, src);
+    const u32 p2 = __shfl_sync(0xffffffffu, r2, src);
+    const u32 p3 = __shfl_sync(0xffffffffu, r3, src);
+    const u32 wl_w = (t < 2) ? p0 : p1;
+    const u32 wh_w = (t < 2) ? p2 : p3;
+    const u32 wl = (t & 1) ? (wl_w >> 16) : wl_w;
+    const u32 wh = (t & 1) ? (wh_w >> 16) : wh_w;
+    bw0 = expand_e2m1x4(wl);
+    bw1 = expand_e2m1x4(wh);
+}
+
+template <int BN_OUT>
+__device__ __forceinline__ void run_cold_substripe(
+    const TcParams& p, const HybridPlan* hp, int col, int sub16,
+    int act_m, int lane, float* __restrict__ s_cold) {
+    const int l = lane & 15;
+    const int c_nat = sub16 * 16 + channel<8>(l);
+    if (lane < 16) {
+        for (int m = 0; m < act_m; ++m)
+            s_cold[m * BN_OUT + c_nat] = 0.f;
+    }
+    __syncwarp();
+    const int ntiles = hp->cold.tiles();
+    if (ntiles <= 0) return;
+
+    Params cp{};
+    cp.plan = &hp->cold;
+    cp.w2_packed = p.w2_packed;
+    cp.z2 = p.z2;
+    cp.y = p.y;
+    cp.ys = p.ys;
+
+    for (int id = 0; id < ntiles; id += 2) {
+        const Group a = hp->cold.groups[id];
+        const Group b = (id + 1 < ntiles) ? hp->cold.groups[id + 1] : Group{a.expert, a.begin, 0, 0};
+        const Group cur = (lane < 16 ? a : b);
+        const int mc = max(a.count, b.count);
+        auto accum = [&](auto t_tag) {
+            constexpr int T = decltype(t_tag)::value;
+            float g[T];
+            project_w2_cold_w52<T>(cp, cur.expert, col, cur.begin, cur.count, l, g);
+            if (lane < 16) {
+                #pragma unroll
+                for (int tt = 0; tt < T; ++tt)
+                    if (tt < a.count) {
+                        const int tok = hp->cold.token[a.begin + tt];
+                        s_cold[tok * BN_OUT + c_nat] = __fadd_rn(s_cold[tok * BN_OUT + c_nat], g[tt]);
+                    }
+            }
+            #pragma unroll
+            for (int tt = 0; tt < T; ++tt) {
+                const float gv = __shfl_down_sync(~0u, g[tt], 16);
+                if (lane < 16 && tt < b.count) {
+                    const int tok = hp->cold.token[b.begin + tt];
+                    s_cold[tok * BN_OUT + c_nat] = __fadd_rn(s_cold[tok * BN_OUT + c_nat], gv);
+                }
+            }
+        };
+        if (mc == 1) accum(std::integral_constant<int, 1>{});
+        else if (mc == 2) accum(std::integral_constant<int, 2>{});
+        else accum(std::integral_constant<int, 3>{});
+    }
+}
+
+template <int BN_OUT, int ColdBatch, int BarId>
+__device__ __forceinline__ void run_cold_substripe_batched(
+    const TcParams& p, const HybridPlan* hp, int col, int sub16,
+    int act_m, int cw, int lane, float* __restrict__ s_cold,
+    float* __restrict__ s_tmp) {
+    const int l = lane & 15;
+    const int c_nat = sub16 * 16 + channel<8>(l);
+    if (cw == 0 && lane < 16) {
+        for (int m = 0; m < act_m; ++m)
+            s_cold[m * BN_OUT + c_nat] = 0.f;
+    }
+    const int ntiles = hp->cold.tiles();
+    if (ntiles <= 0) return;
+
+    Params cp{};
+    cp.plan = &hp->cold;
+    cp.w2_packed = p.w2_packed;
+    cp.z2 = p.z2;
+    cp.y = p.y;
+    cp.ys = p.ys;
+
+    const int step = 2 * ColdBatch;
+    for (int id = 0; id < ntiles; id += step) {
+        const int my_id = id + 2 * cw;
+        if (my_id < ntiles) {
+            const Group a = hp->cold.groups[my_id];
+            const Group b = (my_id + 1 < ntiles) ? hp->cold.groups[my_id + 1]
+                                                 : Group{a.expert, a.begin, 0, 0};
+            const Group cur = (lane < 16 ? a : b);
+            const int mc = max(a.count, b.count);
+            auto store_tmp = [&](auto t_tag) {
+                constexpr int T = decltype(t_tag)::value;
+                float g[T];
+                project_w2_cold_w52<T>(cp, cur.expert, col, cur.begin, cur.count, l, g);
+                if (lane < 16) {
+                    #pragma unroll
+                    for (int tt = 0; tt < T; ++tt)
+                        if (tt < a.count) s_tmp[(cw * 6 + tt) * 16 + l] = g[tt];
+                }
+                #pragma unroll
+                for (int tt = 0; tt < T; ++tt) {
+                    const float gv = __shfl_down_sync(~0u, g[tt], 16);
+                    if (lane < 16 && tt < b.count)
+                        s_tmp[(cw * 6 + 3 + tt) * 16 + l] = gv;
+                }
+            };
+            if (mc == 1) store_tmp(std::integral_constant<int, 1>{});
+            else if (mc == 2) store_tmp(std::integral_constant<int, 2>{});
+            else store_tmp(std::integral_constant<int, 3>{});
+        }
+        bar_named<BarId, ColdBatch * 32>();
+        if (cw == 0 && lane < 16) {
+            #pragma unroll
+            for (int w = 0; w < ColdBatch; ++w) {
+                const int wid = id + 2 * w;
+                if (wid >= ntiles) break;
+                const Group a = hp->cold.groups[wid];
+                for (int tt = 0; tt < a.count; ++tt) {
+                    const int tok = hp->cold.token[a.begin + tt];
+                    s_cold[tok * BN_OUT + c_nat] =
+                        __fadd_rn(s_cold[tok * BN_OUT + c_nat], s_tmp[(w * 6 + tt) * 16 + l]);
+                }
+                if (wid + 1 < ntiles) {
+                    const Group b = hp->cold.groups[wid + 1];
+                    for (int tt = 0; tt < b.count; ++tt) {
+                        const int tok = hp->cold.token[b.begin + tt];
+                        s_cold[tok * BN_OUT + c_nat] =
+                            __fadd_rn(s_cold[tok * BN_OUT + c_nat], s_tmp[(w * 6 + 3 + tt) * 16 + l]);
+                    }
+                }
+            }
+        }
+        if (id + step < ntiles) bar_named<BarId, ColdBatch * 32>();
+    }
+}
+
+template <int BN_OUT, int NT>
+__device__ __forceinline__ void run_hot_chunk_zs_v8(
+    const TcParams& p, int e, int begin, int m_off, int crows,
+    int n_warp, int c_off, int lane, const u8* z2e, float* __restrict__ s_hot) {
+    constexpr int K_BLOCKS = I / 128;
+    constexpr int STEPS = K_BLOCKS + 1;
+    constexpr size_t TAIL_W_OFF = size_t(E) * (I / 128) * H * 64;
+
+    const int g = lane >> 2, t = lane & 3;
+    Codec<N2> sg0(z2e, n_warp + g);
+    Codec<N2> sg1(z2e, n_warp + 8 + g);
+    sg0.load(0);
+    sg1.load(0);
+
+    const u8* y_r0[NT];
+    const u8* y_r1[NT];
+    const u8* ys_sr[NT];
+    #pragma unroll
+    for (int mt = 0; mt < NT; ++mt) {
+        const int r0 = mt * 16 + g, r1 = r0 + 8;
+        const int sr = mt * 16 + g + ((t & 1) ? 8 : 0);
+        y_r0[mt] = p.y + (size_t)(begin + m_off + ((r0 < crows) ? r0 : 0)) * I;
+        y_r1[mt] = p.y + (size_t)(begin + m_off + ((r1 < crows) ? r1 : 0)) * I;
+        ys_sr[mt] = p.ys + (size_t)(begin + m_off + ((sr < crows) ? sr : 0)) * N2;
+    }
+
+    u32 w0[8], w1[8];
+    auto issue_w = [&](int kb, u32 (&dst)[8]) {
+        if (kb < K_BLOCKS) {
+            ld_v8_ef_tc(p.w2_packed + ((size_t(e) * K_BLOCKS + kb) * H + n_warp) * 64 + lane * 32, dst);
+        } else {
+            u32 tmp[4];
+            ld_v4_ef_tc(p.w2_packed + TAIL_W_OFF + ((size_t)e * H + n_warp) * 32 + lane * 16, tmp);
+            dst[0] = tmp[0]; dst[1] = tmp[1]; dst[2] = tmp[2]; dst[3] = tmp[3];
+        }
+    };
+
+    float acc[NT][2][4] = {};
+    issue_w(0, w0);
+
+    auto do_step = [&](auto kb_tag, const u32 (&wcur)[8], u32 (&wnxt)[8]) {
+        constexpr int kb = decltype(kb_tag)::value;
+        if constexpr (kb + 1 < STEPS) issue_w(kb + 1, wnxt);
+        u32 sb0, sb1, sa_w[NT];
+        if constexpr (kb < K_BLOCKS) {
+            constexpr int k0 = kb * 4;
+            sb0 = (u32)sg0.get(k0) | ((u32)sg0.get(k0 + 1) << 8) |
+                  ((u32)sg0.get(k0 + 2) << 16) | ((u32)sg0.get(k0 + 3) << 24);
+            sb1 = (u32)sg1.get(k0) | ((u32)sg1.get(k0 + 1) << 8) |
+                  ((u32)sg1.get(k0 + 2) << 16) | ((u32)sg1.get(k0 + 3) << 24);
+            #pragma unroll
+            for (int mt = 0; mt < NT; ++mt)
+                sa_w[mt] = (u32)ld_u16_l2keep(ys_sr[mt] + k0) |
+                           ((u32)ld_u16_l2keep(ys_sr[mt] + k0 + 2) << 16);
+        } else {
+            sb0 = (u32)sg0.get(16) | ((u32)sg0.get(17) << 8);
+            sb1 = (u32)sg1.get(16) | ((u32)sg1.get(17) << 8);
+            #pragma unroll
+            for (int mt = 0; mt < NT; ++mt)
+                sa_w[mt] = (u32)ld_u16_l2keep(ys_sr[mt] + 16);
+        }
+        constexpr int NB = (kb < K_BLOCKS) ? 4 : 2;
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const int src0 = (kb < K_BLOCKS) ? ((g << 1) | (b >> 1)) : ((g << 1) | b);
+            const int src1 = (kb < K_BLOCKS) ? (((8 + g) << 1) | (b >> 1)) : (((8 + g) << 1) | b);
+            const bool odd_b = (kb < K_BLOCKS) ? ((b & 1) != 0) : false;
+            u32 bw0_n0, bw1_n0, bw0_n1, bw1_n1;
+            unpack_w_e2m1_from_v8(wcur, src0, odd_b, t, bw0_n0, bw1_n0);
+            unpack_w_e2m1_from_v8(wcur, src1, odd_b, t, bw0_n1, bw1_n1);
+            const int k_off = kb * 128 + b * 32 + 4 * t;
+            #pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+                const u32 a0 = ld_u32_l2keep(y_r0[mt] + k_off);
+                const u32 a1 = ld_u32_l2keep(y_r1[mt] + k_off);
+                const u32 a2 = ld_u32_l2keep(y_r0[mt] + k_off + 16);
+                const u32 a3 = ld_u32_l2keep(y_r1[mt] + k_off + 16);
+                mma_bs(acc[mt][0][0], acc[mt][0][1], acc[mt][0][2], acc[mt][0][3],
+                       a0, a1, a2, a3, bw0_n0, bw1_n0, sa_w[mt], sb0, b);
+                mma_bs(acc[mt][1][0], acc[mt][1][1], acc[mt][1][2], acc[mt][1][3],
+                       a0, a1, a2, a3, bw0_n1, bw1_n1, sa_w[mt], sb1, b);
+            }
+        }
+    };
+    do_step(std::integral_constant<int, 0>{}, w0, w1);
+    do_step(std::integral_constant<int, 1>{}, w1, w0);
+    do_step(std::integral_constant<int, 2>{}, w0, w1);
+    do_step(std::integral_constant<int, 3>{}, w1, w0);
+    do_step(std::integral_constant<int, 4>{}, w0, w1);
+
+    const int c0 = c_off + 2 * t;
+    #pragma unroll
+    for (int mt = 0; mt < NT; ++mt)
+        #pragma unroll
+        for (int h2 = 0; h2 < 2; ++h2) {
+            const int lrow = mt * 16 + g + 8 * h2;
+            if (lrow < crows) {
+                const int pair = begin + m_off + lrow;
+                *reinterpret_cast<float2*>(&s_hot[pair * BN_OUT + c0]) =
+                    make_float2(acc[mt][0][2 * h2], acc[mt][0][2 * h2 + 1]);
+                *reinterpret_cast<float2*>(&s_hot[pair * BN_OUT + c0 + 8]) =
+                    make_float2(acc[mt][1][2 * h2], acc[mt][1][2 * h2 + 1]);
+            }
+        }
+}
+
+template <int BN_OUT, int NumThreads>
+__device__ __forceinline__ void run_fused_epilogue(
+    const TcParams& p, const HybridPlan* hp, int n0, int act_m,
+    int tid, const float* __restrict__ s_cold, const float* __restrict__ s_hot) {
+    constexpr int VEC4_PER_ROW = BN_OUT / 4;
+    const int total_vecs = act_m * VEC4_PER_ROW;
+    const bool has_shared = (p.shared != nullptr);
+    for (int idx = tid; idx < total_vecs; idx += NumThreads) {
+        const int tok = idx / VEC4_PER_ROW;
+        const int c = (idx - tok * VEC4_PER_ROW) * 4;
+        float4 v = *reinterpret_cast<const float4*>(&s_cold[tok * BN_OUT + c]);
+        const int* ts = hp->tok_slot + tok * TopK;
+        #pragma unroll
+        for (int j = 0; j < TopK; ++j) {
+            const int slot = ts[j];
+            if (hp->slot_hot[slot]) {
+                const float4 h4 = *reinterpret_cast<const float4*>(&s_hot[slot * BN_OUT + c]);
+                v.x = __fadd_rn(v.x, h4.x);
+                v.y = __fadd_rn(v.y, h4.y);
+                v.z = __fadd_rn(v.z, h4.z);
+                v.w = __fadd_rn(v.w, h4.w);
+            }
+        }
+        const size_t out_off = (size_t)tok * H + n0 + c;
+        if (has_shared) {
+            const float4 sh4 = *reinterpret_cast<const float4*>(p.shared + out_off);
+            v.x = __fadd_rn(v.x, sh4.x);
+            v.y = __fadd_rn(v.y, sh4.y);
+            v.z = __fadd_rn(v.z, sh4.z);
+            v.w = __fadd_rn(v.w, sh4.w);
+        }
+        const __nv_bfloat162 b01 = __float22bfloat162_rn(make_float2(v.x, v.y));
+        const __nv_bfloat162 b23 = __float22bfloat162_rn(make_float2(v.z, v.w));
+        uint2 packed;
+        packed.x = *reinterpret_cast<const u32*>(&b01);
+        packed.y = *reinterpret_cast<const u32*>(&b23);
+        *reinterpret_cast<uint2*>(p.out + out_off) = packed;
+    }
+}
+
+inline size_t fused_zs_smem_bytes(int m, int bn_out, int w_per_sub) {
+    const int n_sub = bn_out / 16;
+    size_t off = (size_t)m * (1 + TopK) * bn_out * sizeof(float);
+    if (w_per_sub > 1) {
+        off = (off + 127u) & ~size_t(127u);
+        off += (size_t)n_sub * w_per_sub * 6 * 16 * sizeof(float);
+    }
+    return (off + 127u) & ~size_t(127u);
+}
+
+} // namespace detail_w66
+
+template <int BN_OUT, int WPerSub, bool UseBM32>
+__global__ void down_fused_w66_zs_kernel(TcParams p) {
+    using namespace detail_w66;
+    static_assert(BN_OUT == 32 || BN_OUT == 16, "BN_OUT");
+    static_assert(WPerSub >= 1 && WPerSub <= 8, "WPerSub");
+    constexpr int N_SUB = BN_OUT / 16;
+    constexpr int TOTAL_THREADS = N_SUB * WPerSub * 32;
+
+    extern __shared__ __align__(128) u8 smem_raw[];
+    float* s_cold = reinterpret_cast<float*>(smem_raw);
+    float* s_hot = s_cold + p.m * BN_OUT;
+    float* s_tmp = nullptr;
+    if constexpr (WPerSub > 1) {
+        size_t off = (size_t)p.m * (1 + TopK) * BN_OUT * sizeof(float);
+        off = (off + 127u) & ~size_t(127u);
+        s_tmp = reinterpret_cast<float*>(smem_raw + off);
+    }
+
+    const HybridPlan* hp = p.plan;
+    const int n0 = blockIdx.x * BN_OUT;
+    const int act_m = hp->active_m;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int sub16 = (N_SUB == 1) ? 0 : (warp / WPerSub);
+    const int cw = (N_SUB == 1) ? warp : (warp - sub16 * WPerSub);
+    const int c_off = sub16 * 16;
+    const int n_warp = n0 + c_off;
+
+    if constexpr (WPerSub == 1) {
+        run_cold_substripe<BN_OUT>(p, hp, n_warp, sub16, act_m, lane, s_cold);
+    } else if constexpr (N_SUB == 1) {
+        run_cold_substripe_batched<BN_OUT, WPerSub, 2>(
+            p, hp, n_warp, 0, act_m, cw, lane, s_cold, s_tmp);
+    } else if (sub16 == 0) {
+        run_cold_substripe_batched<BN_OUT, WPerSub, 2>(
+            p, hp, n_warp, 0, act_m, cw, lane, s_cold, s_tmp);
+    } else {
+        run_cold_substripe_batched<BN_OUT, WPerSub, 3>(
+            p, hp, n_warp, 1, act_m, cw, lane, s_cold, s_tmp + WPerSub * 6 * 16);
+    }
+
+    const int hot_count = hp->hot_count;
+    for (int hi = cw; hi < hot_count; hi += WPerSub) {
+        const int e = hp->hot_expert[hi], begin = hp->hot_begin[hi];
+        const int cnt = hp->hot_count_rows[hi];
+        const u8* z2e = p.z2.data + (size_t)e * p.z2.stride;
+        for (int m_off = 0; m_off < cnt; ) {
+            const int rem = cnt - m_off;
+            if constexpr (UseBM32) {
+                if (rem > 16) {
+                    run_hot_chunk_zs_v8<BN_OUT, 2>(
+                        p, e, begin, m_off, (rem < 32) ? rem : 32, n_warp, c_off, lane, z2e, s_hot);
+                    m_off += 32;
+                    continue;
+                }
+            }
+            run_hot_chunk_zs_v8<BN_OUT, 1>(
+                p, e, begin, m_off, (rem < 16) ? rem : 16, n_warp, c_off, lane, z2e, s_hot);
+            m_off += 16;
+        }
+    }
+
+    if constexpr (TOTAL_THREADS > 32) __syncthreads();
+    run_fused_epilogue<BN_OUT, TOTAL_THREADS>(p, hp, n0, act_m, tid, s_cold, s_hot);
+}
+
+template <int BN_OUT, int WPerSub, bool UseBM32>
+inline cudaError_t launch_down_fused_w66_zs_cfg(const TcParams& p, cudaStream_t s) {
+    constexpr int TOTAL_THREADS = (BN_OUT / 16) * WPerSub * 32;
+    const size_t smem = detail_w66::fused_zs_smem_bytes(p.m, BN_OUT, WPerSub);
+    static size_t configured = 49152;
+    if (smem > configured) {
+        cudaError_t ae = cudaFuncSetAttribute(
+            down_fused_w66_zs_kernel<BN_OUT, WPerSub, UseBM32>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        if (ae != cudaSuccess) return ae;
+        configured = smem;
+    }
+    down_fused_w66_zs_kernel<BN_OUT, WPerSub, UseBM32><<<H / BN_OUT, TOTAL_THREADS, smem, s>>>(p);
+    return cudaGetLastError();
+}
+
+inline cudaError_t launch_down_fused_w66_zs(const TcParams& p, cudaStream_t s) {
+    if (p.m <= 24) return launch_down_fused_w66_zs_cfg<32, 1, true>(p, s);
+    if (p.m <= 48) return launch_down_fused_w66_zs_cfg<32, 4, true>(p, s);
+    return launch_down_fused_w66_zs_cfg<32, 8, false>(p, s);
 }
 
 // ----------------------------------------------------------------------------
@@ -1387,6 +1889,12 @@ inline cudaError_t launch_v2_decode_moe_tc_down(const TcParams& p, int bm,
                                                 cudaStream_t s, bool cold3 = false) {
     bm = tc_tile_size(bm, p.m);
     if (p.m < 1 || p.m > 64 || (bm != 8 && bm != 16 && bm != 32)) return cudaErrorInvalidValue;
+    const int w66_mode = w66_tc_moe_fused_mode();
+    if (w66_mode > 0 && w52_moe_fast() && cold3 && p.m >= 16 &&
+        p.m <= (w66_mode >= 2 ? 64 : 48) &&
+        !(uintptr_t(p.out) & 7u) && (!p.shared || !(uintptr_t(p.shared) & 15u))) {
+        return launch_down_fused_w66_zs(p, s);
+    }
     if (!p.cold_out || !p.hot_out) return cudaErrorInvalidValue;
     Params cp = make_cold_params(p, false);
     cudaError_t e;

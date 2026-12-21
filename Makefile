@@ -41,6 +41,9 @@ HEADERS := \
 	include/mxfp4_draft_gemv.cuh \
 	include/v2_tma_moe_fp4.cuh \
 	include/v2_dec_fp4.cuh \
+	include/v2_fp8x.cuh \
+	include/v2_fp8h.cuh \
+	include/v2_router_bf16x.cuh \
 	include/v2_decode_moe.cuh \
 	include/w22_decode_opt.cuh \
 	include/w22_router_opt.cuh \
@@ -56,6 +59,8 @@ HEADERS := \
 	include/v2_packed_cache_flags.h \
 	include/v2_fp4_kv_decode.cuh \
 	include/v2_sparse_attn_mma.cuh \
+	include/v2_topk_par_radix.cuh \
+	include/v2_sparse_attn_union.cuh \
 	include/v2_l2_lmhead.cuh \
 	include/v2_decode_moe_tc.cuh \
 	include/v2_slot_sam.h \

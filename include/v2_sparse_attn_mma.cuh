@@ -274,12 +274,45 @@ void k_sparse_attn_mma(const BF* q, const BF* ring, const BF* cat,
             uint4* dst = reinterpret_cast<uint4*>(sKV + (size_t)kl * SKV_STRIDE + off);
             if (ptr) {
                 const uint4* src = reinterpret_cast<const uint4*>(ptr + off);
+#if __CUDA_ARCH__ >= 1000 && __CUDACC_VER_MAJOR__ >= 13
+                uint4 v0, v1, v2, v3;
+                if (jg >= wcount) {
+                    asm volatile("ld.global.nc.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                        : "=r"(v0.x),"=r"(v0.y),"=r"(v0.z),"=r"(v0.w),
+                          "=r"(v1.x),"=r"(v1.y),"=r"(v1.z),"=r"(v1.w) : "l"(src));
+                    asm volatile("ld.global.nc.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                        : "=r"(v2.x),"=r"(v2.y),"=r"(v2.z),"=r"(v2.w),
+                          "=r"(v3.x),"=r"(v3.y),"=r"(v3.z),"=r"(v3.w) : "l"(src + 2));
+                } else {
+                    asm volatile("ld.global.nc.L2::evict_last.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                        : "=r"(v0.x),"=r"(v0.y),"=r"(v0.z),"=r"(v0.w),
+                          "=r"(v1.x),"=r"(v1.y),"=r"(v1.z),"=r"(v1.w) : "l"(src));
+                    asm volatile("ld.global.nc.L2::evict_last.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                        : "=r"(v2.x),"=r"(v2.y),"=r"(v2.z),"=r"(v2.w),
+                          "=r"(v3.x),"=r"(v3.y),"=r"(v3.z),"=r"(v3.w) : "l"(src + 2));
+                }
+                dst[0] = v0; dst[1] = v1; dst[2] = v2; dst[3] = v3;
+#else
                 dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+#endif
             } else {
                 dst[0] = dst[1] = dst[2] = dst[3] = make_uint4(0, 0, 0, 0);
             }
         }
         __syncthreads();
+
+        // Wave 65-B: k+1 chunk lookahead L2 prefetch during QK^T + Softmax + Double-PV MMA.
+        if (c + int(gridDim.y) < nchunks) {
+            const int jg_next = (c + int(gridDim.y)) * 64 + (tid >> 2);
+            if (jg_next < 640) {
+                const BF* pn = s_kptr[jg_next];
+                if (pn) {
+                    const uint8_t* bp = reinterpret_cast<const uint8_t*>(pn) + (tid & 3) * 256;
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(bp));
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(bp + 128));
+                }
+            }
+        }
 
         // QK^T: warp owns keys [cbase + warp*8, +8) (8 keys = one n-tile).
         float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
@@ -559,7 +592,7 @@ void k_sparse_attn_mma_merge(const float* pm, const float* pl, const float* pacc
                              const float* sink, BF* out, uint8_t* out_fp8,
                              uint8_t* out_scale, const float* freq, int M, int heads,
                              int start_pos, const DeviceStepState* step, int split,
-                             const MmaSparseTable mst) {
+                             const __grid_constant__ MmaSparseTable mst) {
     const int row_g = blockIdx.x / heads;
     const int head = blockIdx.x - row_g * heads;
     int row = row_g;
@@ -597,25 +630,38 @@ void k_sparse_attn_mma_merge(const float* pm, const float* pl, const float* pacc
     const int tid = threadIdx.x;
     const int d0 = tid * 4;
     const size_t base = ((size_t)row * heads + head) * split;
-    float ms_[16], ls_[16];
-    float mmax = -1e30f;
-    for (int s = 0; s < split; ++s) {
-        ms_[s] = pm_v[base + s];
-        ls_[s] = pl_v[base + s];
-        mmax = fmaxf(mmax, ms_[s]);
+    // Hoist per-(row, head) split metadata into SMEM: eliminates 128B local stack
+    // and 127x redundant global loads + expf calls (bit-exact summation order).
+    __shared__ float s_ms[16], s_ls[16], s_w[16], s_inv;
+    if (tid < split) {
+        s_ms[tid] = pm_v[base + tid];
+        s_ls[tid] = pl_v[base + tid];
     }
-    const float sk = sink[head];
-    mmax = fmaxf(mmax, sk);
-    float lsum = expf(sk - mmax);
+    __syncthreads();
+    if (tid == 0) {
+        float mmax = -1e30f;
+        for (int s = 0; s < split; ++s) mmax = fmaxf(mmax, s_ms[s]);
+        const float sk = sink[head];
+        mmax = fmaxf(mmax, sk);
+        float lsum = expf(sk - mmax);
+        for (int s = 0; s < split; ++s) {
+            const float w = expf(s_ms[s] - mmax);
+            s_w[s] = w;
+            lsum += s_ls[s] * w;
+        }
+        s_inv = 1.f / lsum;
+    }
+    __syncthreads();
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (int s = 0; s < split; ++s) {
-        const float w = expf(ms_[s] - mmax);
-        lsum += ls_[s] * w;
-        const float* pa = pacc_v + (base + s) * HEAD_DIM + d0;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) acc[e] += pa[e] * w;
+        const float w = s_w[s];
+        const float4 p4 = *reinterpret_cast<const float4*>(pacc_v + (base + s) * HEAD_DIM + d0);
+        acc[0] += p4.x * w;
+        acc[1] += p4.y * w;
+        acc[2] += p4.z * w;
+        acc[3] += p4.w * w;
     }
-    const float inv = 1.f / lsum;
+    const float inv = s_inv;
     if constexpr (!FUSE) {
         const size_t rh = (size_t)row * heads + head;
         __nv_bfloat162 v0 = __floats2bfloat162_rn(acc[0] * inv, acc[1] * inv);

@@ -1184,10 +1184,107 @@ void mhc_mixes_fused_sink_w57_kernel(const __nv_bfloat16* __restrict__ h,
     }
 }
 
+// Wave 66: M-tiled SK=8 mHC projection for M=5..64 (0-ULP vs w57<8,8,320>).
+// Keeps SK*M <= 512 <= mhc_rows for ALL M<=64, caches fn (1.97 MiB) in 24 MiB L2
+// across blockIdx.y row tiles, and pairs with parallel mhc_sinkhorn_fast_w51_kernel<true>
+// (0.295 ms flat vs serial single-CTA is_last Sinkhorn which adds +0.44 ms per +8 rows).
+template<int RM, int SK, int JPC, int NT>
+__global__ __launch_bounds__(NT)
+void mhc_mixes_mtiled_w66_kernel(const __nv_bfloat16* __restrict__ h,
+                                 const float* __restrict__ fn,
+                                 float* __restrict__ rms,
+                                 float* __restrict__ mixes,
+                                 int M) {
+    constexpr int KCHUNK = kStream / SK;
+    constexpr int NW = NT / 32;
+    static_assert(KCHUNK == NT * 8, "1-shot v8.u32 streaming tile");
+    static_assert((kMix % JPC) == 0, "kMix divisible by JPC");
+    const int j0 = blockIdx.x * JPC;
+    const int m0 = blockIdx.y * RM;
+    const int sk = blockIdx.z;
+    const int gk = sk * KCHUNK + threadIdx.x * 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m_cnt = min(RM, M - m0);
+    if (m_cnt <= 0) return;
+
+    float hf[RM][8];
+    float sq[RM];
+    #pragma unroll
+    for (int r = 0; r < RM; ++r) {
+        sq[r] = 0.f;
+        const int gm = m0 + r;
+        const uint4 hv = (r < m_cnt)
+            ? __ldg(reinterpret_cast<const uint4*>(h + (size_t)gm * kStream + gk))
+            : make_uint4(0u, 0u, 0u, 0u);
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&hv);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float2 f = __bfloat1622float2(p[u]);
+            hf[r][2 * u + 0] = f.x;
+            hf[r][2 * u + 1] = f.y;
+            if (j0 == 0) {
+                sq[r] = fmaf(f.x, f.x, sq[r]);
+                sq[r] = fmaf(f.y, f.y, sq[r]);
+            }
+        }
+    }
+    __shared__ float s_rms[RM][NW];
+    if (j0 == 0) {
+        #pragma unroll
+        for (int r = 0; r < RM; ++r) {
+            float v = sq[r];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) s_rms[r][warp] = v;
+        }
+    }
+    __shared__ float s_mix[JPC][RM][NW];
+    #pragma unroll 1
+    for (int j = 0; j < JPC; ++j) {
+        const float* wp = fn + (size_t)(j0 + j) * kStream + gk;
+        const float4 w0 = __ldg(reinterpret_cast<const float4*>(wp));
+        const float4 w1 = __ldg(reinterpret_cast<const float4*>(wp + 4));
+        const float wf[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        float acc[RM];
+        #pragma unroll
+        for (int r = 0; r < RM; ++r) acc[r] = 0.f;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            #pragma unroll
+            for (int r = 0; r < RM; ++r)
+                acc[r] = fmaf(hf[r][u], wf[u], acc[r]);
+        }
+        #pragma unroll
+        for (int r = 0; r < RM; ++r) {
+            float v = acc[r];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) s_mix[j][r][warp] = v;
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < JPC * m_cnt; idx += NT) {
+        const int j = idx / m_cnt, r = idx % m_cnt;
+        float sum = 0.f;
+        #pragma unroll
+        for (int wp = 0; wp < NW; ++wp) sum = __fadd_rn(sum, s_mix[j][r][wp]);
+        mixes[((size_t)sk * M + (m0 + r)) * kMix + (j0 + j)] = sum;
+    }
+    if (j0 == 0 && tid < m_cnt) {
+        float sum = 0.f;
+        #pragma unroll
+        for (int wp = 0; wp < NW; ++wp) sum = __fadd_rn(sum, s_rms[tid][wp]);
+        rms[(size_t)sk * M + (m0 + tid)] = sum;
+    }
+}
+
 inline void launch_mhc_compute_coeffs(const __nv_bfloat16* h_stream, const float* hc_fn, const float* hc_scale,
                                       const float* hc_base, float* d_rms_scratch, float* d_mix_scratch,
                                       cublasHandle_t cublas_or_null, float* out_next_pre, float* out_post,
-                                      float* out_comb, int M, cudaStream_t s, int* d_sink_ctr = nullptr) {
+                                      float* out_comb, int M, cudaStream_t s, int* d_sink_ctr = nullptr,
+                                      bool allow_mtiled_wide = false) {
     (void)cublas_or_null;
     if (M <= 0) return;
     if (d_sink_ctr && M <= 4 && w55_mhc_b1()) {
@@ -1196,10 +1293,26 @@ inline void launch_mhc_compute_coeffs(const __nv_bfloat16* h_stream, const float
             hc_scale, hc_base, out_next_pre, out_post, out_comb, d_sink_ctr, M);
         return;
     }
-    if (d_sink_ctr && M >= 5 && M <= 8 && w57_mhc_m8()) {
-        mhc_mixes_fused_sink_w57_kernel<8, 8, 320><<<dim3(24, 1, 8), 320, 0, s>>>(
-            h_stream, hc_fn, d_rms_scratch, d_mix_scratch,
-            hc_scale, hc_base, out_next_pre, out_post, out_comb, d_sink_ctr, M);
+    if (((M >= 5 && M <= 8 && w57_mhc_m8()) || (allow_mtiled_wide && M >= 25 && M <= 64 && w51_mhc_fast()))) {
+        const int my = (M + 7) / 8;
+        if (M <= 16) {
+            mhc_mixes_mtiled_w66_kernel<8, 8, 4, 320><<<dim3(6, my, 8), 320, 0, s>>>(
+                h_stream, hc_fn, d_rms_scratch, d_mix_scratch, M);
+        } else if (M <= 24) {
+            mhc_mixes_mtiled_w66_kernel<8, 8, 6, 320><<<dim3(4, my, 8), 320, 0, s>>>(
+                h_stream, hc_fn, d_rms_scratch, d_mix_scratch, M);
+        } else if (M <= 32) {
+            mhc_mixes_mtiled_w66_kernel<8, 8, 8, 320><<<dim3(3, my, 8), 320, 0, s>>>(
+                h_stream, hc_fn, d_rms_scratch, d_mix_scratch, M);
+        } else if (M <= 48) {
+            mhc_mixes_mtiled_w66_kernel<8, 8, 12, 320><<<dim3(2, my, 8), 320, 0, s>>>(
+                h_stream, hc_fn, d_rms_scratch, d_mix_scratch, M);
+        } else {
+            mhc_mixes_mtiled_w66_kernel<8, 8, 8, 320><<<dim3(3, my, 8), 320, 0, s>>>(
+                h_stream, hc_fn, d_rms_scratch, d_mix_scratch, M);
+        }
+        mhc_sinkhorn_fast_w51_kernel<true><<<M, 32, 0, s>>>(
+            d_mix_scratch, d_rms_scratch, hc_scale, hc_base, out_next_pre, out_post, out_comb, M, 8);
         return;
     }
     if (M <= 24 && w51_mhc_fast()) {
@@ -1868,7 +1981,7 @@ inline void launch_mhc_post_and_next_collapse_impl(const __nv_bfloat16* x, const
                                                    int mx_pack_stride) {
     if (M <= 0) return;
     const bool mx_pack = out_mx4 && !out_mxs && mx_pack_stride > 0;
-    if (M <= 8 && !out_mx4 && !out_mxs && w55_mhc_b1()) {
+    if (M <= 64 && !out_mx4 && !out_mxs && w55_mhc_b1()) {
         if (out_fp8 && out_scale)
             mhc_post_and_next_collapse_w55_kernel<1><<<M, 320, 0, s>>>(
                 x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
@@ -2038,8 +2151,9 @@ void mhc_post_and_next_coeffs_kernel(
         : nullptr;
     const __nv_bfloat16* ab = addend ? (addend + (size_t)m * kDim) : nullptr;
 
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    float sq[4] = {0.f, 0.f, 0.f, 0.f};
+    // Wave 65-B: scalarize acc/sq to eliminate 32B local stack under #pragma unroll 1.
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    float sq0 = 0.f, sq1 = 0.f, sq2 = 0.f, sq3 = 0.f;
     const int sub = lane >> 4;
     const int l8 = lane & 15;
     const int clocal = sub * 128 + l8 * 8;
@@ -2174,6 +2288,7 @@ void mhc_post_and_next_coeffs_kernel(
             }
             if (tid < 384) {
                 if (m0 + prl < M) {
+                    float a_cur = (c == 0) ? acc0 : (c == 1) ? acc1 : (c == 2) ? acc2 : acc3;
                     const uint4* sp = reinterpret_cast<const uint4*>(
                         s_out + (size_t)(c * RT + prl) * kOPitch);
                     const float* wrow = wcur + pj * kWPitch;
@@ -2187,12 +2302,17 @@ void mhc_post_and_next_coeffs_kernel(
                         #pragma unroll
                         for (int u = 0; u < 4; ++u) {
                             const float2 hf = __bfloat1622float2(hh[u]);
-                            acc[c] = fmaf(hf.x, a[2 * u], acc[c]);
-                            acc[c] = fmaf(hf.y, a[2 * u + 1], acc[c]);
+                            a_cur = fmaf(hf.x, a[2 * u], a_cur);
+                            a_cur = fmaf(hf.y, a[2 * u + 1], a_cur);
                         }
                     }
+                    if (c == 0) acc0 = a_cur;
+                    else if (c == 1) acc1 = a_cur;
+                    else if (c == 2) acc2 = a_cur;
+                    else acc3 = a_cur;
                 }
             } else if (m0 + rms_rl < M) {
+                float s_cur = (c == 0) ? sq0 : (c == 1) ? sq1 : (c == 2) ? sq2 : sq3;
                 #pragma unroll
                 for (int sub2 = 0; sub2 < 2; ++sub2) {
                     const uint4* sp = reinterpret_cast<const uint4*>(
@@ -2207,9 +2327,13 @@ void mhc_post_and_next_coeffs_kernel(
                             const float2 f = __bfloat1622float2(hh[uu]);
                             l += f.x * f.x + f.y * f.y;
                         }
-                        sq[c] += l;
+                        s_cur += l;
                     }
                 }
+                if (c == 0) sq0 = s_cur;
+                else if (c == 1) sq1 = s_cur;
+                else if (c == 2) sq2 = s_cur;
+                else sq3 = s_cur;
             }
             if (c < 3) {
                 asm volatile("cp.async.wait_group 0;" ::: "memory");
@@ -2223,13 +2347,16 @@ void mhc_post_and_next_coeffs_kernel(
     // (tid>=384: row=rms_rl) for Sinkhorn before the cross-warp barrier.
     if (tid < 384) {
         if (m0 + prl < M) {
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) s_mix[(c * RT + prl) * 24 + pj] = acc[c];
+            s_mix[(0 * RT + prl) * 24 + pj] = acc0;
+            s_mix[(1 * RT + prl) * 24 + pj] = acc1;
+            s_mix[(2 * RT + prl) * 24 + pj] = acc2;
+            s_mix[(3 * RT + prl) * 24 + pj] = acc3;
         }
     } else {
+        const float sqs[4] = {sq0, sq1, sq2, sq3};
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            float r = sq[c];
+            float r = sqs[c];
             #pragma unroll
             for (int o = 4; o > 0; o >>= 1) r += __shfl_xor_sync(0xffffffffu, r, o);
             if (rms_l8 == 0 && m0 + rms_rl < M) s_rms[c * RT + rms_rl] = r;

@@ -5,6 +5,7 @@
 #include "v2_dec_fp4.cuh"
 #include "v2_pf_dense_fp4.cuh"
 #include "w22_router_opt.cuh"
+#include "v2_router_bf16x.cuh"
 
 #include "checkpoint_math.cuh"
 #include <cuda_fp8.h>
@@ -3712,7 +3713,12 @@ cudaError_t Mxfp4MoeWorkspace::route_sp(const __nv_bfloat16* x, const LayerMoeWe
     const bool fast = rows >= 8 && w50_router_fast();
     const bool fast_b1 = rows >= 1 && rows <= 7 && (w51_router_b1() || w50_router_fast());
     if (fast52) {
-        if (rows == 1) {
+        if (moe.router_bf16x && moe.router_bf16x->valid() &&
+            ((rows >= 4 && rows <= 32 && !(rows >= 24 && w52_router_cublas())) ||
+             (rows >= 49 && !w52_router_cublas()))) {
+            cudaError_t ce = v2_router_bf16x::route_logits(x, *moe.router_bf16x, logits, rows, s);
+            if (ce != cudaSuccess) return ce;
+        } else if (rows == 1) {
             router_gemv_v8_exact_w51<1, 1, 5><<<E, 32, 0, s>>>(x, moe.gate_weight, logits, rows, E);
         } else if (rows <= 4) {
             router_gemv_v8_exact_w51<4, 4, 2><<<dim3(E / 4), 128, 0, s>>>(x, moe.gate_weight, logits, rows, E);
@@ -3958,18 +3964,16 @@ cudaError_t Mxfp4MoeWorkspace::forward_tp3(
         moe.shared_w13_mx.cols == HIDDEN_DIM &&
         moe.shared_w2_mx.rows == HIDDEN_DIM &&
         moe.shared_w2_mx.cols == inter_tp;
-    const bool use_dec_fp4_shared = !use_mx_shared && shared_rows > 0 && shared_rows <= 16 &&
+    const bool use_dec_fp4_shared = !use_mx_shared && shared_rows > 0 && shared_rows <= 48 &&
         !checkpoint_prefill && moe.dec_fp4 && moe.dec_fp4->active &&
         moe.dec_fp4->shared_w13.weight && moe.dec_fp4->shared_w13.scale &&
         moe.dec_fp4->shared_w2.weight && moe.dec_fp4->shared_w2.scale &&
         moe.dec_fp4->shared_w13.layout == 1 && moe.dec_fp4->shared_w2.layout == 1;
-    // Wave 20-B: fork the replicated shared expert onto a side stream while the
-    // main stream runs routed MoE (W13 + W2). Same kernels, same buffers; the
-    // main stream only reads out_partial_f32 at the final gather, which waits
-    // on ev_shared_done. Bit-identical to the serial schedule.
+    // Wave 20-B / Wave 66: fork the replicated shared expert onto a side stream while the
+    // main stream runs routed MoE (W13 + W2). Bit-identical to the serial schedule; extended to M<=64.
     const bool overlap_shared = shared_stream && ev_shared_fork && ev_shared_done &&
         !ep && !shared_sp && !tp4_prefill && !checkpoint_prefill && !wide_verify_dispatch &&
-        shared_rows > 0 && shared_rows == M && M <= 16 && !routes;
+        shared_rows > 0 && shared_rows == M && M <= 64 && !routes;
     auto launch_shared = [&](cudaStream_t sh_s) -> cudaError_t {
         if (shared_rows && use_mx_shared) {
             cudaError_t e = mxfp4_draft::gemm_f32_out(x_norm, moe.shared_w13_mx,
@@ -3990,7 +3994,7 @@ cudaError_t Mxfp4MoeWorkspace::forward_tp3(
                 im->d_shared_gate, sh_fp8, sh_sc, shared_rows, inter_tp, checkpoint_prefill!=nullptr);
             e = cudaGetLastError();
             if (e != cudaSuccess) return e;
-            if (use_dec_fp4_shared && M <= 16)
+            if (use_dec_fp4_shared && M <= 48)
                 return v2_dec_fp4::dec_fp4_gemm_prequant_f32_out(moe.dec_fp4->shared_w2, sh_fp8, sh_sc,
                                                                  out_partial_f32, M, 1, sh_s);
             return fp8_ws.gemm_prequant_f32_out(sh_fp8, sh_sc, moe.shared_w2, out_partial_f32, M, sh_s);
@@ -4232,6 +4236,10 @@ cudaError_t Mxfp4MoeWorkspace::forward_tp3(
 
             auto* waves = im->d_waves;
             w2_wave_tiles<<<K, MAX_EXPERTS_CAP, 0, s>>>(waves, im->d_offsets, im->d_tile_list, E);
+            if (overlap_shared) {
+                err = cudaStreamWaitEvent(s, ev_shared_done, 0);
+                if (err != cudaSuccess) return err;
+            }
             const int grid = im->num_sms * (packed ? 3 : 2);
             size_t sm = smem_stage2(64, ITP, packed);
             auto launch = [&](auto width) -> cudaError_t {
