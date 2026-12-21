@@ -675,6 +675,143 @@ static int test_top_p_top_k_tp4_exact() {
     return diffs;
 }
 
+// Test 7: Issue #5 regression — B=1 -> pause -> B>=2 -> B=1 handoff must use
+// s.anchor_emitted (NOT !first_decode_done) so the B>=2 bonus_token is never
+// emitted a second time on returning to B=1 single-stream decode!
+static int test_issue5_b1_b2_b1_anchor_handoff() {
+    batch::SchedulerConfig cfg{};
+    cfg.max_batch = 4;
+    cfg.max_seq_len = 4096;
+    cfg.batch_slot_cap = 4096;
+    cfg.single_stream_fast_path = true;
+    cfg.packed_short_prefill = false;
+    batch::BatchScheduler sched(cfg);
+    batch::RequestQueue q;
+
+    auto mk = [&](uint64_t id, int max_toks) {
+        auto r = std::make_shared<batch::Request>();
+        r->id = id;
+        r->prompt_ids = {10, 20, 30, 40};
+        r->prompt_len = 4;
+        r->cfg.max_tokens = max_toks;
+        r->cfg.eos_token_id = 1;
+        return r;
+    };
+
+    // 1) Admit req1 alone and complete prefill with anchor=100 (emitted immediately).
+    auto r1 = mk(1, 8);
+    q.push(r1);
+    auto d = sched.next_round(&q, 1, 100, 0);
+    if (d.kind != batch::RoundDecision::kAdmitChunk) {
+        fprintf(stderr, "FAIL issue5: expected kAdmitChunk for r1\n");
+        return 1;
+    }
+    const int b1 = d.bank;
+    bool retired = false;
+    std::string reason;
+    sched.on_prefill_chunk_done(b1, 4, 100, 101, retired, reason);
+    if (retired || !sched.slot(b1).anchor_emitted || r1->output_count != 1) {
+        fprintf(stderr, "FAIL issue5: prefill anchor state mismatch\n");
+        return 1;
+    }
+
+    // 2) B=1 round 1: starts with skip_first=s.anchor_emitted (true), simulates
+    //    emitting 101, then pausing with un-emitted resume anchor 102.
+    bool first_decode_done = false;
+    d = sched.next_round(&q, 2, 102, 0);
+    if (d.kind != batch::RoundDecision::kSingleStreamDecode || d.bank != b1) {
+        fprintf(stderr, "FAIL issue5: expected kSingleStreamDecode\n");
+        return 1;
+    }
+    const bool skip_first_r1 = sched.slot(b1).anchor_emitted;
+    if (!skip_first_r1) {
+        fprintf(stderr, "FAIL issue5: round 1 must skip prefill anchor\n");
+        return 1;
+    }
+    // Simulate decode_loop emitting {100, 101} with skip_first=true -> pushes 101.
+    r1->push_token(101, 103);
+    r1->output_count++;
+    first_decode_done = true;
+    sched.record_single_stream_progress(b1, 0, 6, 102, /*finished=*/false, 104,
+                                        /*eos=*/false, /*anchor_emitted=*/false);
+    if (sched.slot(b1).anchor_emitted) {
+        fprintf(stderr, "FAIL issue5: paused B=1 anchor must be un-emitted\n");
+        return 1;
+    }
+
+    // 3) Admit req2 (max_tokens=2), run one B=2 batch round where req2 finishes
+    //    and req1 emits un-emitted anchor 102 + draft 103 + bonus 104.
+    auto r2 = mk(2, 2);
+    q.push(r2);
+    d = sched.next_round(&q, 3, 105, 0);
+    if (d.kind != batch::RoundDecision::kAdmitChunk) {
+        fprintf(stderr, "FAIL issue5: expected kAdmitChunk for r2\n");
+        return 1;
+    }
+    const int b2 = d.bank;
+    sched.on_prefill_chunk_done(b2, 4, 200, 106, retired, reason);
+
+    d = sched.next_round(&q, 4, 107, 0);
+    if (d.kind != batch::RoundDecision::kBatchDecode || d.plan.n_slots != 2) {
+        fprintf(stderr, "FAIL issue5: expected kBatchDecode B=2\n");
+        return 1;
+    }
+    std::vector<batch::DecodeOutcome> outs(2);
+    for (int i = 0; i < 2; ++i) {
+        outs[i].bank = d.plan.slots[i].bank;
+        if (outs[i].bank == b1) {
+            outs[i].accepted_rows = 2;
+            outs[i].accepted_tokens[0] = 102;
+            outs[i].accepted_tokens[1] = 103;
+            outs[i].bonus_token = 104;
+        } else {
+            outs[i].accepted_rows = 1;
+            outs[i].accepted_tokens[0] = 200;
+            outs[i].bonus_token = 201; // hits max_tokens=2 -> r2 retires!
+        }
+    }
+    sched.apply_decode_outcomes(d.plan, outs, 108);
+    if (sched.slot(b2).active || !sched.slot(b1).active || !sched.slot(b1).anchor_emitted) {
+        fprintf(stderr, "FAIL issue5: expected r2 retired and r1 anchor_emitted=true\n");
+        return 1;
+    }
+
+    // 4) Return to B=1 for req1: old buggy code had !first_decode_done == false
+    //    and re-emitted 104! Fixed code uses s.anchor_emitted == true.
+    d = sched.next_round(&q, 5, 109, 0);
+    if (d.kind != batch::RoundDecision::kSingleStreamDecode || d.bank != b1) {
+        fprintf(stderr, "FAIL issue5: expected return to kSingleStreamDecode\n");
+        return 1;
+    }
+    const bool old_buggy_skip = !first_decode_done;
+    const bool fixed_skip = sched.slot(b1).anchor_emitted;
+    if (old_buggy_skip != false || fixed_skip != true) {
+        fprintf(stderr, "FAIL issue5: handoff skip mismatch old=%d fixed=%d\n",
+                int(old_buggy_skip), int(fixed_skip));
+        return 1;
+    }
+    const int rem = r1->cfg.max_tokens - r1->output_count; // 8 - 5 = 3
+    const int budget = batch::single_stream_budget(r1->cfg.max_tokens, r1->output_count, fixed_skip);
+    if (rem != 3 || budget != 4) {
+        fprintf(stderr, "FAIL issue5: expected rem=3 budget=4, got rem=%d budget=%d\n", rem, budget);
+        return 1;
+    }
+    // Simulate decode_loop returning {104, 105, 106, 107} with fixed_skip=true -> drops 104!
+    const int32_t dec_toks[4] = {104, 105, 106, 107};
+    for (int i = fixed_skip ? 1 : 0; i < 4; ++i) {
+        r1->push_token(dec_toks[i], 110);
+        r1->output_count++;
+    }
+    const std::vector<int32_t> want = {100, 101, 102, 103, 104, 105, 106, 107};
+    if (r1->emitted_tokens != want) {
+        fprintf(stderr, "FAIL issue5: emitted sequence mismatch (got %zu toks)\n",
+                r1->emitted_tokens.size());
+        return 1;
+    }
+    printf("[PASS] Issue #5 B=1->pause->B=2->B=1 anchor handoff: exact 8/8 tokens, 0 duplicates\n");
+    return 0;
+}
+
 int main() {
     int err = 0;
     err += test_gumbel_batch_parity();
@@ -683,6 +820,7 @@ int main() {
     err += test_w60_head_gumbel_exact();
     err += test_noise_host_vs_device();
     err += test_top_p_top_k_tp4_exact();
-    if (err == 0) printf("ALL WAVE 62+63 UNIT TESTS PASSED (6/6)\n");
+    err += test_issue5_b1_b2_b1_anchor_handoff();
+    if (err == 0) printf("ALL WAVE 62+63+64 UNIT TESTS PASSED (7/7)\n");
     return err ? 1 : 0;
 }

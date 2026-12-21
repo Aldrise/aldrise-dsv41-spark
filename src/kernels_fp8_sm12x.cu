@@ -909,6 +909,12 @@ cudaError_t Fp8GemmWorkspace::init(int max_rows, int max_k, int max_n) {
         cublasGemmEx(im->cublas, CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, 32, &one,
                      im->d_act_fp8, CUDA_R_16BF, 32, im->d_act_fp8, CUDA_R_16BF, 32,
                      &zero, im->d_f32_out, CUDA_R_32F, 16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (cublasHandle_t hh = bf16_head_cublas_handle()) {
+            cublasSetStream(hh, nullptr);
+            cublasGemmEx(hh, CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, 32, &one,
+                         im->d_act_fp8, CUDA_R_16BF, 32, im->d_act_fp8, CUDA_R_16BF, 32,
+                         &zero, im->d_f32_out, CUDA_R_32F, 16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        }
         cudaDeviceSynchronize();
     }
     return cudaSuccess; }

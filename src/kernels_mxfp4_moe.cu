@@ -950,17 +950,55 @@ inline void launch_router_gemm_small(const __nv_bfloat16* x, const __nv_bfloat16
     }
 }
 
-// Prefill-width router GEMM (M > 64): BF16 x BF16 -> FP32 via cuBLAS.
+// Eagerly-warmable cuBLAS handle for router GEMMs (M >= 24 with
+// DSV41_W52_ROUTER_CUBLAS=1 or prefill M > 64). Must be created and warmed
+// outside CUDA stream capture so a freshly booted server receiving a B>=6
+// short-prompt burst never invokes cublasCreate() inside cudaStreamBeginCapture.
+static cublasHandle_t router_cublas_handle() {
+    static cublasHandle_t h = nullptr;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) h = nullptr;
+    });
+    return h;
+}
+
+static void warmup_router_cublas(void* scratch_bf16, size_t scratch_bytes,
+                                 float* logits_f32, int work_rows) {
+    cublasHandle_t h = router_cublas_handle();
+    if (!h || !scratch_bf16 || !logits_f32) return;
+    static std::once_flag warmed;
+    std::call_once(warmed, [&]() {
+        const float alpha = 1.f, beta = 0.f;
+        cublasSetStream(h, nullptr);
+        const size_t full_w_bytes = size_t(384) * HIDDEN_DIM * sizeof(__nv_bfloat16);
+        if (work_rows >= 24 && scratch_bytes >= full_w_bytes) {
+            cudaMemset(scratch_bf16, 0, full_w_bytes);
+            (void)cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 384, 24, HIDDEN_DIM, &alpha,
+                               scratch_bf16, CUDA_R_16BF, HIDDEN_DIM,
+                               scratch_bf16, CUDA_R_16BF, HIDDEN_DIM,
+                               &beta, logits_f32, CUDA_R_32F, 384,
+                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        } else if (work_rows >= 16 && scratch_bytes >= size_t(16) * 32 * sizeof(__nv_bfloat16)) {
+            cudaMemset(scratch_bf16, 0, size_t(16) * 32 * sizeof(__nv_bfloat16));
+            (void)cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, 32, &alpha,
+                               scratch_bf16, CUDA_R_16BF, 32,
+                               scratch_bf16, CUDA_R_16BF, 32,
+                               &beta, logits_f32, CUDA_R_32F, 16,
+                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        }
+        cudaDeviceSynchronize();
+    });
+}
+
+// Prefill-width router GEMM (M > 64) and wide batch decode (M >= 24):
+// BF16 x BF16 -> FP32 via cuBLAS.
 // The router_mma<4> path reaches only ~13 TF/s on 4096 rows; cuBLAS tensor
 // cores bring route_sp to ~0.1 ms/layer. Decode widths keep the D1 kernels.
 inline cudaError_t launch_router_gemm_large(const __nv_bfloat16* x, const __nv_bfloat16* w,
                                             float* logits, int M, int E, cudaStream_t s) {
-    static cublasHandle_t h = nullptr;
-    static std::once_flag once;
+    cublasHandle_t h = router_cublas_handle();
     static std::mutex lock;
-    std::call_once(once, []() {
-        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) h = nullptr;
-    });
     if (!h) return cudaErrorUnknown;
     const float alpha = 1.f, beta = 0.f;
     cublasStatus_t st;
@@ -3557,6 +3595,11 @@ cudaError_t Mxfp4MoeWorkspace::init(int max_rows, int tp_size, bool v2_tight) {
     if (err == cudaSuccess) {
         cudaMemset(im->d_counts, 0, MAX_EXPERTS_CAP * sizeof(int32_t));
         cudaMemset(im->d_task_counter, 0, (1 + W2_MAX_SLICES) * sizeof(int32_t));
+        const size_t w2_bytes =
+            std::max((size_t)(max_rows < MAX_VERIFY_ROWS ? max_rows : MAX_VERIFY_ROWS) *
+                         MAX_TOPK_CAP * HIDDEN_DIM,
+                     std::min(size_t(max_rows) * W2_SLAB, size_t(3) << 20)) * sizeof(float);
+        warmup_router_cublas(im->d_w2_scratch, w2_bytes, im->d_logits, work_rows);
     }
 allocation_failed:
     if (err != cudaSuccess) {

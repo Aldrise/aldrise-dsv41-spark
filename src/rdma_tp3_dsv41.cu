@@ -851,10 +851,28 @@ static bool read_first_line(const char* path, char* buf, size_t cap) {
     return n > 0;
 }
 
+static inline bool rdma_debug_enabled() {
+    static const bool on = (parse_env_int("DSV41_RDMA_DEBUG", 0) != 0);
+    return on;
+}
+
+static inline void fmt_ipv4(uint32_t ip, char buf[20]) {
+    snprintf(buf, 20, "%u.%u.%u.%u",
+             (ip >> 24) & 0xffu, (ip >> 16) & 0xffu, (ip >> 8) & 0xffu, ip & 0xffu);
+}
+
+static inline uint32_t gid_ipv4_host(const union ibv_gid& g) {
+    return (static_cast<uint32_t>(g.raw[12]) << 24) |
+           (static_cast<uint32_t>(g.raw[13]) << 16) |
+           (static_cast<uint32_t>(g.raw[14]) << 8)  |
+            static_cast<uint32_t>(g.raw[15]);
+}
+
 struct NetIfIpv4 {
     char name[32];
     uint32_t ipv4;
     uint32_t netmask;
+    bool running;
 };
 
 static void enumerate_ipv4_ifaces(std::vector<NetIfIpv4>& out) {
@@ -872,6 +890,7 @@ static void enumerate_ipv4_ifaces(std::vector<NetIfIpv4>& out) {
         snprintf(item.name, sizeof(item.name), "%s", ifa->ifa_name);
         item.ipv4 = ip;
         item.netmask = nm;
+        item.running = (ifa->ifa_flags & IFF_RUNNING) != 0;
         out.push_back(item);
     }
     freeifaddrs(ifap);
@@ -881,6 +900,7 @@ static bool probe_local_roce_nics(std::vector<DiscoveredNic>& out) {
     out.clear();
     std::vector<NetIfIpv4> ifaces;
     enumerate_ipv4_ifaces(ifaces);
+    const int forced_gid = parse_env_int("DSV41_RDMA_GID_INDEX", -1);
 
     int ndev = 0;
     struct ibv_device** dev_list = ibv_get_device_list(&ndev);
@@ -902,13 +922,18 @@ static bool probe_local_roce_nics(std::vector<DiscoveredNic>& out) {
         int32_t mtu = static_cast<int32_t>(pattr.active_mtu);
         if (mtu < IBV_MTU_256 || mtu > IBV_MTU_4096) mtu = IBV_MTU_4096;
 
-        // Find active RoCE v2 IPv4 GID index and associated Linux netdev
+        // Scan the full port GID table (ConnectX-7 exposes up to 128-256 GIDs)
+        // and score candidates so active RoCE v2 GIDs matching a real UP+RUNNING
+        // non-link-local IPv4 interface beat stale/link-local/v1 entries.
+        const int gid_limit = (pattr.gid_tbl_len > 0) ? std::min<int>(pattr.gid_tbl_len, 256) : 16;
         int best_gid_idx = -1;
+        int best_score = -1;
         uint32_t best_ip = 0, best_nm = 0;
         char best_ndev[32] = {0};
         union ibv_gid best_gid{};
 
-        for (int g = 0; g < 16; ++g) {
+        for (int g = 0; g < gid_limit; ++g) {
+            if (forced_gid >= 0 && g != forced_gid) continue;
             union ibv_gid gid{};
             if (ibv_query_gid(ctx, 1, g, &gid) != 0) continue;
             // Check IPv4-mapped GID ::ffff:a.b.c.d
@@ -923,10 +948,7 @@ static bool probe_local_roce_nics(std::vector<DiscoveredNic>& out) {
             bool is_rocev2 = read_first_line(type_path, type_buf, sizeof(type_buf)) &&
                              (strstr(type_buf, "RoCE v2") != nullptr || strstr(type_buf, "V2") != nullptr);
 
-            uint32_t g_ip = (static_cast<uint32_t>(gid.raw[12]) << 24) |
-                            (static_cast<uint32_t>(gid.raw[13]) << 16) |
-                            (static_cast<uint32_t>(gid.raw[14]) << 8)  |
-                             static_cast<uint32_t>(gid.raw[15]);
+            uint32_t g_ip = gid_ipv4_host(gid);
             if (g_ip == 0) continue;
 
             char ndev_path[256], ndev_buf[64] = {0};
@@ -935,20 +957,41 @@ static bool probe_local_roce_nics(std::vector<DiscoveredNic>& out) {
             (void)read_first_line(ndev_path, ndev_buf, sizeof(ndev_buf));
 
             uint32_t nm = 0xffffff00u;
+            bool exact_ip = false;
+            bool exact_running = false;
+            bool ndev_match = false;
             for (const auto& nif : ifaces) {
-                if ((ndev_buf[0] && strcmp(nif.name, ndev_buf) == 0) || nif.ipv4 == g_ip) {
+                if (nif.ipv4 == g_ip) {
+                    exact_ip = true;
+                    exact_running = nif.running;
                     nm = nif.netmask;
+                    if (ndev_buf[0] && strcmp(nif.name, ndev_buf) == 0) ndev_match = true;
                     if (!ndev_buf[0]) snprintf(ndev_buf, sizeof(ndev_buf), "%s", nif.name);
                     break;
                 }
             }
-            if (is_rocev2 || best_gid_idx < 0) {
+            if (!exact_ip && ndev_buf[0]) {
+                for (const auto& nif : ifaces) {
+                    if (strcmp(nif.name, ndev_buf) == 0) {
+                        nm = nif.netmask;
+                        ndev_match = true;
+                        break;
+                    }
+                }
+            }
+            const bool is_link_local = ((g_ip >> 16) == 0xa9feu); // 169.254.0.0/16
+            const int score = (is_rocev2 ? 100 : 0) +
+                              (exact_ip ? 20 : 0) +
+                              (exact_running ? 8 : 0) +
+                              (!is_link_local ? 10 : 0) +
+                              (ndev_match ? 4 : 0);
+            if (score > best_score) {
+                best_score = score;
                 best_gid_idx = g;
                 best_ip = g_ip;
                 best_nm = nm;
                 best_gid = gid;
                 snprintf(best_ndev, sizeof(best_ndev), "%s", ndev_buf);
-                if (is_rocev2) break;
             }
         }
         ibv_close_device(ctx);
@@ -1170,7 +1213,14 @@ static bool drain_all_send_cqs(RdmaCore* im) {
                 if (n < 0) { ok = false; break; }
                 if (n == 0) break;
                 for (int i = 0; i < n; ++i) {
-                    if (wc[i].status != IBV_WC_SUCCESS) ok = false;
+                    if (wc[i].status != IBV_WC_SUCCESS) {
+                        fprintf(stderr,
+                                "[DSV41_RDMA] send WC error rank=%d peer=%d rail=%d dev=%s status=%d(%s) vendor_err=0x%x wr_id=%llu\n",
+                                im->rank, pl.peer_rank, w, im->nics[r.nic_idx].dev_name,
+                                static_cast<int>(wc[i].status), ibv_wc_status_str(wc[i].status),
+                                wc[i].vendor_err, static_cast<unsigned long long>(wc[i].wr_id));
+                        ok = false;
+                    }
                     if (r.outstanding_sends > 0) r.outstanding_sends--;
                 }
             }
@@ -1179,6 +1229,60 @@ static bool drain_all_send_cqs(RdmaCore* im) {
     // Preserve asynchronous CQ draining but never discard a send fault.
     if (!ok) __atomic_store_n(&im->meta_host->error_flag, 1u, __ATOMIC_RELEASE);
     return ok;
+}
+
+static void dump_rdma_wiring(RdmaCore* im) {
+    char lip[20], rip[20];
+    for (int d = 0; d < im->num_nics; ++d) {
+        const NicState& n = im->nics[d];
+        fmt_ipv4(n.ipv4, lip);
+        fprintf(stderr, "[DSV41_RDMA_DBG] rank=%d nic[%d]=%s ip=%s gid_idx=%d mtu=%d mr_rkey=0x%x\n",
+                im->rank, d, n.dev_name, lip, n.gid_index, n.active_mtu,
+                n.mr ? n.mr->rkey : 0u);
+    }
+    for (int pi = 0; pi < im->num_peers; ++pi) {
+        const PeerLink& pl = im->peers[pi];
+        for (int w = 0; w < pl.num_rails; ++w) {
+            const RailState& r = pl.rails[w];
+            fmt_ipv4(im->nics[r.nic_idx].ipv4, lip);
+            fmt_ipv4(gid_ipv4_host(r.remote_gid), rip);
+            fprintf(stderr,
+                    "[DSV41_RDMA_DBG] rank=%d peer=%d rail=%d dev=%s %s(gid=%d)->%s qpn=0x%x->0x%x psn=0x%x mtu=%d/%d rem_p0=0x%llx rem_rkey=0x%x\n",
+                    im->rank, pl.peer_rank, w, im->nics[r.nic_idx].dev_name,
+                    lip, r.local_gid_index, rip,
+                    r.local_qpn, r.remote_qpn, r.local_psn, r.local_mtu, r.remote_mtu,
+                    static_cast<unsigned long long>(r.remote_p0_sink), r.remote_rkey);
+        }
+    }
+    fflush(stderr);
+}
+
+static void dump_watchdog_diagnostics(RdmaCore* im,
+                                      const bool done[DSV41_MAX_PEERS][DSV41_MAX_RAILS],
+                                      const int expected[DSV41_MAX_PEERS],
+                                      int num_peers,
+                                      uint64_t exp_seq,
+                                      uint32_t exp_phase) {
+    (void)drain_all_send_cqs(im);
+    char lip[20], rip[20];
+    for (int pi = 0; pi < num_peers; ++pi) {
+        const PeerLink& pl = im->peers[pi];
+        const int nr = expected[pi];
+        for (int w = 0; w < nr; ++w) {
+            const RailState& r = pl.rails[w];
+            fmt_ipv4(im->nics[r.nic_idx].ipv4, lip);
+            fmt_ipv4(gid_ipv4_host(r.remote_gid), rip);
+            fprintf(stderr,
+                    "[DSV41_RDMA]   rank=%d seq=%llu phase=%u peer=%d rail=%d state=%s dev=%s %s(gid=%d)->%s qpn=0x%x->0x%x rem_p0=0x%llx rem_rkey=0x%x out_sends=%u\n",
+                    im->rank, static_cast<unsigned long long>(exp_seq), exp_phase,
+                    pl.peer_rank, w, done[pi][w] ? "DONE" : "PENDING",
+                    im->nics[r.nic_idx].dev_name, lip, r.local_gid_index, rip,
+                    r.local_qpn, r.remote_qpn,
+                    static_cast<unsigned long long>(r.remote_p0_sink), r.remote_rkey,
+                    r.outstanding_sends);
+        }
+    }
+    fflush(stderr);
 }
 
 static inline int rails_for_bytes(const PeerLink& pl, uint32_t nbytes, uint32_t dual_min) {
@@ -1306,10 +1410,19 @@ static bool wait_recvs(
         if (!progressed) {
             ++spins;
             if ((spins & 31u) == 0u && !progress()) return false;
-            if ((spins & 1023u) == 0u && deadline > 0ull && mono_ns() > deadline) {
-                fprintf(stderr, "[DSV41_RDMA] WATCHDOG TIMEOUT rank=%d seq=%llu phase=%u pending=%d\n",
-                        im->rank, static_cast<unsigned long long>(exp_seq), exp_phase, pending);
-                return false;
+            if ((spins & 1023u) == 0u) {
+                if (!drain_all_send_cqs(im)) {
+                    fprintf(stderr, "[DSV41_RDMA] SEND FAULT during wait_recvs rank=%d seq=%llu phase=%u pending=%d\n",
+                            im->rank, static_cast<unsigned long long>(exp_seq), exp_phase, pending);
+                    dump_watchdog_diagnostics(im, done, expected, num_peers, exp_seq, exp_phase);
+                    return false;
+                }
+                if (deadline > 0ull && mono_ns() > deadline) {
+                    fprintf(stderr, "[DSV41_RDMA] WATCHDOG TIMEOUT rank=%d seq=%llu phase=%u pending=%d\n",
+                            im->rank, static_cast<unsigned long long>(exp_seq), exp_phase, pending);
+                    dump_watchdog_diagnostics(im, done, expected, num_peers, exp_seq, exp_phase);
+                    return false;
+                }
             }
             cpu_relax();
         }
@@ -1557,6 +1670,14 @@ static void* mesh_poller_main(void* arg) {
         uint8_t* local_tx = im->tx_host + static_cast<size_t>(slot) * im->slot_bytes;
         uint8_t* local_rx = im->rx_host + static_cast<size_t>(slot) * im->slot_bytes;
         const size_t bank_off = static_cast<size_t>(next_seq & 1ull) * im->peer_bank_bytes;
+
+        if (__builtin_expect(rdma_debug_enabled() && next_seq <= 4ull, 0)) {
+            fprintf(stderr,
+                    "[DSV41_RDMA_DBG] mesh rank=%d seq=%llu op=%u count=%u tx=%u out=%u bank_off=0x%zx slot=%d ok=%d\n",
+                    im->rank, static_cast<unsigned long long>(next_seq), op, count, tx_nbytes, out_nbytes,
+                    bank_off, slot, int(ok));
+            fflush(stderr);
+        }
 
         if (ok && (op == OP_TOPK1_MAX || tx_nbytes <= DSV41_SMALL_DIRECT_MAX)) {
             // 1-Hop Direct AllGather across all peers simultaneously
@@ -2481,43 +2602,6 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
 
     if (sim_loopback) return true;
 
-    uint64_t slot_bytes = parse_env_u64("DSV41_RDMA_SLOT_BYTES", DSV41_DEFAULT_SLOT_BYTES);
-    if (slot_bytes < 4096ull) slot_bytes = DSV41_DEFAULT_SLOT_BYTES;
-    if (tp_size == 4) {
-        static_assert(prefill_plan::row_bytes == ENGRAM_FLAT_DIM * sizeof(__nv_bfloat16));
-        const char* v2env = getenv("DSV41_V2");
-        const bool v2_mode = v2env && v2env[0] == '1' && !v2env[1];
-        if (v2_mode) {
-            // V2 prefill/decode use Ring for all large collectives (including
-            // Engram reduce-scatter). Legacy comm only carries tiny control,
-            // tap/final AllGathers and verify-Engram/ballot traffic; an 8 MiB
-            // slot still fits M=128 Engram (1.57 MB) and the SP helpers slice
-            // anything larger, freeing >1.1 GiB of pinned DMA RAM vs 64 MiB.
-            const char* venv = getenv("DSV41_RDMA_V2_SLOT_BYTES");
-            uint64_t want = (venv && *venv) ? strtoull(venv, nullptr, 10) : (8ull << 20);
-            want = std::max<uint64_t>(want, 4ull * ENGRAM_FLAT_DIM * sizeof(__nv_bfloat16));
-            want = (want + 4095ull) & ~4095ull;
-            if (want > 0xfffff000ull) want = 8ull << 20;
-            slot_bytes = want;
-            fprintf(stderr, "[DSV41_RDMA] TP4 V2 legacy slot=%llu bytes (cap=%d)\n",
-                    static_cast<unsigned long long>(slot_bytes), prefill_rows);
-        } else {
-            slot_bytes = prefill_plan::tp4_slot(std::max(prefill_rows, MAX_VERIFY_ROWS), slot_bytes);
-            if (!slot_bytes) {
-                fprintf(stderr, "[DSV41_RDMA] TP4 slot or peer stride would overflow\n");
-                shutdown();
-                return false;
-            }
-            fprintf(stderr, "[DSV41_RDMA] TP4 prefill cap=%d slot=%llu bytes\n",
-                    prefill_rows, static_cast<unsigned long long>(slot_bytes));
-        }
-    } else {
-        if (slot_bytes > 0xfffff000ull) slot_bytes = DSV41_DEFAULT_SLOT_BYTES;
-        slot_bytes = std::max(slot_bytes, prefill_plan::row_bytes * std::max(prefill_rows, MAX_VERIFY_ROWS));
-        slot_bytes = (slot_bytes + 4095ull) & ~4095ull;
-    }
-    im->slot_bytes = static_cast<uint32_t>(slot_bytes);
-
     // 1. Auto-discover local active RoCE v2 NICs + IPv4 subnets and exchange across cluster
     std::vector<DiscoveredNic> local_nics;
     if (!probe_local_roce_nics(local_nics)) {
@@ -2555,6 +2639,45 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
         shutdown();
         return false;
     }
+
+    // Compute slot_bytes AFTER solve_cluster_topology so switched TOPO_MESH_4
+    // (where v2_enabled / sp4() is false) never shrinks its prefill slot to 8 MiB!
+    uint64_t slot_bytes = parse_env_u64("DSV41_RDMA_SLOT_BYTES", DSV41_DEFAULT_SLOT_BYTES);
+    if (slot_bytes < 4096ull) slot_bytes = DSV41_DEFAULT_SLOT_BYTES;
+    if (tp_size == 4) {
+        static_assert(prefill_plan::row_bytes == ENGRAM_FLAT_DIM * sizeof(__nv_bfloat16));
+        const char* v2env = getenv("DSV41_V2");
+        const bool v2_mode = v2env && v2env[0] == '1' && !v2env[1];
+        if (v2_mode && im->topo_mode == TOPO_RING_4) {
+            // V2 prefill/decode use Ring for all large collectives (including
+            // Engram reduce-scatter). Legacy comm only carries tiny control,
+            // tap/final AllGathers and verify-Engram/ballot traffic; an 8 MiB
+            // slot still fits M=128 Engram (1.57 MB) and the SP helpers slice
+            // anything larger, freeing >1.1 GiB of pinned DMA RAM vs 64 MiB.
+            const char* venv = getenv("DSV41_RDMA_V2_SLOT_BYTES");
+            uint64_t want = (venv && *venv) ? strtoull(venv, nullptr, 10) : (8ull << 20);
+            want = std::max<uint64_t>(want, 4ull * ENGRAM_FLAT_DIM * sizeof(__nv_bfloat16));
+            want = (want + 4095ull) & ~4095ull;
+            if (want > 0xfffff000ull) want = 8ull << 20;
+            slot_bytes = want;
+            fprintf(stderr, "[DSV41_RDMA] TP4 V2 legacy slot=%llu bytes (cap=%d)\n",
+                    static_cast<unsigned long long>(slot_bytes), prefill_rows);
+        } else {
+            slot_bytes = prefill_plan::tp4_slot(std::max(prefill_rows, MAX_VERIFY_ROWS), slot_bytes);
+            if (!slot_bytes) {
+                fprintf(stderr, "[DSV41_RDMA] TP4 slot or peer stride would overflow\n");
+                shutdown();
+                return false;
+            }
+            fprintf(stderr, "[DSV41_RDMA] TP4 prefill cap=%d slot=%llu bytes\n",
+                    prefill_rows, static_cast<unsigned long long>(slot_bytes));
+        }
+    } else {
+        if (slot_bytes > 0xfffff000ull) slot_bytes = DSV41_DEFAULT_SLOT_BYTES;
+        slot_bytes = std::max(slot_bytes, prefill_plan::row_bytes * std::max(prefill_rows, MAX_VERIFY_ROWS));
+        slot_bytes = (slot_bytes + 4095ull) & ~4095ull;
+    }
+    im->slot_bytes = static_cast<uint32_t>(slot_bytes);
 
     int cat_to_local_nic[DSV41_MAX_NICS];
     for (int i = 0; i < DSV41_MAX_NICS; ++i) cat_to_local_nic[i] = -1;
@@ -2888,10 +3011,14 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
             attr.rq_psn = rem.psn;
             attr.max_dest_rd_atomic = 1;
             attr.min_rnr_timer = 12;
+            const int rdma_sl = parse_env_int("DSV41_RDMA_SL", 0);
+            const int rdma_tc = parse_env_int("DSV41_RDMA_TC", 0);
             attr.ah_attr.is_global = 1;
             attr.ah_attr.port_num = 1;
+            attr.ah_attr.sl = static_cast<uint8_t>(std::max(0, std::min(15, rdma_sl)));
             attr.ah_attr.grh.dgid = rem.gid;
             attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(r.local_gid_index);
+            attr.ah_attr.grh.traffic_class = static_cast<uint8_t>(std::max(0, std::min(255, rdma_tc)));
             attr.ah_attr.grh.hop_limit = 64;
             if (ibv_modify_qp(r.qp, &attr,
                               IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
@@ -2957,6 +3084,7 @@ bool Tp3RdmaComm::init(int rank, const char* head_ip, int tcp_port, bool sim_loo
             "[DSV41_RDMA] rank=%d/%d ready: mode=%s hub=%d peers=[%s] nics=%d ring=%zu MiB\n",
             rank, tp_size, topo_mode_name(im->topo_mode), im->hub_rank,
             peer_desc, im->num_nics, total >> 20);
+    if (rdma_debug_enabled()) dump_rdma_wiring(im);
     fflush(stderr);
     return true;
 }

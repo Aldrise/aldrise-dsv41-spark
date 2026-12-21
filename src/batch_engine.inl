@@ -1369,10 +1369,11 @@ bool batch_run_single_stream_round(int bank, batch::BatchScheduler& sched,
     c.anchor_pos = s.anchor_pos;
     c.output_count = req.output_count;
 
-    // Wave 35 (BUG 3): pass only the remaining token budget to decode_loop.
-    // Previously gp.max_tokens was the full request max_tokens, so a stream
-    // resuming at B=1 after B>=2 regenerated its entire budget (787 vs 400).
-    const bool skip_first = !c.first_decode_done;
+    // Wave 35 (BUG 3) + Wave 64 (Issue #5): skip decode_loop's row-0 anchor
+    // emit iff the current anchor was already streamed (prefill completion or
+    // bonus_token from a B>=2 batch round). Using !c.first_decode_done missed
+    // B=1 -> pause -> B>=2 -> B=1 and emitted the bonus anchor twice!
+    const bool skip_first = s.anchor_emitted;
     const int remaining = req.cfg.max_tokens - req.output_count;
     if (remaining <= 0) {
         const char* reason = (req.output_count >= req.cfg.max_tokens) ? "length" : "stop";
@@ -1513,7 +1514,7 @@ bool batch_run_single_stream_round(int bank, batch::BatchScheduler& sched,
     sched.record_single_stream_progress(bank, 0, new_pos, new_anchor,
                                         finished, int64_t(now_ms()), eos_stop,
                                         anchor_emitted);
-    if (!finished && !sched.slot(bank).active) c.anchor_emitted = false;
+    c.anchor_emitted = sched.slot(bank).active ? sched.slot(bank).anchor_emitted : false;
     if (!sched.slot(bank).active) {
         batch_record_live_bank(bank, req);
         c.active = false;
@@ -2399,8 +2400,8 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         cudaError_t end_err = cudaStreamEndCapture(stream, &g);
         v2.dec_tma_min_m = saved_tma_min;
         if (body_err != cudaSuccess) {
-            fprintf(stderr, "[dsv41-batch] batch body error: %s\n",
-                    cudaGetErrorString(body_err));
+            fprintf(stderr, "[dsv41-batch] batch body error: %s (B=%d M=%d noisy=%d filt=%d)\n",
+                    cudaGetErrorString(body_err), n_act, total_rows, int(any_noisy), int(any_filtered));
             if (g) cudaGraphDestroy(g);
             return false;
         }
@@ -2968,6 +2969,8 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                 }
                 c.request = s.req;
                 c.temperature = req.cfg.temperature;
+                c.top_p = req.cfg.top_p;
+                c.top_k = req.cfg.top_k;
                 c.seed = req.cfg.seed;
                 c.req_id = req.id;
                 c.prompt_len = req.prompt_len;

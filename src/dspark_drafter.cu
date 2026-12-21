@@ -755,7 +755,8 @@ __global__ void k_embed_draft(const __nv_bfloat16* __restrict__ embed,
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     if (row >= DSPARK_ROWS) return;
-    const int tok = (row == 0) ? args->anchor_token : DSPARK_NOISE_TOKEN;
+    const int raw_tok = (row == 0) ? args->anchor_token : DSPARK_NOISE_TOKEN;
+    const int tok = (raw_tok >= 0 && raw_tok < VOCAB_SIZE) ? raw_tok : DSPARK_NOISE_TOKEN;
     const __nv_bfloat16* erow = embed + (size_t)tok * HIDDEN_DIM;
     float y[HIDDEN_DIM / 256];
     float sum_sq = 0.0f;
@@ -4663,6 +4664,7 @@ cudaError_t DSparkTp3Drafter::draft_block5(int32_t anchor_token, int anchor_pos,
                                            int fork_depth, uint64_t seed, float temperature, bool use_svd,
                                            float* out_top1_prob, float* out_top2_prob) {
     if (!impl_ || fork_depth < 0 || fork_depth > FORK_DEPTH) return cudaErrorInvalidValue;
+    if (anchor_token < 0 || anchor_token >= VOCAB_SIZE) return cudaErrorInvalidValue;
     if (anchor_pos < 1) return cudaErrorInvalidValue;
     (void)anchor_tap_15360;
     if (!out_tokens || !out_conf) return cudaErrorInvalidValue;
