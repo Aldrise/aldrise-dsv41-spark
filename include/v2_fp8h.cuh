@@ -72,6 +72,22 @@ inline bool fp8h_enabled() {
     return on;
 }
 
+inline bool fp8h_sa_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W69_FP8H_SA");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
+}
+
+inline bool fp8h_evict_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W69_FP8H_EVICT");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
+}
+
 // ----------------------------------------------------------------------------
 // Core Matrix & Single-Slab Descriptors
 // ----------------------------------------------------------------------------
@@ -313,7 +329,12 @@ template <int W_HINT>
 __device__ __forceinline__ uint4 load_v4_stream(const uint32_t* ptr) {
     uint4 v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDACC_VER_MAJOR__ >= 13
-    if constexpr (W_HINT == 1) {
+    if constexpr (W_HINT == 2) {
+        uint64_t pol;
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr), "l"(pol));
+    } else if constexpr (W_HINT == 1) {
         asm volatile("ld.global.cs.nc.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
     } else {
@@ -330,7 +351,12 @@ template <int W_HINT>
 __device__ __forceinline__ uint2 load_v2_stream(const uint32_t* ptr) {
     uint2 v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDACC_VER_MAJOR__ >= 13
-    if constexpr (W_HINT == 1) {
+    if constexpr (W_HINT == 2) {
+        uint64_t pol;
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+            : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(pol));
+    } else if constexpr (W_HINT == 1) {
         asm volatile("ld.global.cs.nc.L2::256B.v2.u32 {%0,%1}, [%2];"
             : "=r"(v.x), "=r"(v.y) : "l"(ptr));
     } else {
@@ -1176,6 +1202,121 @@ void fp8h_p2144_gemm_m64_kernel(
     }
 }
 
+// Wave 69-A: SMEM-accumulator multi-panel FP8H GEMM (M=21..48, 0-ULP exact).
+// Eliminates the TILES=3 REG:160 occupancy cliff (drops to REG:62..72, STACK:0, LOCAL:0).
+template <typename OutT, int SK, int NSTEPS, int W_HINT, int TILES, bool HALF_LAST, bool SINGLE_GRP, int MIN_BLK>
+__global__ __launch_bounds__(SK * 32, MIN_BLK)
+void fp8h_p2144_gemm_m64_sa_kernel(
+        const uint8_t* __restrict__ A, const uint8_t* __restrict__ sA,
+        const uint32_t* __restrict__ base_u32,
+        const uint2* __restrict__ grp_u2,
+        const uint32_t* __restrict__ tail_u32,
+        uint32_t lut7,
+        const uint8_t* __restrict__ sB,
+        OutT* __restrict__ C,
+        int M, int Ng, int K, int groups_arg, int ldsb,
+        const int32_t* __restrict__ skip_start_pos, int skip_max_sp) {
+    if (skip_start_pos && *skip_start_pos <= skip_max_sp) return;
+    constexpr int KT = 128;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r = lane >> 2, t = lane & 3;
+    const int g = SINGLE_GRP ? 0 : int(blockIdx.y);
+    const int groups = SINGLE_GRP ? 1 : groups_arg;
+    const int col = int(blockIdx.x) * 8;
+    if (col >= Ng) return;
+
+    const int n_tiles_k = SK * NSTEPS;
+    const uint32_t tile0 = uint32_t(SINGLE_GRP ? int(blockIdx.x) : (g * (Ng >> 3) + int(blockIdx.x))) * uint32_t(n_tiles_k) + uint32_t(warp * NSTEPS);
+    const int k0 = warp * (NSTEPS * KT);
+    const int lda = SINGLE_GRP ? K : (K * groups);
+    const int ldc = SINGLE_GRP ? Ng : (Ng * groups);
+    const int start = t * 32;
+
+    __shared__ __align__(16) float4 s_acc[SK][TILES][32];
+    __shared__ __align__(16) uint32_t s_b[SK][8][32];
+    #pragma unroll
+    for (int q = 0; q < TILES; ++q) s_acc[warp][q][lane] = make_float4(0.f, 0.f, 0.f, 0.f);
+
+    uint32_t lut_lo, lut_hi;
+    make_lut_words(lut7, lut_lo, lut_hi);
+    const int sb_col = SINGLE_GRP ? col : (g * Ng + col);
+    const int gk0 = SINGLE_GRP ? k0 : (g * K + k0);
+
+    #pragma unroll 1
+    for (int s = 0; s < NSTEPS; ++s) {
+        const uint32_t ti = tile0 + uint32_t(s);
+        const uint4 sm_c = load_v4_stream<W_HINT>(base_u32 + size_t(ti) * size_t(BASE128_U32) + lane * 4);
+        const uint2 p_c  = load_v2_stream<W_HINT>(base_u32 + size_t(ti) * size_t(BASE128_U32) + 128 + lane * 2);
+        const uint2 gd_c = __ldg(grp_u2 + (ti >> 2));
+        const unsigned swc = __ldg(reinterpret_cast<const unsigned*>(
+            sB + size_t(sb_col >> 5) * ldsb + (k0 >> 5) + s * 4));
+        uint32_t b0[4], b4[4];
+        decode_tile_k128(sm_c, p_c, gd_c, int(ti & 3u), tail_u32, lut_lo, lut_hi, lane, b0, b4);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s_b[warp][j * 2 + 0][lane] = b0[j];
+            s_b[warp][j * 2 + 1][lane] = b4[j];
+        }
+        __syncwarp();
+        const int aoff = gk0 + s * KT + start;
+        const int soff = (gk0 >> 5) + s * 4;
+        #pragma unroll 1
+        for (int q = 0; q < TILES; ++q) {
+            const bool has_hi = !(HALF_LAST && (q + 1 == TILES));
+            const int rq = q * 16 + r;
+            const int row0 = (rq < M) ? rq : 0;
+            const int row1 = (has_hi && (rq + 8 < M)) ? (rq + 8) : row0;
+            const Frag8 xc0 = load_v8_act(A + size_t(row0) * lda + aoff);
+            Frag8 xc1{};
+            if (has_hi) xc1 = load_v8_act(A + size_t(row1) * lda + aoff);
+            const unsigned sxc0 = __ldg(reinterpret_cast<const unsigned*>(sA + size_t(row0) * (lda >> 5) + soff));
+            const unsigned sxc1 = has_hi ? __ldg(reinterpret_cast<const unsigned*>(sA + size_t(row1) * (lda >> 5) + soff)) : 0u;
+            unsigned a_lo[4] = {xc0.lo.x, xc0.lo.y, xc0.lo.z, xc0.lo.w};
+            unsigned a_hi[4] = {xc0.hi.x, xc0.hi.y, xc0.hi.z, xc0.hi.w};
+            unsigned h_lo[4] = {0u, 0u, 0u, 0u};
+            unsigned h_hi[4] = {0u, 0u, 0u, 0u};
+            transpose4x4(a_lo, t);
+            transpose4x4(a_hi, t);
+            if (has_hi) {
+                h_lo[0] = xc1.lo.x; h_lo[1] = xc1.lo.y; h_lo[2] = xc1.lo.z; h_lo[3] = xc1.lo.w;
+                h_hi[0] = xc1.hi.x; h_hi[1] = xc1.hi.y; h_hi[2] = xc1.hi.z; h_hi[3] = xc1.hi.w;
+                transpose4x4(h_lo, t);
+                transpose4x4(h_hi, t);
+            }
+            const unsigned sx_row = (has_hi && (t & 1)) ? sxc1 : sxc0;
+            float4 acc = s_acc[warp][q][lane];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                mma_mxfp8_m16n8k32(
+                    acc.x, acc.y, acc.z, acc.w,
+                    a_lo[j], has_hi ? h_lo[j] : 0u, a_hi[j], has_hi ? h_hi[j] : 0u,
+                    s_b[warp][j * 2 + 0][lane], s_b[warp][j * 2 + 1][lane],
+                    unsigned(uint8_t(sx_row >> (8 * j))),
+                    unsigned(uint8_t(swc >> (8 * j))));
+            }
+            s_acc[warp][q][lane] = acc;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        OutT* Cbase = C + size_t(g) * Ng + col + t * 2;
+        #pragma unroll
+        for (int q = 0; q < TILES; ++q) {
+            const bool has_hi = !(HALF_LAST && (q + 1 == TILES));
+            float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+            #pragma unroll
+            for (int sk = 0; sk < SK; ++sk) {
+                const float4 p = s_acc[sk][q][lane];
+                sum.x += p.x; sum.y += p.y;
+                if (has_hi) { sum.z += p.z; sum.w += p.w; }
+            }
+            const int rq = q * 16 + r;
+            if (rq < M) store_pair(Cbase + size_t(rq) * ldc, sum.x, sum.y);
+            if (has_hi && (rq + 8 < M)) store_pair(Cbase + size_t(rq + 8) * ldc, sum.z, sum.w);
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Fused Production GEMV / GEMM Kernels 2 & 2b: FP8H-P2144 (KT=64, WP=4, SK=1)
 // ----------------------------------------------------------------------------
@@ -1541,12 +1682,23 @@ inline cudaError_t dispatch_gemm_impl(
                 return cudaErrorInvalidValue;
             }
             const dim3 grid(Ng / 8, groups);
+            const bool use_sa = fp8h_sa_enabled();
+            const bool use_ef = fp8h_evict_enabled();
             if (groups == 1) {
                 if (K == 5120) {
                     if constexpr (T == 4)
                         fp8h_p2144_gemm_m64_kernel<OutT, 4, 10, 1, T, H, true><<<grid, 4 * 32, 0, s>>>(
                             act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                             M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+                    else if (use_sa && (T == 2 && !H || T == 3))
+                        if (use_ef)
+                            fp8h_p2144_gemm_m64_sa_kernel<OutT, 10, 4, 2, T, H, true, 3><<<grid, 10 * 32, 0, s>>>(
+                                act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                                M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+                        else
+                            fp8h_p2144_gemm_m64_sa_kernel<OutT, 10, 4, 1, T, H, true, 3><<<grid, 10 * 32, 0, s>>>(
+                                act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                                M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
                     else
                         fp8h_p2144_gemm_m64_kernel<OutT, 10, 4, 1, T, H, true><<<grid, 10 * 32, 0, s>>>(
                             act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
@@ -1556,6 +1708,10 @@ inline cudaError_t dispatch_gemm_impl(
                 if (K == 1280) {
                     if constexpr (T == 4)
                         fp8h_p2144_gemm_m64_kernel<OutT, 2, 5, 0, T, H, true><<<grid, 2 * 32, 0, s>>>(
+                            act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                            M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+                    else if (use_sa && T == 3)
+                        fp8h_p2144_gemm_m64_sa_kernel<OutT, 5, 2, 0, T, H, true, 5><<<grid, 5 * 32, 0, s>>>(
                             act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                             M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
                     else
@@ -1569,7 +1725,16 @@ inline cudaError_t dispatch_gemm_impl(
                         fp8h_p2144_gemm_m64_kernel<OutT, 2, 8, 1, T, H, true><<<grid, 2 * 32, 0, s>>>(
                             act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                             M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
-                    else
+                    else if (use_sa && (T == 3 || !H)) {
+                        if (use_ef && T == 3 && !H)
+                            fp8h_p2144_gemm_m64_sa_kernel<OutT, 4, 4, 2, T, H, true, 5><<<grid, 4 * 32, 0, s>>>(
+                                act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                                M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+                        else
+                            fp8h_p2144_gemm_m64_sa_kernel<OutT, 4, 4, 1, T, H, true, 5><<<grid, 4 * 32, 0, s>>>(
+                                act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                                M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+                    } else
                         fp8h_p2144_gemm_m64_kernel<OutT, 4, 4, 1, T, H, true><<<grid, 4 * 32, 0, s>>>(
                             act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                             M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
@@ -1578,6 +1743,10 @@ inline cudaError_t dispatch_gemm_impl(
                 if (K == 3072) {
                     if constexpr (T == 4)
                         fp8h_p2144_gemm_m64_kernel<OutT, 4, 6, 1, T, H, true><<<grid, 4 * 32, 0, s>>>(
+                            act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                            M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+                    else if (use_sa && T == 3)
+                        fp8h_p2144_gemm_m64_sa_kernel<OutT, 6, 4, 1, T, H, true, 4><<<grid, 6 * 32, 0, s>>>(
                             act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                             M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
                     else
@@ -1593,6 +1762,15 @@ inline cudaError_t dispatch_gemm_impl(
                     fp8h_p2144_gemm_m64_kernel<OutT, 4, 8, 1, T, H, false><<<grid, 4 * 32, 0, s>>>(
                         act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                         M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
+                else if (use_sa && (T == 3 || (T == 2 && !H)))
+                    if (use_ef)
+                        fp8h_p2144_gemm_m64_sa_kernel<OutT, 8, 4, 2, T, H, false, 3><<<grid, 8 * 32, 0, s>>>(
+                            act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                            M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
+                    else
+                        fp8h_p2144_gemm_m64_sa_kernel<OutT, 8, 4, 1, T, H, false, 3><<<grid, 8 * 32, 0, s>>>(
+                            act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                            M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
                 else
                     fp8h_p2144_gemm_m64_kernel<OutT, 8, 4, 1, T, H, false><<<grid, 8 * 32, 0, s>>>(
                         act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
@@ -1668,11 +1846,16 @@ inline cudaError_t dispatch_gemm_impl(
     const dim3 grid(Ng / 8, groups);
     if (groups == 1) {
         if (K == 5120) {
-            if (!is_hi)
-                fp8h_p2144_gemv_kernel<OutT, 20, 2, 1, false><<<grid, 20 * 32, 0, s>>>(
-                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
-                    M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
-            else
+            if (!is_hi) {
+                if (fp8h_evict_enabled())
+                    fp8h_p2144_gemv_kernel<OutT, 20, 2, 2, false><<<grid, 20 * 32, 0, s>>>(
+                        act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                        M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+                else
+                    fp8h_p2144_gemv_kernel<OutT, 20, 2, 1, false><<<grid, 20 * 32, 0, s>>>(
+                        act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                        M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+            } else
                 fp8h_p2144_gemv_kernel<OutT, 10, 4, 1, true><<<grid, 10 * 32, 0, s>>>(
                     act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                     M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
@@ -1734,11 +1917,16 @@ inline cudaError_t dispatch_gemm_impl(
             return cudaGetLastError();
         }
     } else if (K == 4096) {
-        if (!is_hi)
-            fp8h_p2144_gemv_kernel<OutT, 16, 2, 1, false><<<grid, 16 * 32, 0, s>>>(
-                act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
-                M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
-        else
+        if (!is_hi) {
+            if (fp8h_evict_enabled())
+                fp8h_p2144_gemv_kernel<OutT, 16, 2, 2, false><<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                    M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
+            else
+                fp8h_p2144_gemv_kernel<OutT, 16, 2, 1, false><<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                    M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
+        } else
             fp8h_p2144_gemv_kernel<OutT, 8, 4, 1, true><<<grid, 8 * 32, 0, s>>>(
                 act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                 M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);

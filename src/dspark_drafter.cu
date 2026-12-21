@@ -159,7 +159,7 @@ struct DraftOut {
 };
 static_assert(sizeof(DraftOut) == DSPARK_ROWS * (28 + 8 * FORK_DEPTH));
 
-// Wave 16-B: DSV41_DRAFT_FP4 bitmask (default 79 = bits 0,1,2,3,6):
+// Wave 16-B: DSV41_DRAFT_FP4 bitmask (79 = bits 0,1,2,3,6):
 //   bit0(1)  shared_w13 + shared_w2
 //   bit1(2)  wo_b
 //   bit2(4)  wo_a
@@ -208,6 +208,13 @@ static int draft_fp4_env() {
 static int draft_fp4_mask() {
     const int v = draft_fp4_env();
     return v > 1 ? v : 0;
+}
+static bool draft_fp4_batch_only() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W69_DRAFT_FP4_BATCH_ONLY");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    return on;
 }
 
 // Wave 14-B: DSV41_DRAFT_HEAD4=1 selects full-vocab MXFP4 head4 + full-vocab
@@ -3659,8 +3666,9 @@ cudaError_t DSparkTp3Drafter::Impl::run_mtp_attention_local(
     __nv_bfloat16* layer_kv = d_kv + (size_t)mtp_idx * M * HEAD_DIM;
     // Wave 16-B: selective layout-1 MXFP4 mats (empty unless mask bit set).
     const v2_dec_fp4::DecFp4DenseLayer& f4 = mtp_fp4[mtp_idx];
-    auto f4_ok = [](const v2_dec_fp4::Mxfp4DecMat& m) {
-        return m.weight != nullptr && m.scale != nullptr && m.layout == 1;
+    const bool allow_b1_fp4 = !draft_fp4_batch_only();
+    auto f4_ok = [allow_b1_fp4](const v2_dec_fp4::Mxfp4DecMat& m) {
+        return allow_b1_fp4 && m.weight != nullptr && m.scale != nullptr && m.layout == 1;
     };
 
     const int32_t* dyn_pos = &d_args->anchor_pos;
@@ -3693,7 +3701,7 @@ cudaError_t DSparkTp3Drafter::Impl::run_mtp_attention_local(
         if (e != cudaSuccess) return e;
     }
     // q = wq_b(qr) -> [M, heads_local, 512]
-    if (packed_q[mtp_idx] && (M == 5 || M == 7)) {
+    if (allow_b1_fp4 && packed_q[mtp_idx] && (M == 5 || M == 7)) {
         auto* tmp = reinterpret_cast<W55Fragment*>(d_draft_fp4_scratch);
         k_w55_x<<<5,128,0,s>>>(d_qr, tmp, M, 1280);
         e = cudaGetLastError();
@@ -4298,11 +4306,13 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body(
             const char* e = std::getenv("DSV41_DRAFT_SHARED_OVERLAP");
             return !e || std::atoi(e) != 0;
         }();
+        LayerMoeWeights moe_b1 = lw.moe;
+        if (draft_fp4_batch_only()) moe_b1.dec_fp4 = nullptr;
         if (mtp_shared_ov && shared_stream && ev_sh_fork && ev_sh_done)
-            e = moe_ws.forward_mtp_overlap(d_x_norm, lw.moe, fp8_ws, d_ffn_partial, M, s,
+            e = moe_ws.forward_mtp_overlap(d_x_norm, moe_b1, fp8_ws, d_ffn_partial, M, s,
                                            shared_stream, ev_sh_fork, ev_sh_done);
         else
-            e = moe_ws.forward_mtp(d_x_norm, lw.moe, fp8_ws, d_ffn_partial, M, s,
+            e = moe_ws.forward_mtp(d_x_norm, moe_b1, fp8_ws, d_ffn_partial, M, s,
                                    share_routes && fork_depth > 0);
         if (e != cudaSuccess) return e;
 
@@ -4377,7 +4387,7 @@ cudaError_t DSparkTp3Drafter::Impl::launch_body(
     if (e != cudaSuccess) return e;
 
     // Wave 15-B: the CF scan runs AFTER the Markov loop on the primary-path
-    // Markov-biased logits (d_biased_logits), matching reference cfmlp
+    // Markov-biased logits (d_biased_logits) for CF-MLP draft acceptance
     // training distribution. d_biased_logits is filled in k_markov_gemv_argmax.
     if (noise_on)
         draft_noise<<<dim3((vocab_shard+255)/256,M),256,0,s>>>(d_args,d_gumbel,vocab_shard,vocab_offset);
@@ -5085,8 +5095,33 @@ cudaError_t DSparkTp3Drafter::seed_rings_batch(int n_slots,
             cudaMemcpyDeviceToDevice, s);
         if (ce != cudaSuccess) return ce;
     }
-    cudaError_t e = fp8_ws.gemm_bf16_out(im.d_seed_taps, model.dspark.main_proj,
-                                         im.d_seed_main_x, total, s);
+    static const bool w69_batch_seed_fp4 = [] {
+        const char* e = std::getenv("DSV41_W69_BATCH_SEED_FP4");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    const bool use_main_fp4_batch = w69_batch_seed_fp4 && w56_seed_fp4_enabled() &&
+        im.tp_size == 4 && total <= 48 &&
+        model.dspark.main_proj.weight && model.dspark.main_proj.scale &&
+        model.dspark.main_proj.rows == HIDDEN_DIM &&
+        model.dspark.main_proj.cols == 3 * HIDDEN_DIM;
+    cudaError_t e = cudaSuccess;
+    if (use_main_fp4_batch) {
+        if (!im.main_proj_fp4.weight || im.main_proj_fp4_src != model.dspark.main_proj.weight) {
+            v2_dec_fp4::free_mxfp4_dec_mat(im.main_proj_fp4);
+            im.main_proj_fp4_src = nullptr;
+            e = v2_dec_fp4::ensure_dec_fp4_attrs();
+            if (e != cudaSuccess) return e;
+            e = v2_dec_fp4::convert_fp8_to_mxfp4_dec(
+                model.dspark.main_proj, im.main_proj_fp4, s, 1, "dspark.main_proj");
+            if (e != cudaSuccess) return e;
+            im.main_proj_fp4_src = model.dspark.main_proj.weight;
+        }
+        e = v2_dec_fp4::dec_fp4_gemm_bf16_out(
+            im.main_proj_fp4, im.d_seed_taps, im.d_seed_main_x, total, 1, nullptr, s);
+    } else {
+        e = fp8_ws.gemm_bf16_out(im.d_seed_taps, model.dspark.main_proj,
+                                 im.d_seed_main_x, total, s);
+    }
     if (e != cudaSuccess) return e;
     k_rmsnorm_rows_bf16<<<total, 256, 0, s>>>(im.d_seed_main_x, model.dspark.main_norm,
                                               im.d_seed_main_x, total, HIDDEN_DIM,

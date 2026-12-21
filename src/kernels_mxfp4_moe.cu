@@ -3719,10 +3719,21 @@ cudaError_t Mxfp4MoeWorkspace::route_sp(const __nv_bfloat16* x, const LayerMoeWe
             const char* e = std::getenv("DSV41_W66_ROUTER_BF16X_ALL");
             return e && e[0] == '1' && !e[1];
         }();
-        if (moe.router_bf16x && moe.router_bf16x->valid() &&
-            (bf16x_all ||
-             (rows >= 4 && rows <= 32 && !(rows >= 24 && w52_router_cublas())) ||
-             (rows >= 49 && !w52_router_cublas()))) {
+        // Wave 69-A r5: on GB10 cold DRAM, cuBLAS (0.892-0.904 ms flat M=24..64) beats
+        // BF16X-A5 for M>=28 (-0.114..-0.880 ms/40L), while BF16X-A5 wins M=1..24
+        // (0.623-0.873 ms, -0.024..-0.139 ms). Setting DSV41_W69_ROUTER_BF16X_MAX_M=24
+        // selects the exact globally optimal crossover across M=1..64.
+        static const int bf16x_max_m = [] {
+            const char* e = std::getenv("DSV41_W69_ROUTER_BF16X_MAX_M");
+            return (e && *e) ? std::atoi(e) : 0;
+        }();
+        const bool use_bf16x = moe.router_bf16x && moe.router_bf16x->valid() &&
+            ((bf16x_max_m > 0)
+                ? (rows <= bf16x_max_m)
+                : (bf16x_all ||
+                   (rows >= 4 && rows <= 32 && !(rows >= 24 && w52_router_cublas())) ||
+                   (rows >= 49 && !w52_router_cublas())));
+        if (use_bf16x) {
             cudaError_t ce = v2_router_bf16x::route_logits(x, *moe.router_bf16x, logits, rows, s);
             if (ce != cudaSuccess) return ce;
         } else if (rows == 1) {

@@ -4330,7 +4330,7 @@ struct AldriseDsv41Engine::Impl {
                         }
                     }
                     b1_rows = slots_n;
-                    // Wave 14-B: CF-MLP calibration + exact ratio gate
+                    // Wave 14-B: CF-MLP calibration + ratio acceptance gate
                     // argmax_n (1 + sum_{j<n} survival[j]) / step_ms[n].
                     if (cf_mlp.loaded && dspark.last_cf_nd() > 0) {
                         const int nd = std::min(dspark.last_cf_nd(), B);

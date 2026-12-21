@@ -254,12 +254,23 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         const char* v = std::getenv("DSV41_PACKED_PROF");
         return v && *v && std::atoi(v) != 0;
     }();
+    static const bool pa_subprof = [] {
+        const char* v = std::getenv("DSV41_PACKED_ATTN_SUBPROF");
+        return v && *v && std::atoi(v) != 0;
+    }();
     constexpr int kPP = 8;
+    constexpr int kPA = 8;
     std::vector<cudaEvent_t> pp_ev;
+    std::vector<cudaEvent_t> pa_ev;
     double pp_sum[kPP] = {};
+    double pa_sum[kPA] = {};
     if (packed_prof && rank == 0) {
         pp_ev.resize((size_t)layers_run * kPP * 2, nullptr);
         for (auto& ev : pp_ev) cudaEventCreate(&ev);
+    }
+    if (pa_subprof && rank == 0) {
+        pa_ev.resize((size_t)layers_run * kPA * 2, nullptr);
+        for (auto& ev : pa_ev) cudaEventCreate(&ev);
     }
     auto pp_mark = [&](int l, int ph) {
         if (packed_prof && rank == 0 && !pp_ev.empty())
@@ -268,6 +279,14 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     auto pp_start = [&](int l, int ph) {
         if (packed_prof && rank == 0 && !pp_ev.empty())
             cudaEventRecord(pp_ev[(size_t(l) * kPP + ph) * 2], stream);
+    };
+    auto pa_s = [&](int l, int ph) {
+        if (pa_subprof && rank == 0 && !pa_ev.empty())
+            cudaEventRecord(pa_ev[(size_t(l) * kPA + ph) * 2], stream);
+    };
+    auto pa_e = [&](int l, int ph) {
+        if (pa_subprof && rank == 0 && !pa_ev.empty())
+            cudaEventRecord(pa_ev[(size_t(l) * kPA + ph) * 2 + 1], stream);
     };
 
     for (int l = 0; l < layers_run; ++l) {
@@ -325,11 +344,15 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
             pLp[s] = P[s] / 4;
         }
         pp_start(l, 1);
+        pa_s(l, 0);
         e = nsa_state.v2_packed_attn_dense(l, w.attn, fp8_ws, rank, nslots, pJ, pLv,
                                            J_total, x_abs, stream);
         if (!cuda_ok(e, "packed v2_attn_prep")) return false;
+        pa_e(l, 0);
+        pa_s(l, 1);
         e = nsa_state.v2_packed_attn_wq_b(l, w.attn, fp8_ws, J_total, stream);
         if (!cuda_ok(e, "packed v2_attn_wq_b")) return false;
+        pa_e(l, 1);
         // Wave 43B: batch all slots' local KV rows into ONE contiguous TX
         // layout [local row J[s], width kv_w) and run ONE ring.allgather for
         // the whole packed batch per layer (was 8 allgathers/layer = 320
@@ -337,6 +360,7 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         // compressor layers. Slot s lands at global rows [G[s], G[s]+P[s]):
         // full row 4*j+r of combined local row j=J[s]+u equals G[s]+4u+r.
         {
+            pa_s(l, 2);
             const bool kv_save_active = nsa_state.v2_verify_save_active();
             bool all_kv_pack = kv_ag_fp8_env && !kv_save_active && l >= 2 && l <= 38;
             for (int s = 0; s < nslots; ++s)
@@ -357,6 +381,8 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                 return false;
             }
             if (!cuda_ok(e, "packed kv allgather")) return false;
+            pa_e(l, 2);
+            pa_s(l, 3);
             if (w.attn.has_compressor) {
                 const int ratio = w.attn.compress_ratio;
                 const int cw_comp = ratio == 2 ? 4096 : 2048;
@@ -376,9 +402,11 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                 }
                 if (!cuda_ok(e, "packed comp allgather")) return false;
             }
+            pa_e(l, 3);
         }
         // Per-slot KV/compressor state + sparse attention (each slot keeps its
         // own bank/window state; q and topk slices are precomputed).
+        pa_s(l, 4);
         for (int s = 0; s < nslots; ++s) {
             const int bank = cmd.slots[s].bank;
             const int Ls = L[s], Ps = P[s], Js = J[s], Gs = G[s];
@@ -405,18 +433,23 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
             e = nsa_state.v2_packed_attn_sparse(l, w.attn, fp8_ws, lv, Js, stream);
             if (!cuda_ok(e, "packed v2_attn_apply")) return false;
         }
+        pa_e(l, 4);
+        pa_s(l, 5);
         e = nsa_state.v2_packed_attn_out_hoisted(w.attn, fp8_ws, nslots, pJ, pLv, pLp,
                                                  J_total, attn_partial, stream);
         if (!cuda_ok(e, "packed v2_attn_out")) return false;
+        pa_e(l, 5);
         // Wave 43B: the per-slot slices are contiguous in every operand
         // (J[s+1] = J[s] + lp[s], covering [0, J_total)), and the kernel is
         // row-independent, so one batched launch replaces nslots launches
         // (was 8x40 = 320 under-occupied 640-thread launches).
+        pa_s(l, 6);
         e = nsa_state.mhc_post_and_next_collapse(
             attn_partial, h_buf_a, v2.post_a, v2.comb_a, h_buf_b, attpre,
             w.ffn_norm, x_abs, nullptr, -1, J_total, stream, nullptr,
             v2.qfp8, v2.qsc, nullptr, nullptr, 0);
         if (!cuda_ok(e, "packed mhc post attn")) return false;
+        pa_e(l, 6);
         pp_mark(l, 1);
         // mHC FFN coefficients over all local rows.
         pp_start(l, 2);
@@ -784,6 +817,20 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                 pp_sum[0], pp_sum[1], pp_sum[2], pp_sum[3], pp_sum[4], pp_sum[5], pp_sum[6],
                 pp_sum[0] + pp_sum[1] + pp_sum[2] + pp_sum[3] + pp_sum[4] + pp_sum[5] + pp_sum[6]);
         for (auto& ev : pp_ev) cudaEventDestroy(ev);
+    }
+    if (pa_subprof && rank == 0 && !pa_ev.empty()) {
+        cudaStreamSynchronize(stream);
+        for (int l = 0; l < layers_run; ++l)
+            for (int ph = 0; ph < 7; ++ph) {
+                float ms = 0.f;
+                if (cudaEventElapsedTime(&ms, pa_ev[(size_t(l) * kPA + ph) * 2],
+                                         pa_ev[(size_t(l) * kPA + ph) * 2 + 1]) == cudaSuccess)
+                    pa_sum[ph] += ms;
+            }
+        fprintf(stderr, "[PACKED_ATTN_SUBPROF nslots=%d J=%d] dense=%.2f wq_b=%.2f kv_ag=%.2f comp_ag=%.2f slots_st_sp=%.2f out=%.2f mhc_post=%.2f sum=%.2f ms\n",
+                nslots, J_total, pa_sum[0], pa_sum[1], pa_sum[2], pa_sum[3], pa_sum[4], pa_sum[5], pa_sum[6],
+                pa_sum[0]+pa_sum[1]+pa_sum[2]+pa_sum[3]+pa_sum[4]+pa_sum[5]+pa_sum[6]);
+        for (auto& ev : pa_ev) cudaEventDestroy(ev);
     }
     return true;
 }
@@ -2416,8 +2463,23 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
             for (int offset = 0; offset < total_rows; offset += head_chunk) {
                 const int rows = std::min(head_chunk, total_rows - offset);
                 if (cfg.head_screen) {
-                    e = head_screen.top1(final_normed + offset * HIDDEN_DIM,
-                                         d_local_top1 + offset, rows, stream);
+                    static const bool w69_batch_head_glb = []() {
+                        const char* v = std::getenv("DSV41_W69_BATCH_HEAD_GLB");
+                        return !(v && v[0] == '0' && !v[1]);
+                    }();
+                    if (w69_batch_head_glb && (w57_head_gmax() || w60_head_pca_glb()) &&
+                        v2_enabled && v2.ring) {
+                        e = head_screen.screen_tighten(final_normed + (size_t)offset * HIDDEN_DIM,
+                                                       d_local_top1 + offset, rows, stream);
+                        if (e == cudaSuccess)
+                            e = v2_allmax_top1(d_local_top1 + offset, d_global_top1 + offset, rows, stream);
+                        if (e == cudaSuccess)
+                            e = head_screen.collect_refine(final_normed + (size_t)offset * HIDDEN_DIM,
+                                                           d_global_top1 + offset, d_local_top1 + offset, rows, stream);
+                    } else {
+                        e = head_screen.top1(final_normed + offset * HIDDEN_DIM,
+                                             d_local_top1 + offset, rows, stream);
+                    }
                 } else if (weights.lm_head_bf16_tp) {
                     e = head_top1_bf16(
                         final_normed + offset * HIDDEN_DIM, weights.lm_head_bf16_tp,
@@ -3677,10 +3739,22 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                         const char* v = std::getenv("DSV41_WF_REM_GATE");
                         return (v && *v) ? std::max(0.0f, std::min(4.0f, float(std::atof(v)))) : 0.0f;
                     }();
+                    static const float wf_pad_min_p = []() {
+                        const char* v = std::getenv("DSV41_WF_PAD_MIN_P");
+                        return (v && *v) ? float(std::atof(v)) : -1.0f; // <0 => use wf_min_p_live (respect rem_gate!)
+                    }();
+                    static const int wf_lead_gap = []() {
+                        const char* v = std::getenv("DSV41_WF_LEAD_GAP");
+                        return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+                    }();
+                    static const int wf_lead_max = []() {
+                        const char* v = std::getenv("DSV41_WF_LEAD_MAX");
+                        return (v && *v) ? std::max(1, std::min(12, std::atoi(v))) : 3;
+                    }();
                     const int tot_rows = batch::build_waterfill_tree_plan(
                         tin, M_budget, wf_min_p_live, true, eff_fork_cost, eff_fork_gap_max,
                         VOCAB_SIZE, tout, wf_pad_bucket, wf_max_fork_j, wf_swap_thr, wf_rem_gamma,
-                        wf_rem_gate);
+                        wf_rem_gate, wf_pad_min_p, wf_lead_gap, wf_lead_max);
                     int off = 0;
                     for (int i = 0; i < B; ++i) {
                         batch::SlotDecodePlan& sp = plan.slots[size_t(i)];

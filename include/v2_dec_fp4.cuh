@@ -210,11 +210,14 @@ inline cudaError_t convert_fp8_to_mxfp4_dec(const aldrise_dsv41::Fp8Block32Mat& 
         char nw[128], ns[128];
         std::snprintf(nw, sizeof(nw), "%s.w", pc_name);
         std::snprintf(ns, sizeof(ns), "%s.s", pc_name);
-        if (aldrise_dsv41::v2pc::restore_device_region(nw, dst.weight, wb) &&
+        size_t bw_c = 0, bs_c = 0;
+        if (aldrise_dsv41::v2pc::cached_region_size(nw, &bw_c) && bw_c == wb &&
+            aldrise_dsv41::v2pc::cached_region_size(ns, &bs_c) && bs_c == sb &&
+            aldrise_dsv41::v2pc::restore_device_region(nw, dst.weight, wb) &&
             aldrise_dsv41::v2pc::restore_device_region(ns, dst.scale, sb)) {
             return cudaSuccess;
         }
-        // Fallback: recompute derived FP4 view on GPU (~0.3s across all layers).
+        // Fallback: recompute derived FP4 view on GPU without poisoning v2pc::err_.
     }
     dim3 grid(src.cols / 32, (src.rows + 3) / 4);
     k_fp8_to_mxfp4_dec<<<grid, 128, 0, s>>>(src.weight, src.scale, dst.weight, dst.scale,

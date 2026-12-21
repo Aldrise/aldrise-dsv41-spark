@@ -1,30 +1,31 @@
-# ALDRISE Engine DSV41 V2 (`v2.0.0-w61-serving`)
+# ALDRISE Engine DSV41 V2 (`v2.0.0-w69-rc2`)
 
 Pure C++17 / CUDA 13 inference engine and zero-Python OpenAI + Anthropic HTTP/SSE server for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** across **`4×` (`--tp-size 4`) NVIDIA DGX Spark (`GB10 sm_121a`)** nodes connected over switchless Dual-Rail `400G` ConnectX-7 RoCE v2.
 
-> **Private Checkpoint (`v2.0.0-w61-serving`):** Verified strictly offline against 100% unmodified stock `DeepSeek-V4.1-Flash-1214` target weights — Pure-FP8 dense prefill & decode (`DEC_FP4=0`, `W50_PF_DENSE_FP4=0`, `W50_PF_SHARED_FP4=0`), native routed MXFP4, native BF16 `lm_head`, exact NSA KV cache, full `1M` (`1,048,576`) context & output support, and a standalone pure-C++17 OpenAI + Anthropic serving frontend requiring **zero Python proxy**.
+> **Private Checkpoint (`v2.0.0-w69-rc2`):** Verified strictly offline against 100% unmodified stock `DeepSeek-V4.1-Flash-1214` target weights — Pure-FP8 dense prefill & decode (`DEC_FP4=0`, `FP4_MODE=0`, `PF_DENSE_FP4=0`, `PF_SHARED_FP4=0`, `PF_WOA_FP4=0`, `PF_ATTN_KV_FP4=0`, `PF_WQB_NVF4_Q=0`), native routed MXFP4 (`0-ULP` lossless `FP8H-P2144` / `BF16X-A5` weight codecs), native BF16 `lm_head`, exact NSA KV cache, exact Unicode 15.0 BPE tokenization, full `1M` (`1,048,576`) context & output support, `0` compiler warnings, `LOCAL>0: 0` across all `3,775` CUDA device functions, and a standalone pure-C++17 OpenAI + Anthropic serving frontend requiring **zero Python proxy**.
 
 ---
 
 ## Verified Strictly-Offline Performance (`4× Headless DGX Spark GB10`, `TP = 4`, Pure Native FP8)
 
-All numbers below were measured strictly offline on `4×` headless NVIDIA DGX Sparks (`GB10 sm_121a`, `128 GiB` unified LPDDR5X each) with `configs/golden_w60_flags.json` (`DEC_FP4=0`, `FastBoot` packed cache ready in `40.1 s`, `4/4` pack hits):
+All numbers below were measured strictly offline on `4×` headless NVIDIA DGX Sparks (`GB10 sm_121a`, `128 GiB` unified LPDDR5X each) with `configs/golden_w69_flags.json` (`DEC_FP4=0`, stock CUDA 13.0, `FastBoot` packed cache ready in `~40 s`, `4/4` pack hits):
 
-| Benchmark | Measured Result | Notes |
+| Benchmark | Measured Result (`v2.0.0-w69-rc2`) | Notes |
 |---|---:|---|
-| **B=1 Code Decode (`T=0.0`)** | **`118.1 tok/s`** median | Range `115.1–123.1 tok/s` (`125.2–127.3` peak), **`5/5` output gates PASS** |
-| **B=1 Prose Decode (`T=0.0`)** | **`76.1–78.1 tok/s`** median | Range `70.0–102.5 tok/s`, **`5/5` output gates PASS** |
-| **B=1 Structured Decode (`T=0.0`)** | **`161.5–165.2 tok/s`** median | Range `155.8–209.8 tok/s` (`198.7` med on `w59_r1`), **`5/5` output gates PASS** |
-| **Cold Prefill (`32K`)** | **`17,640 tok/s`** (`1.858 s`) | Warm replay **`10–14 ms`** (`2.40M–3.43M tok/s`) |
-| **Cold Prefill (`64K`)** | **`18,483 tok/s`** (`3.546 s`) | Warm replay **`21–25 ms`** (`2.88M–3.19M tok/s`) |
-| **Cold Prefill (`131K`)** | **`18,493 tok/s`** (`7.087 s`) | Warm replay **`44–47 ms`** (`2.90M–2.95M tok/s`) |
-| **Cold Prefill (`262K`)** | **`17,864 tok/s`** (`14.67 s`) | Warm replay **`55–78 ms`** (`3.92M–4.79M tok/s`) |
-| **Staggered C4 (`4× 15.5K` in, `400` out)** | **`13.21–14.66 s`** wall (`12.56 s` best med) | **`max_gap = 0.72–0.74 s`**; `100%` complete |
-| **C8 Concurrent Code (`8×` streams)** | **`283.2 tok/s`** median agg (`311.3` peak) | Median stream **`46.3 tok/s`** (`317.1` med / `328.1` peak on `w54`) |
-| **2-Hop Needles (`16K–128K`)** | **`24 / 24`** (`100%`, `79.6 s`) | Exact retrieval across all 4 depths |
-| **Exact Prompt NLL Fidelity** | **`short 1.333273` / `32K 0.558886`** | `55,014` scored tokens, **`0` non-finite**, `0.000000 Δ` |
-| **Basic Output Gates** | **`15 / 15 PASS`** | Zero non-finite outputs, `0-ULP` HeadScreen parity |
-| **Cold Boot Time (`FastBoot`)** | **`40.1 s`** | `4/4` per-rank packed weight cache hits |
+| **B=1 Code Decode (`T=0.0`)** | **`118.3 tok/s`** median | **`5/5` output gates PASS** |
+| **B=1 Prose Decode (`T=0.0`)** | **`74.2 tok/s`** median | **`5/5` output gates PASS** |
+| **B=1 Structured Decode (`T=0.0`)** | **`173.5 tok/s`** median | **`5/5` output gates PASS** |
+| **Cold Prefill (`8K`)** | **`13,282 tok/s`** | Pure FP8 (`PF_DENSE_FP4=0`, `PF_SHARED_FP4=0`) |
+| **Cold Prefill (`32K`)** | **`17,810 tok/s`** | Warm replay **`153.3×`** speedup |
+| **Cold Prefill (`65K`)** | **`18,692 tok/s`** | Warm replay **`~21–25 ms`** |
+| **Cold Prefill (`131K`)** | **`18,879 tok/s`** | Warm replay **`~44–47 ms`** |
+| **Cold Prefill (`262K`)** | **`18,306 tok/s`** | Warm replay **`~55–78 ms`** |
+| **Staggered C4 (`4× 15.5K` in, `400` out)** | **`15.16 s`** median wall (`[15.09, 15.16, 15.24]`) | **`max_gap = 1.12 s`**; `100%` complete |
+| **Concurrent Throughput (`C1 / C2 / C4 / C8`)** | **`95.9 / 117.4 / 169.2 / 251.6 tok/s`** | Spike-free `C8` TTFT **`0.485–0.509 s`** |
+| **2-Hop Needles (`16K–128K`)** | **`24 / 24`** (`100%`) | Exact retrieval across all 4 depths |
+| **Exact Prompt NLL Fidelity** | **`short 1.300468` / `32K 0.556989`** | **`0` non-finite**, exact Unicode 15.0 BPE parity |
+| **Quality & Output Gates** | **`11 / 12` coding + `15 / 15` gates PASS** | Zero non-finite outputs, `0-ULP` HeadScreen parity |
+| **Unit & Static Audits** | **`201/201` + `7/7` PASS, `LOCAL>0: 0`** | `0` warnings across all `3,775` device functions |
 
 ### Realistic 5-Tier Cold Code-Edit Throughput (`100` to `5,000` Lines, `DSV41_COPY_WIDE_MAX=4096`)
 

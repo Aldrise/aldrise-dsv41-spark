@@ -2455,8 +2455,20 @@ struct EngramTp3Runtime::Impl {
         });
     }
 
+    static inline int compact_max_m() {
+        static const int v = [] {
+            const char* e = std::getenv("DSV41_W69_ENG_COMPACT_MAX_M");
+            if (e && *e) {
+                int x = std::atoi(e);
+                return x < 16 ? 16 : (x > kWkvShardMaxM ? kWkvShardMaxM : x);
+            }
+            return 64;
+        }();
+        return v;
+    }
+
     bool compact_decode(int m) const {
-        return tp_size == 4 && v2_ring && m <= 16 && engram_gpu_fast();
+        return tp_size == 4 && v2_ring && m <= compact_max_m() && engram_gpu_fast();
     }
 
     cudaError_t lookup_graph_rows(int slot, const DeviceStepState* steps_dev, int M, cudaStream_t s,
@@ -2560,7 +2572,7 @@ struct EngramTp3Runtime::Impl {
             e = fp8_ws.gemm_bf16_out(d_embed_global, weights.wkv, d_wkv_out, M_total, s);
             if (e != cudaSuccess) return e;
         }
-        auto gate = engram_gpu_fast() && M_total <= 16 ? engram_gate_small : engram_gate_kernel;
+        auto gate = engram_gpu_fast() && M_total <= compact_max_m() ? engram_gate_small : engram_gate_kernel;
         gate<<<M_total * 4, 256, 0, s>>>(h_stream, d_wkv_out,
                                                        weights.q_weight, weights.k_weight, M_total);
         return cudaGetLastError();
@@ -2663,7 +2675,7 @@ struct EngramTp3Runtime::Impl {
             e = fp8_ws.gemm_bf16_out(d_embed_global, weights.wkv, d_wkv_out, M_graph, s);
             if (e != cudaSuccess) return e;
         }
-        auto gate = engram_gpu_fast() && M_graph <= 16 ? engram_gate_small : engram_gate_kernel;
+        auto gate = engram_gpu_fast() && M_graph <= compact_max_m() ? engram_gate_small : engram_gate_kernel;
         gate<<<M_graph * 4, 256, 0, s>>>(h_stream, d_wkv_out, weights.q_weight, weights.k_weight, M_graph);
         return cudaGetLastError();
     }

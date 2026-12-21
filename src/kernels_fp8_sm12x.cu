@@ -822,7 +822,15 @@ static LtEntry* get_lt_entry(WsState* im, const LtKey& key, cudaError_t& err) {
         ok &= cublasLtMatrixLayoutCreate(&e.ldB, CUDA_R_8F_E4M3, key.K, key.M, key.ldB) == 0;
         ok &= cublasLtMatrixLayoutCreate(&e.ldC, ct, key.N, key.M, key.ldC) == 0;
     }
-    if (ok && key.M > MAX_VERIFY_ROWS && im->tuned.size()) {
+    // Wave 69-A r6: prewarm_tp4 only tunes m in {1024,2048,4096,8192,16384}.
+    // For M<=512 (e.g. RC4 J=140, RC8 J=280), tuned.find() fell back to bucket(m)=1024,
+    // forcing a large-tile algo that was 6-12x slower (wq_b 28.0 vs 12.2 ms!).
+    // Skip tuned.find below DSV41_W69_LT_TUNED_MIN_M (default 513) so stock cuBLASLt heuristics run.
+    static const int lt_tuned_min_m = [] {
+        const char* v = std::getenv("DSV41_W69_LT_TUNED_MIN_M");
+        return (v && *v) ? std::atoi(v) : 513;
+    }();
+    if (ok && key.M > MAX_VERIFY_ROWS && key.M >= lt_tuned_min_m && im->tuned.size()) {
         // A new layer changes scale addresses, not the validated layout.
         // Resolve the winner once per descriptor, with no request-time tuning.
         try {
@@ -2449,12 +2457,17 @@ static cudaError_t gemm_prequant_impl(WsState* im, const uint8_t* x_fp8, const u
         const char* ev = std::getenv("DSV41_W68_FP8H_MAX_M");
         return (ev && *ev) ? std::atoi(ev) : 64;
     }();
+    static const int w69_fp8h_k5120_max_m = []() {
+        const char* ev = std::getenv("DSV41_W69_FP8H_K5120_MAX_M");
+        if (ev && *ev) return std::atoi(ev);
+        return v2_fp8h::fp8h_sa_enabled() ? 48 : 24;
+    }();
     static const bool w68_skip_mx_m33 = []() {
         const char* ev = std::getenv("DSV41_W68_SKIP_MX_M33");
         return ev && *ev && std::atoi(ev) != 0;
     }();
     if (im->invariant_lt && w.fp8h && w.fp8h->valid() && M >= 1 && M <= w68_fp8h_max_m
-            && (M <= 24 || K != 5120)) {
+            && (M <= w69_fp8h_k5120_max_m || K != 5120)) {
         const int32_t* skip_sp = skip_step ? &skip_step->start_pos : nullptr;
         const size_t f32_cap = im->f32_out_bytes / sizeof(float);
         cudaError_t fe = out_dtype

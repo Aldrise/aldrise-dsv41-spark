@@ -1893,7 +1893,10 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
                                      int max_fork_depth = 2,
                                      float swap_tail_thr = 0.0f,
                                      float rem_gamma = 0.0f,
-                                     float rem_gate = 0.0f) {
+                                     float rem_gate = 0.0f,
+                                     float pad_min_p = -1.0f,
+                                     int lead_cap_gap = 0,
+                                     int lead_cap_max_add = 3) {
     const int B = int(in.size());
     out.assign(size_t(B), WfTreeSlotOutput{});
     if (B <= 0) return 0;
@@ -1928,12 +1931,12 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
     }
 
     int max_rem = 0;
-    if (rem_gamma > 0.0f || rem_gate > 0.0f) {
+    if (rem_gamma > 0.0f || rem_gate > 0.0f || lead_cap_gap > 0) {
         for (int i = 0; i < B; ++i)
             if (in[size_t(i)].remaining > max_rem) max_rem = in[size_t(i)].remaining;
     }
     int total = B;
-    auto pick_best = [&](float min_score) -> bool {
+    auto pick_best = [&](float min_score, bool ignore_lead_cap = false) -> bool {
         int best_slot = -1;
         float best_score = -1.0f;
         CandNode best_cand{};
@@ -1946,6 +1949,10 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
             const auto& sw = st[size_t(i)];
             const int added = int(sw.nodes.size()) - 1;
             if (added >= si.max_v || added >= kMaxDraftPerSlot) continue;
+            if (!ignore_lead_cap && lead_cap_gap > 0 && max_rem > 0 && si.remaining > 0 &&
+                (max_rem - si.remaining) >= lead_cap_gap && added >= lead_cap_max_add) {
+                continue;
+            }
             const float w_rem = (rem_gamma > 0.0f && max_rem > 0 && si.remaining > 0)
                 ? std::pow(float(si.remaining) / float(max_rem), rem_gamma)
                 : 1.0f;
@@ -2036,25 +2043,80 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
         if (!pick_best(wf_min_p)) break;
     }
     if (pad_to_bucket && total < M_budget) {
-        static const int kBuckets[] = {8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64};
-        int target = 0;
+        static const int kBuckets[] = {8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64};
+        int target = 0, lo_bk = 0;
         for (int bk : kBuckets) {
+            if (bk <= total) lo_bk = bk;
             if (bk >= total) { target = bk; break; }
         }
         target = std::min(target ? target : total, M_budget);
+        const float pf = (pad_min_p >= 0.0f) ? pad_min_p : wf_min_p;
         while (total < target) {
-            if (!pick_best(0.0f)) break;
+            if (!pick_best(pf, false)) break;
+        }
+        // If rem_gate/pad_min_p stopped short of target, snap down to lo_bk by
+        // dropping lowest weighted-EV leaves (zero extra CUDA graph captures,
+        // zero dead-token MoE expert bloat).
+        while (total < target && lo_bk >= B && total > lo_bk) {
+            int drop_s = -1, drop_idx = -1;
+            float worst = 1e30f;
+            for (int i = 0; i < B; ++i) {
+                const auto& sw = st[size_t(i)];
+                const float wi = (rem_gamma > 0.0f && max_rem > 0 && in[size_t(i)].remaining > 0)
+                    ? std::pow(float(in[size_t(i)].remaining) / float(max_rem), rem_gamma)
+                    : 1.0f;
+                for (int r = 1; r < int(sw.nodes.size()); ++r) {
+                    bool has_child = false;
+                    for (const auto& nd : sw.nodes) {
+                        if (nd.parent == r) { has_child = true; break; }
+                    }
+                    if (has_child) continue;
+                    const float sc = sw.nodes[size_t(r)].gain * wi;
+                    if (sc < worst) { worst = sc; drop_s = i; drop_idx = r; }
+                }
+            }
+            if (drop_s < 0) break;
+            auto& sw = st[size_t(drop_s)];
+            if (!sw.nodes[size_t(drop_idx)].is_fork) {
+                for (int j = 0; j < sw.chain_added; ++j) {
+                    if (sw.chain_node[j] == drop_idx) {
+                        sw.chain_node[j] = -1;
+                        if (j == sw.chain_added - 1) sw.chain_added--;
+                        break;
+                    }
+                }
+            } else {
+                const int par = sw.nodes[size_t(drop_idx)].parent;
+                if (par == 0 && sw.alt_root_added &&
+                    sw.nodes[size_t(drop_idx)].tok == in[size_t(drop_s)].alt_root_tok) {
+                    sw.alt_root_added = false;
+                } else {
+                    for (int j = 0; j < kMaxDraftPerSlot; ++j) {
+                        if (sw.fork_added[j] &&
+                            ((j == 0 && par == 0) || (j > 0 && par == sw.chain_node[j - 1])) &&
+                            sw.nodes[size_t(drop_idx)].tok == in[size_t(drop_s)].top2_tok[j]) {
+                            sw.fork_added[j] = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            sw.nodes.erase(sw.nodes.begin() + drop_idx);
+            for (auto& nd : sw.nodes) if (nd.parent > drop_idx) nd.parent--;
+            for (int j = 0; j < sw.chain_added; ++j) if (sw.chain_node[j] > drop_idx) sw.chain_node[j]--;
+            --total;
         }
     }
 
-    // Wave 66: In-row zero-extra-row branching — trade dead tail chain rows
+    // Wave 66/69-A: In-row zero-extra-row branching — trade dead tail chain rows
     // (p_surv < swap_tail_thr, no children) for higher-EV rank-2 sibling forks
-    // at identical total_rows (lower unique MoE experts AND higher E[acc/rnd]).
+    // at identical total_rows (respecting LRPT rem_gamma weighting).
     if (enable_forks && swap_tail_thr > 0.0f) {
         const int max_fj_cap = std::max(1, max_fork_depth);
         for (int iter = 0; iter < B; ++iter) {
             int tail_s = -1, tail_idx = -1;
             float worst_p = swap_tail_thr;
+            float worst_w = 1e30f;
             for (int i = 0; i < B; ++i) {
                 const auto& sw = st[size_t(i)];
                 if (sw.chain_added < 2) continue;
@@ -2067,16 +2129,26 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
                 }
                 if (has_child) continue;
                 const float ps = sw.chain_psurv[cj];
-                if (ps < worst_p) { worst_p = ps; tail_s = i; tail_idx = nidx; }
+                const float wi = (rem_gamma > 0.0f && max_rem > 0 && in[size_t(i)].remaining > 0)
+                    ? std::pow(float(in[size_t(i)].remaining) / float(max_rem), rem_gamma)
+                    : 1.0f;
+                if (ps < swap_tail_thr && (ps * wi) < worst_w) {
+                    worst_p = ps; worst_w = ps * wi; tail_s = i; tail_idx = nidx;
+                }
             }
             if (tail_s < 0) break;
             int fk_s = -1, fk_j = -1;
-            float best_gain = worst_p;
+            float best_gain = worst_w;
             for (int i = 0; i < B; ++i) {
                 const auto& si = in[size_t(i)];
                 const auto& sw = st[size_t(i)];
                 const int added_eff = int(sw.nodes.size()) - 1 - (i == tail_s ? 1 : 0);
                 if (added_eff >= si.max_v || added_eff >= kMaxDraftPerSlot) continue;
+                if (lead_cap_gap > 0 && max_rem > 0 && si.remaining > 0 &&
+                    (max_rem - si.remaining) >= lead_cap_gap && added_eff >= lead_cap_max_add) continue;
+                const float wi = (rem_gamma > 0.0f && max_rem > 0 && si.remaining > 0)
+                    ? std::pow(float(si.remaining) / float(max_rem), rem_gamma)
+                    : 1.0f;
                 const int lim_j = std::min(max_fj_cap, sw.chain_added - (i == tail_s ? 1 : 0));
                 for (int fj = 0; fj < lim_j; ++fj) {
                     if (sw.fork_added[fj] || !si.has_top2[fj]) continue;
@@ -2087,7 +2159,7 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
                     const float p_par = (fj == 0) ? 1.0f : sw.chain_psurv[fj - 1];
                     const float p1 = si.chain_pstep[fj];
                     const float g = p_par * std::max(0.0f, 1.0f - p1) * wf_fork_prob_given_miss(p1, si.chain_gap[fj]);
-                    if (g > best_gain) { best_gain = g; fk_s = i; fk_j = fj; }
+                    if (g > worst_p && (g * wi) > best_gain) { best_gain = g * wi; fk_s = i; fk_j = fj; }
                 }
             }
             if (fk_s < 0) break;
