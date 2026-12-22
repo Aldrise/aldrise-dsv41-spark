@@ -1275,6 +1275,9 @@ public:
     // the completed pinned buffers in with zero wait.
     void prefetch_next_chunk_nvme(const int32_t* next_tokens, int next_start, int next_M);
     cudaError_t prefill_record_tokens(const int32_t* host_tokens, int start_pos, int M, cudaStream_t s);
+    // On while one step holds several users' prompts: each user's table rows are
+    // then fetched on its own turn.
+    void set_packed(bool on);
     // Wave 28: export/import compressed token history for multi-slot prefix isolation.
     bool prefix_export(std::vector<int32_t>& out, int length) const;
     cudaError_t prefix_import(const std::vector<int32_t>& src, int length, cudaStream_t s);

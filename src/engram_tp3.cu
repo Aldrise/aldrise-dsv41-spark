@@ -1020,6 +1020,7 @@ struct EngramTp3Runtime::Impl {
     struct PrefetchBuf {
         std::future<bool> fut;
         int start = -1, M = -1;
+        uint64_t key = 0;  // which text the rows are for, see text_key()
         size_t n = 0;
         bool unpublished = false;
         bool bulk_pending = false;
@@ -1033,6 +1034,28 @@ struct EngramTp3Runtime::Impl {
         std::vector<uint64_t> miss;
     };
     PrefetchBuf pfb[2][2];
+    bool packed = false;  // several users' prompts in this step
+
+    // Rows depend on the M mapped tokens and the three before them. Start and
+    // length are not enough to tell two users' buffers apart.
+    template <class At>
+    static uint64_t text_key(int start, int M, At at) {
+        uint64_t h = 0x9e3779b97f4a7c15ull ^ (uint64_t(uint32_t(start)) << 32 | uint32_t(M));
+        for (int p = start - 3; p < start + M; ++p) {
+            h ^= uint32_t(p < 0 ? -1 : at(p));
+            h *= 0xff51afd7ed558ccdull;
+            h ^= h >> 32;
+        }
+        return h;
+    }
+    // The text now recorded at [start, start + M) for the selected user.
+    uint64_t word_key(int start, int M) const {
+        const int32_t* h = hist_ptr();
+        return text_key(start, M, [&](int p) { return h[size_t(p)]; });
+    }
+    static bool holds(const PrefetchBuf& p, int start, int M, uint64_t key) {
+        return p.fut.valid() && p.start == start && p.M == M && p.key == key;
+    }
     int active_buf[2] = {0, 0};
     std::mutex shadow_mu[2];
     // Launch-order ticket lock for the single-job PreadPool: current-chunk
@@ -1313,7 +1336,9 @@ struct EngramTp3Runtime::Impl {
         }
     }
 
-    void compute_hash_from_hist(int slot, int start_pos, int M, uint32_t* out) const {
+    void compute_hash_from_hist(int slot, int start_pos, int M, uint32_t* out,
+                                const int32_t* hist = nullptr) const {
+        if (!hist) hist = hist_ptr();
         for (int r = 0; r < M; ++r) {
             int32_t pos = int32_t(start_pos + r);
             int32_t t[4];
@@ -1321,7 +1346,7 @@ struct EngramTp3Runtime::Impl {
             for (int shift = 0; shift < 4; ++shift) {
                 int32_t p = pos - shift;
                 int32_t c = -1;
-                if (p >= 0 && p < hist_cap) c = hist_ptr()[size_t(p)];
+                if (p >= 0 && p < hist_cap) c = hist[size_t(p)];
                 blocked = blocked || (pos < shift) || (p < 0) || (c < 0);
                 t[shift] = blocked ? pad_comp_id : c;
             }
@@ -1850,7 +1875,8 @@ struct EngramTp3Runtime::Impl {
 
     bool prepare_slot_bulk_in(int slot, int b, const int32_t* host_tokens, int start_pos,
                               int M, bool provisional, size_t& out_n, uint64_t ticket,
-                              const int32_t* prev3 = nullptr) {
+                              const int32_t* prev3 = nullptr,
+                              const int32_t* hist = nullptr) {
         pf_wait_turn(ticket);
         struct Guard {
             Impl* self; uint64_t ticket;
@@ -1858,7 +1884,7 @@ struct EngramTp3Runtime::Impl {
         } guard{this, ticket};
         PrefetchBuf& p = pfb[slot][b];
         if (provisional) compute_hash_provisional(slot, host_tokens, start_pos, M, p.h_hash, prev3);
-        else compute_hash_from_hist(slot, start_pos, M, p.h_hash);
+        else compute_hash_from_hist(slot, start_pos, M, p.h_hash, hist);
         {
             std::lock_guard<std::mutex> lk(shadow_mu[slot]);
             if (!gather_misses(slot, p.h_hash, size_t(M) * ENGRAM_HASH_COLS, p.miss)) return false;
@@ -1913,13 +1939,20 @@ struct EngramTp3Runtime::Impl {
                 if (pp >= 0 && pp < hist_cap) prev3[3 - back] = h[size_t(pp)];
             }
         }
+        // The worker may start after another user is selected.
+        const int32_t* hist = !provisional ? hist_ptr() : nullptr;
+        p.key = !provisional ? word_key(start_pos, M)
+            : text_key(start_pos, M, [&](int q) {
+                  return q < start_pos ? prev3[size_t(3 - (start_pos - q))]
+                                       : map_token(host_tokens[q - start_pos]);
+              });
         p.fut = std::async(std::launch::async,
-                           [this, slot, b, owned = std::move(owned_tokens), prev3,
+                           [this, slot, b, hist, owned = std::move(owned_tokens), prev3,
                             start_pos, M, provisional, ticket]() -> bool {
             size_t n = 0;
             const int32_t* tok_ptr = provisional ? owned.data() : nullptr;
             const int32_t* prev_ptr = provisional ? prev3.data() : nullptr;
-            bool ok = prepare_slot_bulk_in(slot, b, tok_ptr, start_pos, M, provisional, n, ticket, prev_ptr);
+            bool ok = prepare_slot_bulk_in(slot, b, tok_ptr, start_pos, M, provisional, n, ticket, prev_ptr, hist);
             pfb[slot][b].n = n;
             return ok;
         });
@@ -1927,12 +1960,16 @@ struct EngramTp3Runtime::Impl {
 
     void launch_slot_prefetch_async(int slot, int start_pos, int M) {
         if (files[slot].fd < 0 || M <= 0 || M > max_rows) return;
+        // One buffer pair serves one user. Fetching for each user here would
+        // throw away the rows just fetched for the one before.
+        if (packed) return;
+        const uint64_t key = word_key(start_pos, M);
         const int b = active_buf[slot];
         PrefetchBuf& p = pfb[slot][b];
-        if (p.fut.valid() && p.start == start_pos && p.M == M) return;
+        if (holds(p, start_pos, M, key)) return;
         const int other = b ^ 1;
         PrefetchBuf& q = pfb[slot][other];
-        if (q.fut.valid() && q.start == start_pos && q.M == M) {
+        if (holds(q, start_pos, M, key)) {
             drain_pfb(slot, b, true);
             active_buf[slot] = other;
             return;
@@ -1951,8 +1988,7 @@ struct EngramTp3Runtime::Impl {
         for (int slot = 0; slot < 2; ++slot) {
             if (files[slot].fd < 0) continue;
             const int b = active_buf[slot] ^ 1;
-            PrefetchBuf& p = pfb[slot][b];
-            if (p.fut.valid() && p.start == next_start && p.M == next_M) continue;
+            // Fetch again rather than keep another text's rows.
             drain_pfb(slot, b, true);
             launch_prefetch_in(slot, b, next_tokens, next_start, next_M, true);
         }
@@ -2038,13 +2074,17 @@ struct EngramTp3Runtime::Impl {
         cudaError_t e = cudaMemcpyAsync(d_hist_ptr() + start_pos, src,
                                         size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) return e;
+        // With several users in one step, each one's rows are read when its turn
+        // comes: prepare_sp_local() finds no match and takes the direct path.
+        if (packed) return e;
+        const uint64_t key = word_key(start_pos, M);
         // Swap in a completed chunk-ahead prefetch for both slots, or launch
         // the current-chunk prefetches (slot 0 = L1, slot 1 = L14) together.
         for (int slot = 0; slot < 2; ++slot) {
             int match = -1;
             for (int b = 0; b < 2; ++b) {
                 PrefetchBuf& p = pfb[slot][b];
-                if (p.fut.valid() && p.start == start_pos && p.M == M) { match = b; break; }
+                if (holds(p, start_pos, M, key)) { match = b; break; }
             }
             if (match >= 0) {
                 if (match != active_buf[slot]) {
@@ -2075,7 +2115,7 @@ struct EngramTp3Runtime::Impl {
         size_t n_miss = 0;
         const int abuf = active_buf[slot];
         PrefetchBuf& pb = pfb[slot][abuf];
-        if (pb.fut.valid() && pb.start == start_pos && pb.M == M) {
+        if (holds(pb, start_pos, M, word_key(start_pos, M))) {
             const bool ok = pb.fut.get();
             pb.fut = std::future<bool>();
             if (!ok) return cudaErrorUnknown;
@@ -2124,7 +2164,7 @@ struct EngramTp3Runtime::Impl {
         size_t n_miss = 0;
         const int abuf = active_buf[slot];
         PrefetchBuf& pb = pfb[slot][abuf];
-        if (pb.fut.valid() && pb.start == start_pos && pb.M == M) {
+        if (holds(pb, start_pos, M, word_key(start_pos, M))) {
             const bool ok = pb.fut.get();
             pb.fut = std::future<bool>();
             if (!ok) return cudaErrorUnknown;
@@ -2735,6 +2775,10 @@ cudaError_t EngramTp3Runtime::prefix_import(const std::vector<int32_t>& src, int
 cudaError_t EngramTp3Runtime::prefill_record_tokens(const int32_t* host_tokens, int start_pos, int M, cudaStream_t s) {
     if (!impl_) return cudaErrorNotReady;
     return impl_->record_tokens(host_tokens, start_pos, M, s);
+}
+
+void EngramTp3Runtime::set_packed(bool on) {
+    if (impl_) impl_->packed = on;
 }
 
 void EngramTp3Runtime::prefetch_next_chunk_nvme(const int32_t* next_tokens, int next_start, int next_M) {

@@ -242,6 +242,11 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     comm.set_prefill_rows(Mpack);
 
     // Record engram token history and embed packed local rows.
+    struct PackedWords {
+        EngramTp3Runtime& e;
+        ~PackedWords() { e.set_packed(false); }
+    } packed_words{engram};
+    engram.set_packed(true);
     for (int s = 0; s < nslots; ++s) {
         const int bank = cmd.slots[s].bank;
         engram.select_slot(bank);
