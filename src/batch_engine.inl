@@ -1194,13 +1194,9 @@ void batch_run_exclusive(const batch::RequestPtr& req, int64_t /*t_ms*/) {
                                     &BatchExclusiveAdapter::on_token, &adapter);
     excl_save_warm_b0_req_ = false;
     if (ok && batch_warm_valid_[0]) batch_warm_salt_[0] = req->cfg.cache_salt;
-    if (think_fix && ok && req->cfg.prefix_cache && !req->cfg.echo_logprobs &&
-        int(host_seq.size()) >= prefix::minimum) {
-        batch_live_tokens_[0] = host_seq;
-        batch_live_salt_[0] = req->cfg.cache_salt;
-        batch_live_valid_[0] = true;
-        batch_ctx_[0].host_seq = host_seq;
-    }
+    // Do not record the finished chat for reuse here. Only rank 0 could: the others get no
+    // bank number with a solo request, so they would refuse the follow-up and stop.
+    // The prompt snapshot saved on every rank still gives the follow-up its reuse.
     const double elapsed = now_ms() - t0;
 
     req->metrics.prompt_tokens = gm.prompt_tokens ? gm.prompt_tokens : P;
@@ -1367,6 +1363,10 @@ bool batch_warm_restore_local(const batch::BatchSlotPlan& p, int32_t* out_anchor
     bc.top_k = top_k_;
     bc.seed = p.seed;
     bc.host_seq = batch_warm_tokens_[bank];
+    // The bank is back at the end of its prompt, so the longer chat recorded for it is gone.
+    batch_live_valid_[bank] = false;
+    batch_live_tokens_[bank].clear();
+    batch_live_salt_[bank].clear();
     batch_sam_reset_bank(bank);
     batch_sam_commit_bank(bank, bc.host_seq);
     bc.prompt_len = p.pos;
