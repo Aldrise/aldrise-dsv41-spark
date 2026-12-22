@@ -1150,6 +1150,11 @@ public:
         int tp_size = 0;
     };
     V2IndexView v2_index_view(int layer_id) const;
+    // First local row of the current V2 layer inside the reading step. Layers
+    // that reuse an earlier layer's selected rows skip more of the step than
+    // it did, so writer and reader must use the step's row numbers. 0 = both
+    // start at the first row they keep.
+    void v2_set_list_row(int local_row);
     // Legacy Higham-screened page indexer (select_index_rows path).
     cudaError_t v2_index_legacy(int layer_id, const LayerAttnWeights& attn, int chunk_start,
                                 int tp_rank, int M, int local_valid, bool keys_only,

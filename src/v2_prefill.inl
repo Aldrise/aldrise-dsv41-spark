@@ -606,6 +606,13 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
     // operate on the retained compact suffix [skip, M) described by
     // prefill_rows::skip (V1 contract, cyclic ownership preserved since
     // skip is a multiple of 256).
+    // L21-23, 25-27, 29-31, 33-35 and 37-39 reuse the rows selected at L20, 24,
+    // 28, 32 and 36. Address those lists in full chunk coordinates (as V1 does),
+    // since each later layer keeps a shorter suffix.
+    struct ListRowReset {
+        NsaMhcState& state;
+        ~ListRowReset() { state.v2_set_list_row(0); }
+    } list_row_reset{nsa_state};
     bool norm_pending = false;
     for (int l = 0; l < layers_run; ++l) {
         const auto& w = weights.layers[l];
@@ -615,6 +622,7 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
         const int w2_bands = w2_bands_env ? w2_bands_env : (rows_pad <= 8192 ? 8 : 4);
         const int j_off = asym ? rmap.local_rows(rank, skip) : skip / 4;
         const int loc_rows = local_valid - j_off;
+        nsa_state.v2_set_list_row(j_off);
         const int loc_pad = asym ? v2_rank_map_loc_pad(rmap, rows_pad) : rows_pad / 4;
         const bool keys_only = prompt_rows && !last_chunk && l >= CANDIDATE_SOURCE_L && l + 1 == layers_run;
         const bool x_preq = x_mx_next;

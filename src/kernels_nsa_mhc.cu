@@ -338,6 +338,7 @@ struct W70NsaImplBase {
     uint32_t *d_par_topk_scratch_ = nullptr;
     int par_topk_max_rows_ = 0;
     int par_topk_pos_hint_ = -1;
+    int v2_list_row_ = 0;
     w65_union::UnionScratch union_scratch_{};
     struct V2AttnBuf {
         int max_rows_pad = 0;
@@ -6240,6 +6241,10 @@ cudaError_t NsaMhcState::v2_attn_state(int layer_id, const LayerAttnWeights& att
     return cudaGetLastError();
 }
 
+void NsaMhcState::v2_set_list_row(int local_row) {
+    if (impl_) impl_->v2_list_row_ = local_row;
+}
+
 NsaMhcState::V2IndexView NsaMhcState::v2_index_view(int layer_id) const {
     V2IndexView v;
     if (!impl_) return v;
@@ -6252,7 +6257,7 @@ NsaMhcState::V2IndexView NsaMhcState::v2_index_view(int layer_id) const {
     v.score_words = im->score_words;
     v.cand_mask = im->d_cand_mask_;
     v.cand_local = im->v2.cand_local;
-    v.topk = im->d_topk_idxs_;
+    v.topk = im->d_topk_idxs_ + (size_t)im->v2_list_row_ * INDEX_TOPK;
     v.max_rows = im->max_rows;
     v.max_seq_len = im->max_seq_len;
     v.tp_rank = im->tp_rank;
@@ -6271,7 +6276,7 @@ cudaError_t NsaMhcState::v2_index_legacy(int layer_id, const LayerAttnWeights& a
     const int ratio = attn.compress_ratio;
     const int bank = layer_kv_bank(layer_id);
     if (bank < 0 || !im->cur_index_k(bank)) return cudaErrorInvalidValue;
-    if (local_row_off < 0 || local_row_off + local_valid > im->v2.local_cap)
+    if (local_row_off < 0 || im->v2_list_row_ + local_row_off + local_valid > im->v2.local_cap)
         return cudaErrorInvalidValue;
     const int mask_bytes = sp_mask_bytes(full_end >= 0 ? full_end : chunk_start + M);
     const bool source = (layer_id == CANDIDATE_SOURCE_L);
@@ -6282,7 +6287,7 @@ cudaError_t NsaMhcState::v2_index_legacy(int layer_id, const LayerAttnWeights& a
                            : im->d_cand_mask_ + (size_t)row_skip * mask_bytes;
     const __nv_bfloat16* iq = im->d_iq_ + (size_t)local_row_off * INDEX_HEADS * INDEX_HEAD_DIM;
     const float* iw = im->d_iw_ + (size_t)local_row_off * INDEX_HEADS;
-    int32_t* topk = im->d_topk_idxs_ + (size_t)local_row_off * INDEX_TOPK;
+    int32_t* topk = im->d_topk_idxs_ + (size_t)(im->v2_list_row_ + local_row_off) * INDEX_TOPK;
     const size_t scratch_bytes = im->attn_out_elems * sizeof(__nv_bfloat16);
     cudaError_t e = select_index_rows(panel, layer_id, ratio, im->max_seq_len, nullptr,
                                       iq, iw, im->cur_index_k(bank), nullptr,
@@ -6304,7 +6309,7 @@ cudaError_t NsaMhcState::v2_attn_apply(int layer_id, const LayerAttnWeights& att
                                        __nv_bfloat16* out_local, cudaStream_t s, int local_row_off,
                                        bool q_precomputed) {
     if (!impl_ || local_valid < 0 || local_row_off < 0 ||
-        local_row_off + local_valid > impl_->v2.local_cap)
+        impl_->v2_list_row_ + local_row_off + local_valid > impl_->v2.local_cap)
         return cudaErrorInvalidValue;
     if (local_valid == 0) return cudaSuccess;
     if (!out_local || !attn.wq_b_full.weight || !attn.wo_a_full.weight || !attn.wo_b_full.weight)
@@ -6325,7 +6330,7 @@ cudaError_t NsaMhcState::v2_attn_apply(int layer_id, const LayerAttnWeights& att
     if (!q_precomputed && gemm_m > local_valid)
         cudaMemsetAsync(const_cast<__nv_bfloat16*>(qr) + (size_t)local_valid * Q_LORA_RANK, 0,
                         (size_t)(gemm_m - local_valid) * Q_LORA_RANK * 2, s);
-    const int32_t* ids = (ratio > 0) ? im->d_topk_idxs_ + (size_t)local_row_off * INDEX_TOPK : nullptr;
+    const int32_t* ids = (ratio > 0) ? im->d_topk_idxs_ + (size_t)(im->v2_list_row_ + local_row_off) * INDEX_TOPK : nullptr;
     V2RowPos attn_rp = v2_row_pos_for(im->v2.rank_map, chunk_start, tp_rank,
                                       chunk_start + tp_rank, 4);
     static const int pf_woa_fp4_max_l = [] {
