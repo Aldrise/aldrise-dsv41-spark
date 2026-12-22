@@ -20,6 +20,7 @@ RDMA_PORT="${ALDRISE_RDMA_PORT:-29540}"
 REMOTE_DIR="${ALDRISE_REMOTE_DIR:-$REPO_DIR}"
 STARTUP_TIMEOUT="${ALDRISE_STARTUP_TIMEOUT:-360}"
 BIN_NAME="aldrise_dsv41_v2"
+BIN_MATCH="(^|[[:space:]]|/)bin/[${BIN_NAME:0:1}]${BIN_NAME:1}([[:space:]]|\$)"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -108,7 +109,7 @@ case "$ACTION" in
     IFS=',' read -r -a NODES <<< "$NODES_CSV"
     for h in "${NODES[@]}"; do
       echo "[stop] $h"
-      run_on_host "$h" "pkill -x ${BIN_NAME} || true; sleep 0.5; pkill -9 -x ${BIN_NAME} || true"
+      run_on_host "$h" "pkill -f '${BIN_MATCH}' || true; sleep 0.5; pkill -9 -f '${BIN_MATCH}' || true"
     done
     ;;
 
@@ -118,7 +119,7 @@ case "$ACTION" in
     for idx in "${!NODES[@]}"; do
       h="${NODES[$idx]}"
       echo "=== Rank $idx ($h) ==="
-      run_on_host "$h" "pgrep -a -x ${BIN_NAME} || echo '  (stopped)'; free -h | awk 'NR==2{print \"  UMA: used=\"\$3\" avail=\"\$7}'"
+      run_on_host "$h" "pgrep -af '${BIN_MATCH}' || echo '  (stopped)'; free -h | awk 'NR==2{print \"  UMA: used=\"\$3\" avail=\"\$7}'"
     done
     ;;
 
@@ -146,7 +147,7 @@ case "$ACTION" in
     ENV_OVERRIDES_JSON="$(python3 -c 'import json, os; print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("DSV41_")}))')"
 
     for h in "${NODES[@]}"; do
-      run_on_host "$h" "pkill -x ${BIN_NAME} || true; sleep 0.5; pkill -9 -x ${BIN_NAME} || true"
+      run_on_host "$h" "pkill -f '${BIN_MATCH}' || true; sleep 0.5; pkill -9 -f '${BIN_MATCH}' || true"
     done
 
     for rank in "${!NODES[@]}"; do
