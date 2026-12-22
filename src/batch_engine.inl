@@ -95,7 +95,9 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                                     const int32_t* tokens,
                                     std::vector<int32_t>& anchors) {
     anchors.clear();
-    if (!batch::validate_batch_cmd(cmd) || cmd.op != batch::kBatchOpPrefillPacked)
+    const bool is_chunk = (cmd.op == batch::kBatchOpPrefillPackedChunk);
+    if (!batch::validate_batch_cmd(cmd) ||
+        (cmd.op != batch::kBatchOpPrefillPacked && !is_chunk))
         return false;
     if (!v2_enabled || !v2.ring || !v2.weights_packed) return false;
     const int nslots = int(cmd.n_slots);
@@ -105,12 +107,28 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     if (!rmap.balanced) return false;
 
     int L[8] = {}, P[8] = {}, G[8] = {}, J[8] = {}, tok_off[8] = {};
+    int chunk_start[8] = {}, end_pos[8] = {}, prompt_len[8] = {}, banks_arr[8] = {};
+    bool first_chunk[8] = {}, last_chunk[8] = {};
+    bool any_last = false, all_start_zero = true;
+    int min_rem = 0x3fffffff;
     int total_tokens = 0;
     for (int s = 0; s < nslots; ++s) {
         const auto& p = cmd.slots[s];
         if (!p.active || p.bank < 0 || p.bank >= batch_max_) return false;
+        banks_arr[s] = p.bank;
         L[s] = int(p.rows);
         if (L[s] <= 0) return false;
+        chunk_start[s] = is_chunk ? int(p.pos) : 0;
+        if (chunk_start[s] < 0 || (chunk_start[s] & 3) != 0) return false;
+        if (chunk_start[s] != 0) all_start_zero = false;
+        first_chunk[s] = !is_chunk || (p.flags & batch::kPlanFlagFirstChunk) != 0;
+        last_chunk[s] = !is_chunk || (p.flags & batch::kPlanFlagLastChunk) != 0;
+        if (last_chunk[s]) any_last = true;
+        end_pos[s] = chunk_start[s] + L[s];
+        if (end_pos[s] > cfg.max_seq_len) return false;
+        prompt_len[s] = (is_chunk && p.row_offset > 0) ? int(p.row_offset) : end_pos[s];
+        if (prompt_len[s] < end_pos[s]) prompt_len[s] = end_pos[s];
+        if (!last_chunk[s]) min_rem = std::min(min_rem, prompt_len[s] - end_pos[s]);
         P[s] = (L[s] + 3) & ~3;
         tok_off[s] = total_tokens;
         total_tokens += L[s];
@@ -119,7 +137,7 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     for (int s = 0; s < nslots; ++s) {
         G[s] = Mpack; J[s] = G[s] / 4; Mpack += P[s];
     }
-    if (Mpack > v2.cap || Mpack > 4096) return false;
+    if (Mpack > v2.cap || (!is_chunk && Mpack > 4096)) return false;
     extern thread_local bool w49_short_pack;
     static const bool native_tiles = [] {
         const char* e = std::getenv("DSV41_W49_PACK_NATIVE");
@@ -129,15 +147,20 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         bool old = w49_short_pack;
         ~PanelGuard() { w49_short_pack = old; }
     } panel_guard;
-    w49_short_pack = native_tiles;
+    w49_short_pack = native_tiles && !is_chunk;
     for (int sl = 0; sl < nslots; ++sl)
         if (L[sl] > 192) w49_short_pack = false;
     const int J_total = Mpack / 4;
     if (Mpack % 4 || J_total <= 0 || J_total > v2.local_cap) return false;
     if (total_tokens > int(cmd.total_rows) && cmd.total_rows != 0) return false;
 
-    const int layers_run = cfg.num_layers;
+    int layers_run = cfg.num_layers;
     if (layers_run <= 0 || layers_run > NUM_LAYERS) return false;
+    if (!any_last && layers_run == NUM_LAYERS && !std::getenv("DSV41_DEBUG_TRACE") &&
+        (cfg.bounded_prefill || cfg.bounded_rows) && min_rem > 0) {
+        const int omit = prefill_rows::omit(min_rem);
+        if (omit > 0 && omit < NUM_LAYERS) layers_run = NUM_LAYERS - omit;
+    }
     if (checkpoint_prefill) return false;
     v2_prefill_detail::PackedSlotDesc desc{};
     desc.nslots = nslots;
@@ -152,6 +175,7 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     int kept_tail[8] = {}, tail_start[8] = {}, tail_base[8] = {}, tail_n[8] = {};
     int tail_local_need[8] = {};
     for (int s = 0; s < nslots; ++s) {
+        if (!last_chunk[s]) continue;
         kept_tail[s] = std::min(L[s], tap_keep_cap);
         tail_start[s] = L[s] - kept_tail[s];
         tail_base[s] = (tail_start[s] / 4) * 4;
@@ -162,45 +186,55 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     int mask_row_skip[8] = {};
     {
         long long cursor = 0;
+        const long long cap_bytes = (long long)max_rows *
+            (((long long)cfg.max_seq_len + 127) / 128) * 16;
         for (int s = 0; s < nslots; ++s) {
-            const int mbytes = ((L[s] + 127) / 128) * 16;
+            const int mbytes = ((end_pos[s] + 127) / 128) * 16;
             const int skip = int((cursor + mbytes - 1) / mbytes);
             mask_row_skip[s] = skip;
             cursor = (long long)(skip + L[s] + 4) * mbytes + 16;
         }
+        if (cursor > cap_bytes) return false;
     }
 
-    // Reset every selected bank (KV rings, compressed banks, engram history).
+    // Reset banks only on first_chunk (continuation chunks keep bank KV/Engram state).
     for (int s = 0; s < nslots; ++s) {
         const int bank = cmd.slots[s].bank;
-        cudaError_t e = nsa_state.reset_slot(bank, stream);
-        if (!cuda_ok(e, "packed reset_slot")) return false;
-        batch_warm_valid_[bank] = false;
-        batch_warm_tokens_[bank].clear();
-        batch_warm_salt_[bank].clear();
-        batch_live_valid_[bank] = false;
-        batch_live_tokens_[bank].clear();
-        batch_live_salt_[bank].clear();
-        batch_sam_reset_bank(bank);
-        auto keep_req = batch_ctx_[size_t(bank)].request;
-        batch_ctx_[size_t(bank)] = BatchBankCtx{};
-        batch_ctx_[size_t(bank)].request = keep_req;
-        batch_ctx_[size_t(bank)].active = true;
-        batch_ctx_[size_t(bank)].temperature = cmd.slots[s].temperature;
-        batch_ctx_[size_t(bank)].seed = cmd.slots[s].seed;
-        batch_ctx_[size_t(bank)].req_id = keep_req ? keep_req->id : 0;
-        batch_ctx_[size_t(bank)].prompt_len = L[s];
-        engram.select_slot(bank);
-        e = engram.reset_slot_history(bank, stream);
-        if (!cuda_ok(e, "packed engram reset")) return false;
-        if (dspark_active) {
-            e = dspark.reset(stream);
-            if (!cuda_ok(e, "packed dspark reset")) return false;
+        if (first_chunk[s]) {
+            cudaError_t e = nsa_state.reset_slot(bank, stream);
+            if (!cuda_ok(e, "packed reset_slot")) return false;
+            batch_warm_valid_[bank] = false;
+            batch_warm_tokens_[bank].clear();
+            batch_warm_salt_[bank].clear();
+            batch_live_valid_[bank] = false;
+            batch_live_tokens_[bank].clear();
+            batch_live_salt_[bank].clear();
+            batch_sam_reset_bank(bank);
+            auto keep_req = batch_ctx_[size_t(bank)].request;
+            batch_ctx_[size_t(bank)] = BatchBankCtx{};
+            batch_ctx_[size_t(bank)].request = keep_req;
+            batch_ctx_[size_t(bank)].active = true;
+            batch_ctx_[size_t(bank)].temperature = cmd.slots[s].temperature;
+            batch_ctx_[size_t(bank)].top_p = (cmd.slots[s].top_p > 0.0f && cmd.slots[s].top_p <= 1.0f)
+                ? cmd.slots[s].top_p : 1.0f;
+            batch_ctx_[size_t(bank)].top_k = std::max(0, cmd.slots[s].top_k);
+            batch_ctx_[size_t(bank)].seed = cmd.slots[s].seed;
+            batch_ctx_[size_t(bank)].req_id = keep_req ? keep_req->id : 0;
+            batch_ctx_[size_t(bank)].prompt_len = prompt_len[s];
+            engram.select_slot(bank);
+            e = engram.reset_slot_history(bank, stream);
+            if (!cuda_ok(e, "packed engram reset")) return false;
+            if (dspark_active) {
+                e = dspark.reset(stream);
+                if (!cuda_ok(e, "packed dspark reset")) return false;
+            }
+            if (dspark16_active_) {
+                e = dspark16_.reset_bank(bank, stream);
+                if (!cuda_ok(e, "packed dspark16 reset")) return false;
+                dspark16_router_reset(bank);
+            }
         }
         if (dspark16_active_) {
-            e = dspark16_.reset_bank(bank, stream);
-            if (!cuda_ok(e, "packed dspark16 reset")) return false;
-            dspark16_router_reset(bank);
             dspark16_router_observe(bank, tokens + tok_off[s], L[s]);
         }
     }
@@ -211,7 +245,7 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     for (int s = 0; s < nslots; ++s) {
         const int bank = cmd.slots[s].bank;
         engram.select_slot(bank);
-        cudaError_t e = engram.prefill_record_tokens(tokens + tok_off[s], 0, L[s], stream);
+        cudaError_t e = engram.prefill_record_tokens(tokens + tok_off[s], chunk_start[s], L[s], stream);
         if (!cuda_ok(e, "packed engram record")) return false;
     }
     v2_prefill_detail::k_embed_packed_slots<<<J_total, 256, 0, stream>>>(
@@ -300,7 +334,7 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                 const int bank = cmd.slots[s].bank;
                 const int lv = rmap.local_rows(rank, L[s]);
                 engram.select_slot(bank);
-                e = engram.project_sp_rs(slot01, w.engram, fp8_ws, comm, 0, L[s], lv,
+                e = engram.project_sp_rs(slot01, w.engram, fp8_ws, comm, chunk_start[s], L[s], lv,
                                          stream, &ring);
                 if (!cuda_ok(e, "packed engram rs")) return false;
                 e = engram.wkv_gemm_sp(w.engram, fp8_ws, lv, stream);
@@ -345,8 +379,13 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         }
         pp_start(l, 1);
         pa_s(l, 0);
-        e = nsa_state.v2_packed_attn_dense(l, w.attn, fp8_ws, rank, nslots, pJ, pLv,
-                                           J_total, x_abs, stream);
+        if (all_start_zero) {
+            e = nsa_state.v2_packed_attn_dense(l, w.attn, fp8_ws, rank, nslots, pJ, pLv,
+                                               J_total, x_abs, stream);
+        } else {
+            e = w70_v2_packed_attn_dense_off(nsa_state, l, w.attn, fp8_ws, rank, nslots, pJ, pLv,
+                                             chunk_start, J_total, x_abs, stream);
+        }
         if (!cuda_ok(e, "packed v2_attn_prep")) return false;
         pa_e(l, 0);
         pa_s(l, 1);
@@ -407,31 +446,71 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         // Per-slot KV/compressor state + sparse attention (each slot keeps its
         // own bank/window state; q and topk slices are precomputed).
         pa_s(l, 4);
-        for (int s = 0; s < nslots; ++s) {
-            const int bank = cmd.slots[s].bank;
-            const int Ls = L[s], Ps = P[s], Js = J[s], Gs = G[s];
-            const int lv = pLv[s], lp = pLp[s];
-            nsa_state.select_slot(bank);
-            if (w.attn.has_compressor) {
-                const int ratio = w.attn.compress_ratio;
-                e = nsa_state.v2_comp_unpack4(ratio, Ls, Ps, stream, 0, Gs);
-                if (!cuda_ok(e, "packed comp_unpack4")) return false;
-            }
-            e = nsa_state.v2_attn_state(l, w.attn, fp8_ws, 0, rank, Ls, Ps, lv, lp,
-                                        false, true, stream, Gs, 0);
-            if (!cuda_ok(e, "packed v2_attn_state")) return false;
-            if (w.attn.has_indexer && lv > 0) {
-                if (v2.mxfp4_idx) {
-                    e = v2_index_mxfp4(l, w.attn, 0, rank, Ls, lv, false, true, stream,
-                                       mask_row_skip[s], Js, layers_run > 24);
-                } else {
-                    e = nsa_state.v2_index_legacy(l, w.attn, 0, rank, Ls, lv, false, true,
-                                                  stream, mask_row_skip[s], Ls, Js);
+        if (all_start_zero && Mpack <= 4096 && w70_vec_packed_attn_enabled()) {
+            // Wave 70: vectorized 1-launch KV+ring unpack and blockIdx.z=slot sp64 attention
+            // (cuts 960 serial per-slot launches -> 120 across 40L short prefill).
+            e = w70_v2_packed_attn_kv_ring_vec(nsa_state, l, nslots, banks_arr, L, G, pLp, stream);
+            if (!cuda_ok(e, "packed w70 kv_ring_vec")) return false;
+            if (w.attn.has_compressor || w.attn.has_indexer) {
+                for (int s = 0; s < nslots; ++s) {
+                    const int bank = cmd.slots[s].bank;
+                    const int Ls = L[s], Ps = P[s], Js = J[s], Gs = G[s];
+                    const int lv = pLv[s];
+                    nsa_state.select_slot(bank);
+                    if (w.attn.has_compressor) {
+                        const int ratio = w.attn.compress_ratio;
+                        e = nsa_state.v2_comp_unpack4(ratio, Ls, Ps, stream, 0, Gs);
+                        if (!cuda_ok(e, "packed comp_unpack4")) return false;
+                        e = w70_v2_packed_comp_state_only(nsa_state, l, w.attn, fp8_ws, Ls, stream);
+                        if (!cuda_ok(e, "packed w70 comp_state")) return false;
+                    }
+                    if (w.attn.has_indexer && lv > 0) {
+                        if (v2.mxfp4_idx) {
+                            e = v2_index_mxfp4(l, w.attn, 0, rank, Ls, lv, false, true, stream,
+                                               mask_row_skip[s], Js, layers_run > 24);
+                        } else {
+                            e = nsa_state.v2_index_legacy(l, w.attn, 0, rank, Ls, lv, false, true,
+                                                          stream, mask_row_skip[s], Ls, Js);
+                        }
+                        if (!cuda_ok(e, "packed indexer")) return false;
+                    }
                 }
-                if (!cuda_ok(e, "packed indexer")) return false;
             }
-            e = nsa_state.v2_packed_attn_sparse(l, w.attn, fp8_ws, lv, Js, stream);
-            if (!cuda_ok(e, "packed v2_attn_apply")) return false;
+            e = w70_v2_packed_attn_sparse_vec(nsa_state, l, w.attn, fp8_ws, nslots,
+                                              banks_arr, pLv, pJ, G, stream);
+            if (!cuda_ok(e, "packed w70 sparse_vec")) return false;
+        } else {
+            for (int s = 0; s < nslots; ++s) {
+                const int bank = cmd.slots[s].bank;
+                const int Ls = L[s], Ps = P[s], Js = J[s], Gs = G[s];
+                const int cs = chunk_start[s], ep = end_pos[s];
+                const int lv = pLv[s], lp = pLp[s];
+                nsa_state.select_slot(bank);
+                if (w.attn.has_compressor) {
+                    const int ratio = w.attn.compress_ratio;
+                    e = nsa_state.v2_comp_unpack4(ratio, Ls, Ps, stream, 0, Gs);
+                    if (!cuda_ok(e, "packed comp_unpack4")) return false;
+                }
+                e = nsa_state.v2_attn_state(l, w.attn, fp8_ws, cs, rank, Ls, Ps, lv, lp,
+                                            false, true, stream, Gs, 0);
+                if (!cuda_ok(e, "packed v2_attn_state")) return false;
+                if (w.attn.has_indexer && lv > 0) {
+                    if (v2.mxfp4_idx) {
+                        e = v2_index_mxfp4(l, w.attn, cs, rank, Ls, lv, false, true, stream,
+                                           mask_row_skip[s], Js, layers_run > 24);
+                    } else {
+                        e = nsa_state.v2_index_legacy(l, w.attn, cs, rank, Ls, lv, false, true,
+                                                      stream, mask_row_skip[s], ep, Js);
+                    }
+                    if (!cuda_ok(e, "packed indexer")) return false;
+                }
+                if (cs == 0) {
+                    e = nsa_state.v2_packed_attn_sparse(l, w.attn, fp8_ws, lv, Js, stream);
+                } else {
+                    e = w70_v2_packed_attn_sparse_off(nsa_state, l, w.attn, fp8_ws, lv, Js, cs, stream);
+                }
+                if (!cuda_ok(e, "packed v2_attn_apply")) return false;
+            }
         }
         pa_e(l, 4);
         pa_s(l, 5);
@@ -605,6 +684,33 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     if (packed_prof && rank == 0 && !pp_ev.empty()) {
         pp_start(0, 6);
     }
+    anchors.assign(nslots, -1);
+    if (!any_last) {
+        // Non-final packed chunk wave (e.g. C4 21-layer bounded chunks): sync
+        // stream and update per-bank host_seq/pos without sampling or seeding.
+        comm.set_prefill_rows(0);
+        if (!cuda_ok(cudaStreamSynchronize(stream), "packed chunk sync") || !comm.check_health())
+            return false;
+        for (int s = 0; s < nslots; ++s) {
+            const int bank = cmd.slots[s].bank;
+            auto& bc = batch_ctx_[size_t(bank)];
+            if (first_chunk[s])
+                bc.host_seq.assign(tokens + tok_off[s], tokens + tok_off[s] + L[s]);
+            else
+                bc.host_seq.insert(bc.host_seq.end(), tokens + tok_off[s], tokens + tok_off[s] + L[s]);
+            bc.pos = end_pos[s];
+            bc.prompt_len = prompt_len[s];
+            bc.prefill_done = false;
+            bc.active = true;
+            bc.temperature = cmd.slots[s].temperature;
+            bc.top_p = (cmd.slots[s].top_p > 0.0f && cmd.slots[s].top_p <= 1.0f) ? cmd.slots[s].top_p : 1.0f;
+            bc.top_k = std::max(0, cmd.slots[s].top_k);
+            bc.seed = cmd.slots[s].seed;
+            bc.starts_in_think = (cmd.slots[s].flags & batch::kPlanFlagStartsInThink) != 0;
+            bc.max_think_tokens = cmd.slots[s].reserved;
+        }
+        return true;
+    }
     // ---- Final normalized hidden rows + first anchor token per slot ----
     {
         // One local row per slot, even when every prompt ends on the same rank.
@@ -622,10 +728,10 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
             !cuda_ok(packed_anchor::select(nslots, L, final_normed, stream),
                      "packed anchor select")) return false;
     }
-    anchors.assign(nslots, -1);
     bool any_noisy_packed = false;
     bool any_filtered_packed = false;
     for (int s = 0; s < nslots; ++s) {
+        if (!last_chunk[s]) continue;
         if (cmd.slots[s].temperature > 0.0f) any_noisy_packed = true;
         if (is_filtered_sampling(cmd.slots[s].temperature, cmd.slots[s].top_p, cmd.slots[s].top_k))
             any_filtered_packed = true;
@@ -638,7 +744,7 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         int      p_top_ks[batch::kMaxBatch];
         for (int s = 0; s < nslots; ++s) {
             p_seeds[s]  = cmd.slots[s].seed;
-            p_pos1[s]   = uint32_t(L[s]); // (L[s] - 1) + 1
+            p_pos1[s]   = uint32_t(end_pos[s]); // (end_pos[s] - 1) + 1
             p_temps[s]  = cmd.slots[s].temperature;
             p_top_ps[s] = (cmd.slots[s].top_p > 0.0f && cmd.slots[s].top_p <= 1.0f) ? cmd.slots[s].top_p : 1.0f;
             p_top_ks[s] = std::max(0, cmd.slots[s].top_k);
@@ -646,7 +752,8 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         if (!cuda_ok(sample_head_filtered(nslots, p_seeds, p_pos1, p_temps, p_top_ps, p_top_ks),
                      "packed anchor filtered sample"))
             return false;
-        for (int s = 0; s < nslots; ++s) anchors[s] = h_global_top1[s].token_id;
+        for (int s = 0; s < nslots; ++s)
+            anchors[s] = last_chunk[s] ? h_global_top1[s].token_id : -1;
     } else if (any_noisy_packed) {
         std::vector<DeviceStepState> steps_host;
         steps_host.resize(size_t(batch_max_));
@@ -657,8 +764,8 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
             DeviceStepState& hs = steps_host[size_t(bank)];
             std::memset(&hs, 0, sizeof(hs));
             hs.rows = 1;
-            hs.start_pos = L[s] - 1;
-            hs.positions[0] = L[s] - 1;
+            hs.start_pos = end_pos[s] - 1;
+            hs.positions[0] = end_pos[s] - 1;
             hs.seed = cmd.slots[s].seed;
             hs.temperature = cmd.slots[s].temperature;
             row_slot[size_t(s)] = bank;
@@ -679,7 +786,8 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                                      cudaMemcpyDeviceToHost, stream), "packed noisy anchor D2H") ||
             !cuda_ok(cudaStreamSynchronize(stream), "packed noisy anchor sync"))
             return false;
-        for (int s = 0; s < nslots; ++s) anchors[s] = h_global_top1[s].token_id;
+        for (int s = 0; s < nslots; ++s)
+            anchors[s] = last_chunk[s] ? h_global_top1[s].token_id : -1;
     } else if (cfg.head_screen || weights.lm_head_bf16_tp || weights.lm_head_tp.weight) {
         const int head_step = (cfg.head_screen && l2_head_screen.active()) ? 64 : 16;
         for (int off = 0; off < nslots; off += head_step) {
@@ -712,13 +820,14 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         if (!cuda_ok(e, "packed anchor D2H")) return false;
         e = cudaStreamSynchronize(stream);
         if (!cuda_ok(e, "packed anchor sync")) return false;
-        for (int s = 0; s < nslots; ++s) anchors[s] = h_global_top1[s].token_id;
+        for (int s = 0; s < nslots; ++s)
+            anchors[s] = last_chunk[s] ? h_global_top1[s].token_id : -1;
     }
 
     // ---- DSpark MTP ring seeding per slot from layers 37..39 taps ----
     if (dspark_active || dspark16_active_) {
         for (int s = 0; s < nslots; ++s) {
-            if (kept_tail[s] <= 0) continue;
+            if (!last_chunk[s] || kept_tail[s] <= 0) continue;
             const int n_pad = (tail_n[s] + 3) & ~3;
             const int lp_slot = n_pad / 4;
             const size_t row_bytes = (size_t)15360 * sizeof(__nv_bfloat16);
@@ -742,11 +851,12 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                 return false;
             }
             const int bank_s = cmd.slots[s].bank;
+            const int abs_tail_start = chunk_start[s] + tail_start[s];
             if (dspark_active) {
                 nsa_state.select_slot(bank_s);
                 cudaError_t e = dspark.seed_rings(
                     d_tail_taps + (size_t)(tail_start[s] - tail_base[s]) * 15360,
-                    weights, nsa_state, fp8_ws, tail_start[s], kept_tail[s], stream);
+                    weights, nsa_state, fp8_ws, abs_tail_start, kept_tail[s], stream);
                 if (!cuda_ok(e, "packed dspark seed_rings")) return false;
             }
             if (dspark16_active_) {
@@ -754,7 +864,7 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                     d_tail_taps + (size_t)(tail_start[s] - tail_base[s]) * 15360;
                 if (!dspark16_seed_with_tokens(
                         bank_s, bank_domain_[size_t(bank_s)], taps_s,
-                        tokens + tok_off[s] + tail_start[s], tail_start[s],
+                        tokens + tok_off[s] + tail_start[s], abs_tail_start,
                         kept_tail[s], bank_s))
                     return false;
             }
@@ -766,12 +876,22 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
     for (int s = 0; s < nslots; ++s) {
         const int bank = cmd.slots[s].bank;
         auto& bc = batch_ctx_[size_t(bank)];
-        bc.host_seq.assign(tokens + tok_off[s], tokens + tok_off[s] + L[s]);
-        batch_sam_commit_bank(bank, bc.host_seq, "packed");
-        bc.pos = L[s];
-        bc.anchor_pos = L[s] - 1;
+        if (first_chunk[s])
+            bc.host_seq.assign(tokens + tok_off[s], tokens + tok_off[s] + L[s]);
+        else
+            bc.host_seq.insert(bc.host_seq.end(), tokens + tok_off[s], tokens + tok_off[s] + L[s]);
+        if (!last_chunk[s]) {
+            bc.pos = end_pos[s];
+            bc.prompt_len = prompt_len[s];
+            bc.prefill_done = false;
+            bc.active = true;
+            continue;
+        }
+        batch_sam_commit_bank(bank, bc.host_seq, is_chunk ? "packed_chunk" : "packed");
+        bc.pos = end_pos[s];
+        bc.anchor_pos = end_pos[s] - 1;
         bc.anchor = anchors[s];
-        bc.live_length = L[s];
+        bc.live_length = end_pos[s];
         bc.prefill_done = true;
         bc.output_count = 0;
         bc.active = true;
@@ -779,21 +899,20 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         bc.top_p = (cmd.slots[s].top_p > 0.0f && cmd.slots[s].top_p <= 1.0f) ? cmd.slots[s].top_p : 1.0f;
         bc.top_k = std::max(0, cmd.slots[s].top_k);
         bc.seed = cmd.slots[s].seed;
-        bc.prompt_len = L[s];
+        bc.prompt_len = end_pos[s];
         bc.starts_in_think = (cmd.slots[s].flags & batch::kPlanFlagStartsInThink) != 0;
         bc.max_think_tokens = cmd.slots[s].reserved;
         bc.think_st.reset(bc.starts_in_think);
         if ((cmd.slots[s].flags & batch::kPlanFlagPrefixCache) &&
-            L[s] >= prefix::minimum) {
+            end_pos[s] >= prefix::minimum && int(bc.host_seq.size()) == end_pos[s]) {
             nsa_state.select_slot(bank);
             auto& snap = batch_warm_snap_[bank];
             if (!snap.data && !alloc_dev(&snap.data, PrefixSnapshot::bytes,
                                          "packed warm snapshot")) return false;
             if (!snap.transfer(nsa_state, final_normed + (size_t)s * HIDDEN_DIM,
                                true, stream)) return false;
-            snap.length = L[s];
-            batch_warm_tokens_[bank].assign(tokens + tok_off[s],
-                                            tokens + tok_off[s] + L[s]);
+            snap.length = end_pos[s];
+            batch_warm_tokens_[bank] = bc.host_seq;
             batch_warm_salt_[bank].clear();
             batch_warm_valid_[bank] = true;
         }
@@ -884,6 +1003,8 @@ struct BatchPreDraftState {
     int32_t pos[batch::kMaxBatch] = {};
     uint64_t seeds[batch::kMaxBatch] = {};
     float temps[batch::kMaxBatch] = {};
+    float top_ps[batch::kMaxBatch] = {};
+    int32_t top_ks[batch::kMaxBatch] = {};
 };
 static BatchPreDraftState& batch_pre_draft() {
     static BatchPreDraftState st;
@@ -924,6 +1045,41 @@ static bool batch_fuse_tcp_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("DSV41_BATCH_FUSE_TCP");
         return v && *v && std::atoi(v) != 0;
+    }();
+    return on;
+}
+static bool w70_vec_packed_attn_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W70_VEC_PACKED_ATTN");
+        return !(v && *v && std::atoi(v) == 0);
+    }();
+    return on;
+}
+static bool w70_c4_packed_chunk_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W70_C4_PACKED_CHUNK");
+        return !(v && *v && std::atoi(v) == 0);
+    }();
+    return on;
+}
+static bool w70_selective_seed_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W70_SELECTIVE_SEED");
+        return !(v && *v && std::atoi(v) == 0);
+    }();
+    return on;
+}
+static bool w70_smart_coalesce_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W70_SMART_COALESCE");
+        return !(v && *v && std::atoi(v) == 0);
+    }();
+    return on;
+}
+static bool w70_think_cache_fix_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W70_THINK_CACHE_FIX");
+        return !(v && *v && std::atoi(v) == 0);
     }();
     return on;
 }
@@ -985,19 +1141,39 @@ void batch_run_exclusive(const batch::RequestPtr& req, int64_t /*t_ms*/) {
     live_length = 0;
     host_seq.clear();
     anchor_token = -1;
-    batch_warm_valid_[0] = false;
-    batch_warm_tokens_[0].clear();
-    batch_warm_salt_[0].clear();
+    const bool warm_hit = batch_prefix_request_hit(*req);
+    const int P = int(req->prompt_ids.size());
+    const bool think_fix = w70_think_cache_fix_enabled();
+    bool preserve_b0_warm = false;
+    if (think_fix) {
+        if (warm_hit) {
+            preserve_b0_warm = true;
+        } else if (batch_warm_valid_[0] && batch_warm_salt_[0] == req->cfg.cache_salt &&
+                   batch_warm_snap_[0].data) {
+            const int Pw = int(batch_warm_tokens_[0].size());
+            if (Pw == batch_warm_snap_[0].length && Pw - 1 >= prefix::minimum && Pw - 1 <= P &&
+                std::equal(batch_warm_tokens_[0].begin(),
+                           batch_warm_tokens_[0].begin() + (Pw - 1),
+                           req->prompt_ids.begin())) {
+                preserve_b0_warm = true;
+            }
+        }
+    }
+    if (!preserve_b0_warm) {
+        batch_warm_valid_[0] = false;
+        batch_warm_tokens_[0].clear();
+        batch_warm_salt_[0].clear();
+    }
     batch_live_valid_[0] = false;
     batch_live_tokens_[0].clear();
     batch_live_salt_[0].clear();
 
-    const bool warm_hit = batch_prefix_request_hit(*req);
     GenerationParams gp = batch_make_gp(*req, warm_hit);
-    const int P = int(req->prompt_ids.size());
-    excl_save_warm_b0_req_ = !warm_hit && req->cfg.prefix_cache && !req->cfg.echo_logprobs &&
-                             req->cfg.temperature == 0.0f && req->cfg.chat_top_logprobs >= 0 &&
-                             P >= prefix::minimum;
+    excl_save_warm_b0_req_ = think_fix
+        ? (req->cfg.prefix_cache && !req->cfg.echo_logprobs && P >= prefix::minimum)
+        : (!warm_hit && req->cfg.prefix_cache && !req->cfg.echo_logprobs &&
+           req->cfg.temperature == 0.0f && req->cfg.chat_top_logprobs >= 0 &&
+           P >= prefix::minimum);
     req->prompt_logprobs.clear();
     if (req->cfg.echo_logprobs) gp.out_logprobs = &req->prompt_logprobs;
     req->first_logprobs = FirstTokenLogprobs{};
@@ -1018,6 +1194,13 @@ void batch_run_exclusive(const batch::RequestPtr& req, int64_t /*t_ms*/) {
                                     &BatchExclusiveAdapter::on_token, &adapter);
     excl_save_warm_b0_req_ = false;
     if (ok && batch_warm_valid_[0]) batch_warm_salt_[0] = req->cfg.cache_salt;
+    if (think_fix && ok && req->cfg.prefix_cache && !req->cfg.echo_logprobs &&
+        int(host_seq.size()) >= prefix::minimum) {
+        batch_live_tokens_[0] = host_seq;
+        batch_live_salt_[0] = req->cfg.cache_salt;
+        batch_live_valid_[0] = true;
+        batch_ctx_[0].host_seq = host_seq;
+    }
     const double elapsed = now_ms() - t0;
 
     req->metrics.prompt_tokens = gm.prompt_tokens ? gm.prompt_tokens : P;
@@ -1088,6 +1271,15 @@ int batch_find_prefix_bank(const batch::Request& req,
                 best_bank = b;
                 best_keep = L;
                 best_src = int(prefix::live);
+            } else if (w70_think_cache_fix_enabled() &&
+                       L - 1 >= prefix::minimum && L - 1 < P && L - 1 > best_keep &&
+                       std::equal(batch_live_tokens_[b].begin(),
+                                  batch_live_tokens_[b].begin() + (L - 1),
+                                  req.prompt_ids.begin())) {
+                // Wave 70: exact 1-token live rollback (<think> <-> </think> toggle).
+                best_bank = b;
+                best_keep = L - 1;
+                best_src = int(prefix::live);
             }
         }
         if (batch_warm_valid_[b] && batch_warm_salt_[b] == req.cfg.cache_salt &&
@@ -1144,7 +1336,8 @@ int batch_find_warm_bank(const batch::Request& req) const {
 }
 
 // Local restore + anchor evaluation, executed identically on every TP rank.
-bool batch_warm_restore_local(const batch::BatchSlotPlan& p, int32_t* out_anchor) {
+bool batch_warm_restore_local(const batch::BatchSlotPlan& p, int32_t* out_anchor,
+                              int max_think_tokens = 0) {
     const int bank = p.bank;
     if (bank < 0 || bank >= batch_max_ || bank >= batch::kMaxBatch) return false;
     if (!batch_warm_valid_[bank] || !batch_warm_snap_[bank].data ||
@@ -1178,7 +1371,7 @@ bool batch_warm_restore_local(const batch::BatchSlotPlan& p, int32_t* out_anchor
     batch_sam_commit_bank(bank, bc.host_seq);
     bc.prompt_len = p.pos;
     bc.starts_in_think = (p.flags & batch::kPlanFlagStartsInThink) != 0;
-    bc.max_think_tokens = 0;
+    bc.max_think_tokens = std::max(0, max_think_tokens);
     bc.think_st.reset(bc.starts_in_think);
     bc.pos = p.pos;
     bc.anchor_pos = p.pos - 1;
@@ -1211,13 +1404,14 @@ void batch_run_warm_replay(const batch::RequestPtr& req, int bank, int64_t /*t_m
     wcmd.slots[0].flags = req->cfg.starts_in_think ? batch::kPlanFlagStartsInThink : 0;
     wcmd.slots[0].reserved = (req->cfg.chat_top_logprobs >= 0)
         ? (std::min(20, req->cfg.chat_top_logprobs) + 1) : 0;
+    wcmd.pad[0] = std::max(0, req->cfg.max_think_tokens);
     batch::finalize_batch_cmd(wcmd);
     if (!comm.broadcast_batch_cmd(&wcmd)) {
         req->finish("error", true, int64_t(now_ms()));
         return;
     }
     int32_t anchor = -1;
-    if (!batch_warm_restore_local(wcmd.slots[0], &anchor)) {
+    if (!batch_warm_restore_local(wcmd.slots[0], &anchor, wcmd.pad[0])) {
         req->finish("error", true, int64_t(now_ms()));
         return;
     }
@@ -2129,8 +2323,8 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         float* pre_attn = pre_buf1;
         float* pre_ffn = pre_buf2;
         auto& sov = batch_seed_ov();
-        const bool do_seed_ov = batch_seed_overlap_enabled() && dspark_active &&
-                                !dspark16_active_ && sov.ready &&
+        const bool do_seed_ov = !w70_selective_seed_enabled() && batch_seed_overlap_enabled() &&
+                                dspark_active && !dspark16_active_ && sov.ready &&
                                 total_rows <= WINDOW_SIZE && d_verify_taps &&
                                 dspark.seed_scratch_buf() && dspark.seed_overlap_stream();
         bool seed_ov_kicked = false;
@@ -2508,8 +2702,10 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
     };
 
     // Wave 50 Lever 3A: ensure isolated seed_scratch workspace exists outside capture.
-    if (batch_seed_overlap_enabled() && dspark_active && !dspark16_active_ &&
-        total_rows <= WINDOW_SIZE) {
+    // Wave 70: skip full-M overlapped seed_scratch when DSV41_W70_SELECTIVE_SEED=1
+    // (post-accept selective seed runs only on committed rows, saving 35-42% GEMM work).
+    if (!w70_selective_seed_enabled() && batch_seed_overlap_enabled() && dspark_active &&
+        !dspark16_active_ && total_rows <= WINDOW_SIZE) {
         auto& sov = batch_seed_ov();
         if (!sov.init_tried) {
             sov.init_tried = true;
@@ -2520,8 +2716,8 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
             }
         }
     }
-    const bool seed_ov_ran = batch_seed_overlap_enabled() && dspark_active &&
-                             !dspark16_active_ && batch_seed_ov().ready &&
+    const bool seed_ov_ran = !w70_selective_seed_enabled() && batch_seed_overlap_enabled() &&
+                             dspark_active && !dspark16_active_ && batch_seed_ov().ready &&
                              total_rows <= WINDOW_SIZE && d_verify_taps &&
                              dspark.seed_scratch_buf() && dspark.seed_overlap_stream();
 
@@ -2775,25 +2971,57 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
             } else if (any_non_contig && total_rows <= WINDOW_SIZE &&
                        dspark.ensure_seed_overlap_ready(batch_max_) == cudaSuccess &&
                        dspark.seed_scratch_buf()) {
-                // Non-contiguous tree fallback when DSV41_SEED_OVERLAP=0.
-                cudaError_t se = dspark.seed_scratch(
-                    d_verify_taps, weights, dspark.seed_scratch_buf(), total_rows, stream);
-                if (!cuda_ok(se, "batch seed_scratch(tree fallback)")) return false;
                 DSparkTp3Drafter::SeedScatterItem items[WINDOW_SIZE * 2];
+                int32_t src_rows[WINDOW_SIZE * 2];
                 int n_items = 0;
                 for (size_t i = 0; i < act.size() && i < outcomes.size(); ++i) {
                     const ActiveSlot& a = act[i];
                     const int acc_n = outcomes[i].accepted_rows;
                     for (int k = 0; k < acc_n && n_items < WINDOW_SIZE * 2; ++k) {
-                        items[n_items++] = DSparkTp3Drafter::SeedScatterItem{
-                            a.row_offset + acc_row_ids[i][k],
-                            a.pos + k,
-                            a.bank};
+                        const int src_r = a.row_offset + acc_row_ids[i][k];
+                        src_rows[n_items] = src_r;
+                        items[n_items] = DSparkTp3Drafter::SeedScatterItem{
+                            src_r, a.pos + k, a.bank};
+                        ++n_items;
                     }
                 }
-                se = dspark.scatter_seed_scratch_batch(
-                    dspark.seed_scratch_buf(), items, n_items, total_rows, nsa_state, stream);
-                if (!cuda_ok(se, "batch scatter_seed_scratch_batch(tree fallback)")) return false;
+                if (w70_selective_seed_enabled() && n_items > 0 && n_items <= MAX_VERIFY_ROWS &&
+                    d_accepted_rows && d_tail_taps) {
+                    // Wave 70: gather ONLY the committed (accepted) rows and project with
+                    // batch main_proj_fp4 (skips 35-42% rejected speculative rows!).
+                    if (!cuda_ok(cudaMemcpyAsync(d_accepted_rows, src_rows,
+                                                 (size_t)n_items * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, stream),
+                                 "batch selective seed_rows H2D")) return false;
+                    k_gather_accepted_taps<<<n_items, 256, 0, stream>>>(
+                        d_verify_taps, d_tail_taps, d_accepted_rows, n_items);
+                    if (!cuda_ok(cudaGetLastError(), "batch selective gather_accepted_taps"))
+                        return false;
+                    struct W70SeedFp4Guard {
+                        bool old = dsv41_w70_seed_use_fp4;
+                        ~W70SeedFp4Guard() { dsv41_w70_seed_use_fp4 = old; }
+                    } seed_fp4_guard;
+                    static const bool w69_seed_fp4 = [] {
+                        const char* v = std::getenv("DSV41_W69_BATCH_SEED_FP4");
+                        return !(v && *v && std::atoi(v) == 0);
+                    }();
+                    dsv41_w70_seed_use_fp4 = w69_seed_fp4;
+                    cudaError_t se = dspark.seed_scratch(
+                        d_tail_taps, weights, dspark.seed_scratch_buf(), n_items, stream);
+                    if (!cuda_ok(se, "batch selective seed_scratch")) return false;
+                    for (int k = 0; k < n_items; ++k) items[k].row_idx = k;
+                    se = dspark.scatter_seed_scratch_batch(
+                        dspark.seed_scratch_buf(), items, n_items, n_items, nsa_state, stream);
+                    if (!cuda_ok(se, "batch selective scatter_seed_scratch_batch")) return false;
+                } else {
+                    // Non-contiguous tree fallback when DSV41_SEED_OVERLAP=0 / selective off.
+                    cudaError_t se = dspark.seed_scratch(
+                        d_verify_taps, weights, dspark.seed_scratch_buf(), total_rows, stream);
+                    if (!cuda_ok(se, "batch seed_scratch(tree fallback)")) return false;
+                    se = dspark.scatter_seed_scratch_batch(
+                        dspark.seed_scratch_buf(), items, n_items, total_rows, nsa_state, stream);
+                    if (!cuda_ok(se, "batch scatter_seed_scratch_batch(tree fallback)")) return false;
+                }
             } else {
                 const int n_seed = int(act.size());
                 int32_t seed_banks[batch::kMaxBatch] = {};
@@ -2844,6 +3072,8 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
                 sp.anchor_token = o.bonus_token;
                 sp.flags = a.flags;
                 sp.temperature = a.temperature;
+                sp.top_p = a.top_p;
+                sp.top_k = a.top_k;
                 sp.seed = a.seed;
                 if (!(sp.flags & batch::kPlanFlagUseDspark) ||
                     sp.pos < 2 || sp.anchor_token < 0 || sp.anchor_token >= VOCAB_SIZE) {
@@ -2854,6 +3084,8 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
                 pds.pos[i] = sp.pos;
                 pds.seeds[i] = sp.seed;
                 pds.temps[i] = sp.temperature;
+                pds.top_ps[i] = sp.top_p;
+                pds.top_ks[i] = sp.top_k;
             }
             if (pre_ok) {
                 batch::finalize_batch_cmd(pre_cmd);
@@ -2899,7 +3131,7 @@ bool batch_worker_step(const batch::BatchStepCmd& cmd) {
         return batch_decode_forward(cmd, out);
     }
     if (cmd.op == batch::kBatchOpRetire) return true;
-    if (cmd.op == batch::kBatchOpPrefillPacked) {
+    if (cmd.op == batch::kBatchOpPrefillPacked || cmd.op == batch::kBatchOpPrefillPackedChunk) {
         int total = 0;
         for (int i = 0; i < int(cmd.n_slots) && i < batch::kMaxBatch; ++i)
             if (cmd.slots[i].active) total += int(cmd.slots[i].rows);
@@ -2912,7 +3144,8 @@ bool batch_worker_step(const batch::BatchStepCmd& cmd) {
     if (cmd.op == batch::kBatchOpWarm) {
         for (int i = 0; i < int(cmd.n_slots) && i < batch::kMaxBatch; ++i) {
             if (!cmd.slots[i].active) continue;
-            if (!batch_warm_restore_local(cmd.slots[i], nullptr)) return false;
+            const int mt = (i < 10) ? int(cmd.pad[i]) : 0;
+            if (!batch_warm_restore_local(cmd.slots[i], nullptr, mt)) return false;
         }
         return true;
     }
@@ -2942,11 +3175,27 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
         scfg.packed_short_prefill = pk_on && v2_enabled && v2.ring && v2.weights_packed &&
                                     cfg.num_layers == NUM_LAYERS && comm.sp4() &&
                                     v2.rank_map.balanced;
+        scfg.packed_chunk_prefill = scfg.packed_short_prefill && w70_c4_packed_chunk_enabled() &&
+                                    v2.cap >= 16384 && v2.local_cap >= 4096 && !checkpoint_prefill;
+        if (const char* pm = std::getenv("DSV41_W70_C4_PACKED_MAX_M")) {
+            const int v = std::atoi(pm);
+            if (v >= 4096) scfg.packed_chunk_max_total = std::min(v, v2.cap);
+        } else {
+            scfg.packed_chunk_max_total = std::min(16384, v2.cap);
+        }
     }
     const int packed_coalesce_ms = []() {
         const char* e = std::getenv("DSV41_PACKED_COALESCE_MS");
         if (e && *e) return std::max(0, std::min(50, std::atoi(e)));
-        return 8;
+        return w70_smart_coalesce_enabled() ? 20 : 8;
+    }();
+    const int coalesce_solo_ms = []() {
+        const char* e = std::getenv("DSV41_W70_COALESCE_SOLO_MS");
+        return (e && *e) ? std::max(0, std::min(50, std::atoi(e))) : 8;
+    }();
+    const int coalesce_settle_ms = []() {
+        const char* e = std::getenv("DSV41_W70_COALESCE_SETTLE_MS");
+        return (e && *e) ? std::max(1, std::min(50, std::atoi(e))) : 10;
     }();
     batch::BatchScheduler sched(scfg);
     uint32_t epoch = 1;
@@ -2984,14 +3233,34 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
             }
             // Brief coalesce window on idle short-prompt arrival so simultaneous
             // C2/C4/C8 bursts pack into a single shared-weights prefill wave.
+            // Wave 70: smart burst-aware coalesce (20ms cap, 8ms solo grace so B=1
+            // TTFT never regresses, early exit once full batch arrives or burst settles).
             if (scfg.packed_short_prefill && packed_coalesce_ms > 0 && head &&
                 !head->exclusive && !head_has_partial_prefix &&
                 head->prompt_len <= scfg.packed_short_max_prompt &&
                 batch_queue_->size() < size_t(scfg.max_batch)) {
                 const int64_t t_wait0 = vnow();
-                while (batch_queue_->size() < size_t(scfg.max_batch) &&
-                       (vnow() - t_wait0) < packed_coalesce_ms) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (w70_smart_coalesce_enabled()) {
+                    size_t last_q = batch_queue_->size();
+                    int64_t t_last_grow = t_wait0;
+                    while (true) {
+                        const size_t cur_q = batch_queue_->size();
+                        if (cur_q >= size_t(scfg.max_batch)) break;
+                        const int64_t now = vnow();
+                        if (cur_q > last_q) {
+                            last_q = cur_q;
+                            t_last_grow = now;
+                        }
+                        if ((now - t_wait0) >= packed_coalesce_ms) break;
+                        if (cur_q <= 1 && (now - t_wait0) >= coalesce_solo_ms) break;
+                        if (cur_q >= 2 && (now - t_last_grow) >= coalesce_settle_ms) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                } else {
+                    while (batch_queue_->size() < size_t(scfg.max_batch) &&
+                           (vnow() - t_wait0) < packed_coalesce_ms) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
                 }
             }
         }
@@ -3105,6 +3374,116 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                     if (req) batch_record_live_bank(bank, *req);
                     c.active = false;
                     c.request.reset();
+                }
+            }
+            continue;
+        }
+        if (d.kind == batch::RoundDecision::kAdmitPackedChunk) {
+            // Wave 70: Cross-slot packed chunk prefill (e.g. staggered C4 streams
+            // packing 2-3 sub-chunks into one shared-weight MoE pass interleaved
+            // with active decode).
+            const int np = d.packed.n;
+            batch::BatchStepCmd pcmd{};
+            pcmd.magic = batch::kBatchCmdMagic;
+            pcmd.op = batch::kBatchOpPrefillPackedChunk;
+            pcmd.epoch = epoch++;
+            pcmd.n_slots = uint32_t(np);
+            pcmd.total_rows = 0;
+            std::vector<int32_t> ptoks;
+            for (int i = 0; i < np; ++i) {
+                batch::RequestPtr req = d.packed.reqs[i];
+                const int bank = d.packed.banks[i];
+                const int cstart = d.packed.chunk_start[i];
+                const int clen = d.packed.lens[i];
+                const bool is_first = d.packed.first_chunk[i];
+                const bool is_last = d.packed.last_chunk[i];
+                if (is_first || cstart == 0) {
+                    auto& c = batch_ctx_[size_t(bank)];
+                    c = BatchBankCtx{};
+                    c.request = req;
+                    c.temperature = req->cfg.temperature;
+                    c.top_p = req->cfg.top_p;
+                    c.top_k = req->cfg.top_k;
+                    c.seed = req->cfg.seed;
+                    c.req_id = req->id;
+                    c.prompt_len = int(req->prompt_ids.size());
+                    c.output_count = 0;
+                    c.pos = cstart;
+                    c.anchor_pos = cstart - 1;
+                    c.anchor = -1;
+                    c.active = true;
+                    c.prefill_done = false;
+                    c.first_decode_done = false;
+                    req->anchor_emitted = false;
+                    sched.slot(bank).anchor_emitted = false;
+                }
+                batch::BatchSlotPlan& sp = pcmd.slots[i];
+                sp.active = 1;
+                sp.bank = bank;
+                sp.pos = cstart;
+                sp.rows = clen;
+                sp.row_offset = int(req->prompt_ids.size());
+                sp.seed = req->cfg.seed;
+                sp.temperature = req->cfg.temperature;
+                sp.top_p = req->cfg.top_p;
+                sp.top_k = req->cfg.top_k;
+                sp.flags = (req->cfg.prefix_cache ? batch::kPlanFlagPrefixCache : 0) |
+                           (req->cfg.starts_in_think ? batch::kPlanFlagStartsInThink : 0) |
+                           (is_first ? batch::kPlanFlagFirstChunk : 0) |
+                           (is_last ? batch::kPlanFlagLastChunk : 0);
+                sp.reserved = req->cfg.max_think_tokens;
+                ptoks.insert(ptoks.end(),
+                             req->prompt_ids.begin() + cstart,
+                             req->prompt_ids.begin() + cstart + clen);
+            }
+            batch::finalize_batch_cmd(pcmd);
+            if (!comm.broadcast_batch_cmd(&pcmd)) break;
+            if (!comm.broadcast_prefill_tokens(ptoks.data(), int(ptoks.size()))) break;
+            std::vector<int32_t> anchors;
+            const bool p_ok = batch_run_packed_short_prefill(pcmd, ptoks.data(), anchors);
+            const int64_t t_done = vnow();
+            if (!p_ok) {
+                for (int i = 0; i < np; ++i) {
+                    batch::RequestPtr req = d.packed.reqs[i];
+                    const int bank = d.packed.banks[i];
+                    batch_live_valid_[bank] = false;
+                    batch_live_tokens_[bank].clear();
+                    batch_live_salt_[bank].clear();
+                    batch_warm_valid_[bank] = false;
+                    if (req) req->finish("error", true, t_done);
+                    sched.release_bank(bank);
+                    batch_ctx_[size_t(bank)].active = false;
+                    batch_ctx_[size_t(bank)].request.reset();
+                }
+                continue;
+            }
+            for (int i = 0; i < np; ++i) {
+                batch::RequestPtr req = d.packed.reqs[i];
+                const int bank = d.packed.banks[i];
+                const int clen = d.packed.lens[i];
+                const bool is_last = d.packed.last_chunk[i];
+                if (!req || !sched.slot(bank).active) continue;
+                bool retired = false;
+                std::string reason;
+                const int32_t anc = (is_last && i < int(anchors.size())) ? anchors[size_t(i)] : -1;
+                sched.on_prefill_chunk_done(bank, clen, anc, t_done, retired, reason);
+                if (is_last) {
+                    if (batch_warm_valid_[bank])
+                        batch_warm_salt_[bank] = req->cfg.cache_salt;
+                    auto& c = batch_ctx_[size_t(bank)];
+                    const auto& ss = sched.slot(bank);
+                    c.pos = ss.pos;
+                    c.anchor = ss.anchor;
+                    c.anchor_pos = ss.anchor_pos;
+                    c.output_count = req->output_count;
+                    c.anchor_emitted = ss.anchor_emitted;
+                    c.last_round_ms = t_done;
+                    c.live_length = ss.pos;
+                    if (retired) {
+                        batch_record_live_bank(bank, *req);
+                        c.active = false;
+                        c.request.reset();
+                    }
                 }
             }
             continue;
@@ -3350,7 +3729,8 @@ void run_batch_service_impl(std::atomic<bool>* stop_flag) {
                     const auto& sp = plan.slots[size_t(i)];
                     if (sp.bank != pds.banks[i] || sp.anchor != pds.anchors[i] ||
                         sp.pos != pds.pos[i] || sp.seed != pds.seeds[i] ||
-                        sp.temperature != pds.temps[i]) {
+                        sp.temperature != pds.temps[i] ||
+                        sp.top_p != pds.top_ps[i] || sp.top_k != pds.top_ks[i]) {
                         pre_draft_hit = false;
                         break;
                     }

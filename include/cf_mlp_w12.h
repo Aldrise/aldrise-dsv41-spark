@@ -1,11 +1,10 @@
 #pragma once
-// Wave 12-B: reference CF-MLP confidence calibration + ratio spec gate.
+// Wave 12-B: CF-MLP confidence calibration + ratio spec gate.
 //
 // Loads cfmlp_1214_w1g.bin (env DSV41_CF_MLP=<path>, fallback DSGB10_CF_MLP)
 // when present. The file is 5,536 bytes = 1,384 fp32 words:
 //   mu[15], sd[15], w1[64*15], b1[64], w2[5*64], b2[5], a[5]
-// matching dspark::kCfWords / cf_mlp_kernel in
-// reference spec engine + waves 1..4 patches.
+// matching dspark::kCfWords / cf_mlp_kernel calibration format.
 //
 // Per depth j = 0..4 the raw feature vector is
 //   raw[j]      = shipped confidence logit c[j]
@@ -23,7 +22,7 @@
 // Ratio spec gate (k_spec_next, --spec-gate ratio):
 //   pick n in [0, maxk] maximizing (1 + sum_{j < n} survival[j]) / step_ms[n]
 //   where the step verifies 1 + n rows and step_ms has 1 + maxk entries
-//   (reference Wave4 default table is exposed as default_step_ms()).
+//   (Wave4 default table is exposed as default_step_ms()).
 
 #include <algorithm>
 #include <cmath>
@@ -53,7 +52,7 @@ struct CfMlpW12 {
     float tail_b = 0.3362f;
     float couple_a = 1.0f;
     float couple_b = 0.0f;
-    uint32_t hash = 0; // FNV-1a of the 5,536 file bytes (reference spec.cu style)
+    uint32_t hash = 0; // FNV-1a of the 5,536 file bytes
 
     // ---- env parsing helpers -------------------------------------------------
     static bool parse_ab(const char* s, float* a, float* b) {
@@ -86,7 +85,7 @@ struct CfMlpW12 {
         std::memcpy(w, tmp, sizeof(tmp));
         hash = fnv1a(reinterpret_cast<const uint8_t*>(w), sizeof(w));
         loaded = true;
-        // Optional env overrides (same names as reference / DSV41 aliases).
+        // Optional env overrides (DSV41 / DSGB10 aliases).
         float a = 1.f, b = 0.f;
         if (parse_ab(std::getenv("DSV41_CF_TAIL"), &a, &b) ||
             parse_ab(std::getenv("DSGB10_CF_TAIL"), &a, &b)) {
@@ -132,7 +131,7 @@ struct CfMlpW12 {
     }
 
     static const float* default_step_ms() {
-        // reference Wave4 start-1214.sh.example --spec-row-ms (R = 1..8 verify rows),
+        // Wave4 default step_ms table (R = 1..8 verify rows),
         // extended linearly ~+2.3 ms/row through M = 16 for B15 overlay plans.
         static const float t[kMaxRows] = {18.30f, 21.16f, 24.08f, 26.85f,
                                           29.50f, 32.05f, 34.40f, 36.31f,
@@ -156,7 +155,7 @@ struct CfMlpW12 {
         return i == maxn;
     }
 
-    // ---- exact reference math --------------------------------------------------
+    // ---- exact CF-MLP math ---------------------------------------------------
     static float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
     // Aggregates per-rank records grec[rank][nd][4] where rec = {rank max,
@@ -183,7 +182,7 @@ struct CfMlpW12 {
         }
     }
 
-    // raw[0..14] = [c[0..4], margin[0..4], -log p_top1[0..4]] in reference order.
+    // raw[0..14] = [c[0..4], margin[0..4], -log p_top1[0..4]] in canonical order.
     static void build_raw(const float* shipped_logit, const float* margin,
                           const float* log_p_top1, float raw[kIn]) {
         for (int j = 0; j < kD; ++j) {
@@ -219,7 +218,7 @@ struct CfMlpW12 {
         for (int j = 0; j < kD; ++j) logits[j] = std::fmaf(a[j], shipped_logit[j], out[j]);
     }
 
-    // Full reference cf_mlp_kernel semantics from explicit features.
+    // Full cf_mlp_kernel semantics from explicit features.
     // shipped_logit[0..nd-1] are the raw confidence logits for all nd rows.
     // nd = 5..7. Sets logits[0..nd-1] and survival[0..nd-1], zeros beyond nd.
     bool evaluate_features(const float* shipped_logit, const float* margin,
@@ -229,7 +228,7 @@ struct CfMlpW12 {
         if (!loaded || !shipped_logit || !margin || !log_p_top1 || nd < 1 || nd > kDraft)
             return false;
         float raw[kIn];
-        // reference copies shipped raw logits for all depths first; only 0..4
+        // Copy shipped raw logits for all depths first; only 0..4
         // enter the MLP features.
         for (int j = kD; j < nd; ++j) logits[j] = shipped_logit[j];
         if (raw_out)
@@ -260,7 +259,7 @@ struct CfMlpW12 {
 
     // Same as evaluate_features, starting from per-rank records
     // grec[n_ranks][nd][4] as cf_mlp_kernel consumes them. This is the exact
-    // reference kernel path (including -log(max(sum, 1)) and fma order).
+    // kernel path (including -log(max(sum, 1)) and fma order).
     bool evaluate_records(const float* grec, int n_ranks, int nd,
                           const float* shipped_logit, float logits[kDraft],
                           float survival[kDraft], bool coupled = false,
@@ -291,7 +290,7 @@ struct CfMlpW12 {
             raw[2 * kD + j] = -std::log(std::max(s, 1.0f));
         }
         // If nd < kD, remaining MLP feature slots are unused by the MLP but the
-        // shipped logits default to 0; reference always runs nd >= kCfD=5.
+        // shipped logits default to 0; caller normally runs nd >= kCfD=5.
         for (int j = nd; j < kD; ++j) {
             raw[j] = 0.f;
             raw[kD + j] = 0.f;
@@ -319,7 +318,7 @@ struct CfMlpW12 {
         return true;
     }
 
-    // ---- ratio spec gate (reference k_spec_next, gate=ratio) ------------------
+    // ---- ratio spec gate (k_spec_next, gate=ratio) --------------------------
     // survival[0..maxk-1]; step_ms[0..maxk]. Returns best rate and sets *k_out
     // to the chosen number of drafts (verifies 1 + k rows). Ties keep the
     // smaller k (strict >, like k_spec_next). Pure float order matches kernel.
@@ -370,7 +369,7 @@ struct CfMlpW12 {
 };
 
 // Convenience: step_ms from DSV41_SPEC_ROW_MS (8 comma-separated ms) with the
-// reference Wave4 table as default. Returns false if env is set but malformed.
+// default table. Returns false if env is set but malformed.
 inline bool cf_spec_step_ms_from_env(float out[8]) {
     const char* e = std::getenv("DSV41_SPEC_ROW_MS");
     if (!e || !*e) e = std::getenv("DSGB10_SPEC_ROW_MS");

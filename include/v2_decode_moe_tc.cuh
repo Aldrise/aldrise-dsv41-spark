@@ -63,6 +63,8 @@ struct HybridPlan {
     u8 slot_hot[MaxPairs];
 };
 
+#ifndef DSV41_NO_TC_MOE_KERNELS_DEF
+
 // One block, 512 threads, device-only (graph-capture safe). T_tc runtime.
 // Wave 45: parallel two-level warp scans for expert positions + hot/cold
 // compaction (replaces the serial thread-0 E=384 loop; identical output).
@@ -1872,12 +1874,50 @@ inline int tc_tile_size(int bm, int rows) {
     return bm;
 }
 
+inline bool w70_tc_gu_2stream_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DSV41_W70_TC_GU_2STREAM");
+        if (e && *e) return std::atoi(e) != 0;
+        return true;
+    }();
+    return on;
+}
+
+inline int w70_tc_gu_2stream_min_m() {
+    static const int v = [] {
+        const char* e = std::getenv("DSV41_W70_TC_GU_2STREAM_MIN_M");
+        return (e && *e) ? std::atoi(e) : 17;
+    }();
+    return v;
+}
+
 // Phase 1: cold scalar W13 + hot TC W13 (same y/ys layout, disjoint experts).
+// Wave 70: symmetric 2-stream overlap (cold on s, hot on hot_stream) when
+// DSV41_W70_TC_GU_2STREAM=1 and M >= min_m (default 17). Disjoint expert slots
+// write independent y[slot, 576B] and 1B ys[slot*18 + blk] entries (0-ULP).
 inline cudaError_t launch_v2_decode_moe_tc_gate_up(const TcParams& p, int bm,
-                                                   cudaStream_t s, bool cold3 = false) {
+                                                   cudaStream_t s, bool cold3 = false,
+                                                   cudaStream_t hot_stream = nullptr,
+                                                   cudaEvent_t ev_fork = nullptr,
+                                                   cudaEvent_t ev_done = nullptr) {
     bm = tc_tile_size(bm, p.m);
     if (p.m < 1 || p.m > MaxM || (bm != 8 && bm != 16 && bm != 32)) return cudaErrorInvalidValue;
     Params cp = make_cold_params(p, true);
+    if (w70_tc_gu_2stream_enabled() && p.m >= w70_tc_gu_2stream_min_m() &&
+        hot_stream && ev_fork && ev_done) {
+        cudaError_t e = cudaEventRecord(ev_fork, s);
+        if (e != cudaSuccess) return e;
+        e = cudaStreamWaitEvent(hot_stream, ev_fork, 0);
+        if (e != cudaSuccess) return e;
+        e = launch_v2_decode_moe_gate_up(cp, s, cold3);
+        if (e != cudaSuccess) return e;
+        e = bm == 8 ? launch_hot_gate_up<8>(p, hot_stream) :
+            bm == 16 ? launch_hot_gate_up<16>(p, hot_stream) : launch_hot_gate_up<32>(p, hot_stream);
+        if (e != cudaSuccess) return e;
+        e = cudaEventRecord(ev_done, hot_stream);
+        if (e != cudaSuccess) return e;
+        return cudaStreamWaitEvent(s, ev_done, 0);
+    }
     cudaError_t e = launch_v2_decode_moe_gate_up(cp, s, cold3);
     if (e != cudaSuccess) return e;
     if (bm == 8) return launch_hot_gate_up<8>(p, s);
@@ -1984,5 +2024,7 @@ inline cudaError_t launch_v2_decode_moe_tc_layer(
 // Workspace byte requirements for the two FP32 accumulation buffers.
 inline size_t cold_out_bytes(int m) { return (size_t)m * H * sizeof(float); }
 inline size_t hot_out_bytes(int m) { return (size_t)m * TopK * H * sizeof(float); }
+
+#endif // !DSV41_NO_TC_MOE_KERNELS_DEF
 
 } // namespace v2_decode_moe_tc

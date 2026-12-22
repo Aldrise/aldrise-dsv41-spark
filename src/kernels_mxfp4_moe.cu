@@ -8,6 +8,8 @@
 #include "v2_router_bf16x.cuh"
 #define DSV41_NO_BUILD_DECODE_PLAN_DEF 1
 #include "v2_decode_plan.cuh"
+#define DSV41_NO_TC_MOE_KERNELS_DEF 1
+#include "v2_decode_moe_tc.cuh"
 
 #include "checkpoint_math.cuh"
 #include <cuda_fp8.h>
@@ -3466,6 +3468,505 @@ cudaError_t pack_tp3_routed_mtp(ResidentModelWeights& model, cudaStream_t s) {
     return cudaSuccess;
 }
 
+static inline bool w70_par192_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W70_PAR192");
+        if (e && *e) return std::atoi(e) != 0;
+        const char* e67 = std::getenv("DSV41_W67_TOPK_PAR");
+        if (e67 && *e67) return std::atoi(e67) != 0;
+        return true;
+    }();
+    return on;
+}
+
+// Wave 70 (backport of Day-4 router_topk_plan_par192_w67): parallel <<<M, 192>>>
+// 1-barrier 6-warp top-6 + last-CTA capture-safe Plan builder (M = 1..16, E = 384, K = 6).
+// 0 route diffs, 0 plan diffs vs router_topk_and_plan_w66; STACK:0, LOCAL:0.
+template <typename RouteOut>
+__global__ __launch_bounds__(192)
+void router_topk_plan_par192_w67(
+        const float* __restrict__ logits,
+        const float* __restrict__ bias,
+        RouteOut* __restrict__ routes,
+        v2_decode_moe::Plan* __restrict__ plan,
+        int M, float routed_scale, int plan_w,
+        int32_t* __restrict__ d_done) {
+    constexpr int EC = 384;
+    constexpr int NW = 6;
+    constexpr int MaxPairsSmall = 16 * 6;
+    constexpr int Classes = v2_decode_moe::MaxTileRows + 2;
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float w_ky[NW][6];
+    __shared__ float w_sc[NW][6];
+    __shared__ int   w_e[NW][6];
+    __shared__ int   s_last;
+
+    if (m < M) {
+        const int64_t row_off = (int64_t)m * EC;
+        const int e0 = warp * 64 + lane;
+        const int e1 = e0 + 32;
+        const float z0 = logits[row_off + e0];
+        const float z1 = logits[row_off + e1];
+        const float sp0 = (z0 > 20.0f) ? z0 : log1pf(expf(z0));
+        const float sp1 = (z1 > 20.0f) ? z1 : log1pf(expf(z1));
+        const float sc0 = sqrtf(sp0);
+        const float sc1 = sqrtf(sp1);
+        float ky0 = sc0 + bias[e0];
+        float ky1 = sc1 + bias[e1];
+
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            float best = -INFINITY;
+            int best_e = 0;
+            if (ky0 > -INFINITY && (ky0 > best || (ky0 == best && e0 < best_e))) {
+                best = ky0; best_e = e0;
+            }
+            if (ky1 > -INFINITY && (ky1 > best || (ky1 == best && e1 < best_e))) {
+                best = ky1; best_e = e1;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, off);
+                const int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+                if (ov > best || (ov == best && oe < best_e)) { best = ov; best_e = oe; }
+            }
+            float my_sc = 0.0f;
+            if (e0 == best_e) { my_sc = sc0; ky0 = -INFINITY; }
+            else if (e1 == best_e) { my_sc = sc1; ky1 = -INFINITY; }
+            const float win_sc = __shfl_sync(0xffffffffu, my_sc, best_e & 31);
+            if (lane == 0) {
+                w_ky[warp][k] = best;
+                w_sc[warp][k] = win_sc;
+                w_e[warp][k] = best_e;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (m < M && warp == 0) {
+        const int w0 = lane / 6, k0 = lane - w0 * 6;
+        float k_a = w_ky[w0][k0];
+        const float s_a = w_sc[w0][k0];
+        const int e_a = w_e[w0][k0];
+        float k_b = -INFINITY;
+        float s_b = 0.0f;
+        int e_b = EC;
+        if (lane < 4) {
+            const int idx = 32 + lane;
+            const int w1 = idx / 6, k1 = idx - w1 * 6;
+            k_b = w_ky[w1][k1];
+            s_b = w_sc[w1][k1];
+            e_b = w_e[w1][k1];
+        }
+        int ci[6];
+        float cs[6];
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            float best = -INFINITY;
+            int best_e = 0;
+            if (k_a > -INFINITY && (k_a > best || (k_a == best && e_a < best_e))) {
+                best = k_a; best_e = e_a;
+            }
+            if (k_b > -INFINITY && (k_b > best || (k_b == best && e_b < best_e))) {
+                best = k_b; best_e = e_b;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, off);
+                const int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+                if (ov > best || (ov == best && oe < best_e)) { best = ov; best_e = oe; }
+            }
+            float my_sc = 0.0f;
+            int my_hit = 0;
+            if (k_a > -INFINITY && e_a == best_e) { my_sc = s_a; k_a = -INFINITY; my_hit = 1; }
+            else if (k_b > -INFINITY && e_b == best_e) { my_sc = s_b; k_b = -INFINITY; my_hit = 1; }
+            const unsigned hmask = __ballot_sync(0xffffffffu, my_hit != 0);
+            const int win_lane = hmask ? (__ffs(hmask) - 1) : 0;
+            const float win_sc = __shfl_sync(0xffffffffu, my_sc, win_lane);
+            ci[k] = best_e;
+            cs[k] = win_sc;
+        }
+        if (lane == 0) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) sum += cs[k];
+            const float inv = routed_scale / (sum + 1e-20f);
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                const int e = ci[k];
+                int q = 0;
+                #pragma unroll
+                for (int j = 0; j < 6; ++j) q += (ci[j] < e);
+                routes[m].ids[q] = e;
+                routes[m].weights[q] = cs[k] * inv;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const int prev = atomicAdd(d_done, 1);
+        s_last = (prev == M - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    __shared__ int counts[EC];
+    __shared__ int cursor[EC];
+    __shared__ int warp_base_c[NW], warp_base_t[NW];
+    __shared__ v2_decode_moe::Group sg[MaxPairsSmall];
+    __shared__ int key_of[MaxPairsSmall];
+    __shared__ int so[MaxPairsSmall];
+    __shared__ int class_base[Classes];
+    __shared__ int class_count[Classes];
+    __shared__ int s_tiles, s_active;
+
+    if (tid == 0) {
+        *d_done = 0;
+        s_tiles = 0;
+        s_active = 0;
+    }
+    counts[tid] = 0;
+    counts[tid + 192] = 0;
+    if (tid < Classes) class_count[tid] = 0;
+    __syncthreads();
+
+    const int pairs = M * 6;
+    if (tid < pairs) {
+        const int t = tid / 6, j = tid - t * 6;
+        const int e = __ldcg(&routes[t].ids[j]);
+        if (e >= 0 && e < EC) atomicAdd(&counts[e], 1);
+    }
+    __syncthreads();
+
+    const int e_lo = 2 * tid;
+    const int e_hi = e_lo + 1;
+    const int c0 = counts[e_lo];
+    const int c1 = counts[e_hi];
+    const int tc0 = v2_decode_plan_detail::tile_count_for(c0, plan_w);
+    const int tc1 = v2_decode_plan_detail::tile_count_for(c1, plan_w);
+    int ic = c0 + c1;
+    int it = tc0 + tc1;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int pc = __shfl_up_sync(0xffffffffu, ic, off);
+        const int pt = __shfl_up_sync(0xffffffffu, it, off);
+        if (lane >= off) { ic += pc; it += pt; }
+    }
+    if (lane == 31) { warp_base_c[warp] = ic; warp_base_t[warp] = it; }
+    const unsigned nz0 = __ballot_sync(0xffffffffu, c0 > 0);
+    const unsigned nz1 = __ballot_sync(0xffffffffu, c1 > 0);
+    if (lane == 0 && (nz0 || nz1)) atomicAdd(&s_active, __popc(nz0) + __popc(nz1));
+    __syncthreads();
+
+    if (warp == 0) {
+        int wc = lane < NW ? warp_base_c[lane] : 0;
+        int wt = lane < NW ? warp_base_t[lane] : 0;
+        const int vc = wc, vt = wt;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int pc = __shfl_up_sync(0xffffffffu, wc, off);
+            const int pt = __shfl_up_sync(0xffffffffu, wt, off);
+            if (lane >= off) { wc += pc; wt += pt; }
+        }
+        if (lane < NW) { warp_base_c[lane] = wc - vc; warp_base_t[lane] = wt - vt; }
+        if (lane == NW - 1) s_tiles = wt;
+    }
+    __syncthreads();
+
+    const int ps0 = warp_base_c[warp] + (ic - (c0 + c1));
+    const int ts0 = warp_base_t[warp] + (it - (tc0 + tc1));
+    cursor[e_lo] = ps0;
+    cursor[e_hi] = ps0 + c0;
+    {
+        int at = ts0, off = ps0, rem = c0;
+        while (rem > 0) {
+            const int rw = v2_decode_plan_detail::split_rows(rem, plan_w);
+            sg[at++] = {e_lo, off, rw, 0};
+            off += rw; rem -= rw;
+        }
+        at = ts0 + tc0; off = ps0 + c0; rem = c1;
+        while (rem > 0) {
+            const int rw = v2_decode_plan_detail::split_rows(rem, plan_w);
+            sg[at++] = {e_hi, off, rw, 0};
+            off += rw; rem -= rw;
+        }
+    }
+    __syncthreads();
+
+    if (tid < pairs) {
+        const int t = tid / 6, j = tid - t * 6;
+        const int e = __ldcg(&routes[t].ids[j]);
+        if (e >= 0 && e < EC) {
+            const int slot = atomicAdd(&cursor[e], 1);
+            plan->token[slot] = t;
+            plan->route[slot] = __ldcg(&routes[t].weights[j]);
+        }
+    }
+    const int tiles = s_tiles;
+    if (tid < tiles) {
+        const bool split = (tid && sg[tid].expert == sg[tid - 1].expert) ||
+                           (tid + 1 < tiles && sg[tid].expert == sg[tid + 1].expert);
+        const int key = split ? (v2_decode_moe::MaxTileRows + 1) : sg[tid].count;
+        key_of[tid] = key;
+        atomicAdd(&class_count[key], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int cum = 0;
+        for (int k = Classes - 1; k >= 1; --k) { class_base[k] = cum; cum += class_count[k]; }
+        plan->active = s_active;
+        plan->tile_count = tiles;
+        plan->max_tile_rows = plan_w;
+    }
+    __syncthreads();
+    if (tid < tiles) {
+        const int key = key_of[tid];
+        int rank = 0;
+        for (int j = 0; j < tid; ++j) rank += (key_of[j] == key);
+        so[class_base[key] + rank] = tid;
+        plan->groups[tid] = sg[tid];
+    }
+    __syncthreads();
+    if (tid < tiles) plan->order[tid] = so[tid];
+}
+
+// Wave 70: Fused parallel <<<M, 192>>> Router TopK + HybridPlan builder for TC MoE
+// (M = 1..64, E = 384, K = 6, t_tc in 2..8). Eliminates separate router_topk + 1-CTA
+// k_build_hybrid_plan on Spark B=4/8; 0-ULP exact, STACK:0, LOCAL:0.
+template <typename RouteOut>
+__global__ __launch_bounds__(192)
+void router_topk_hybrid_plan_par192_w70(
+        const float* __restrict__ logits,
+        const float* __restrict__ bias,
+        RouteOut* __restrict__ routes,
+        v2_decode_moe_tc::HybridPlan* __restrict__ hp,
+        int M, int t_tc, float routed_scale,
+        int32_t* __restrict__ d_done) {
+    constexpr int EC = 384;
+    constexpr int NW = 6;
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float w_ky[NW][6];
+    __shared__ float w_sc[NW][6];
+    __shared__ int   w_e[NW][6];
+    __shared__ int   s_last;
+
+    if (m < M) {
+        const int64_t row_off = (int64_t)m * EC;
+        const int e0 = warp * 64 + lane;
+        const int e1 = e0 + 32;
+        const float z0 = logits[row_off + e0];
+        const float z1 = logits[row_off + e1];
+        const float sp0 = (z0 > 20.0f) ? z0 : log1pf(expf(z0));
+        const float sp1 = (z1 > 20.0f) ? z1 : log1pf(expf(z1));
+        const float sc0 = sqrtf(sp0);
+        const float sc1 = sqrtf(sp1);
+        float ky0 = sc0 + bias[e0];
+        float ky1 = sc1 + bias[e1];
+
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            float best = -INFINITY;
+            int best_e = 0;
+            if (ky0 > -INFINITY && (ky0 > best || (ky0 == best && e0 < best_e))) {
+                best = ky0; best_e = e0;
+            }
+            if (ky1 > -INFINITY && (ky1 > best || (ky1 == best && e1 < best_e))) {
+                best = ky1; best_e = e1;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, off);
+                const int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+                if (ov > best || (ov == best && oe < best_e)) { best = ov; best_e = oe; }
+            }
+            float my_sc = 0.0f;
+            if (e0 == best_e) { my_sc = sc0; ky0 = -INFINITY; }
+            else if (e1 == best_e) { my_sc = sc1; ky1 = -INFINITY; }
+            const float win_sc = __shfl_sync(0xffffffffu, my_sc, best_e & 31);
+            if (lane == 0) {
+                w_ky[warp][k] = best;
+                w_sc[warp][k] = win_sc;
+                w_e[warp][k] = best_e;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (m < M && warp == 0) {
+        const int w0 = lane / 6, k0 = lane - w0 * 6;
+        float k_a = w_ky[w0][k0];
+        const float s_a = w_sc[w0][k0];
+        const int e_a = w_e[w0][k0];
+        float k_b = -INFINITY;
+        float s_b = 0.0f;
+        int e_b = EC;
+        if (lane < 4) {
+            const int idx = 32 + lane;
+            const int w1 = idx / 6, k1 = idx - w1 * 6;
+            k_b = w_ky[w1][k1];
+            s_b = w_sc[w1][k1];
+            e_b = w_e[w1][k1];
+        }
+        int ci[6];
+        float cs[6];
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            float best = -INFINITY;
+            int best_e = 0;
+            if (k_a > -INFINITY && (k_a > best || (k_a == best && e_a < best_e))) {
+                best = k_a; best_e = e_a;
+            }
+            if (k_b > -INFINITY && (k_b > best || (k_b == best && e_b < best_e))) {
+                best = k_b; best_e = e_b;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, off);
+                const int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+                if (ov > best || (ov == best && oe < best_e)) { best = ov; best_e = oe; }
+            }
+            float my_sc = 0.0f;
+            int my_hit = 0;
+            if (k_a > -INFINITY && e_a == best_e) { my_sc = s_a; k_a = -INFINITY; my_hit = 1; }
+            else if (k_b > -INFINITY && e_b == best_e) { my_sc = s_b; k_b = -INFINITY; my_hit = 1; }
+            const unsigned hmask = __ballot_sync(0xffffffffu, my_hit != 0);
+            const int win_lane = hmask ? (__ffs(hmask) - 1) : 0;
+            const float win_sc = __shfl_sync(0xffffffffu, my_sc, win_lane);
+            ci[k] = best_e;
+            cs[k] = win_sc;
+        }
+        if (lane == 0) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) sum += cs[k];
+            const float inv = routed_scale / (sum + 1e-20f);
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                const int e = ci[k];
+                int q = 0;
+                #pragma unroll
+                for (int j = 0; j < 6; ++j) q += (ci[j] < e);
+                routes[m].ids[q] = e;
+                routes[m].weights[q] = cs[k] * inv;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const int prev = atomicAdd(d_done, 1);
+        s_last = (prev == M - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    __shared__ int counts[EC];
+    __shared__ int cursor[EC];
+    __shared__ int wpos[NW], whot[NW], wcold[NW];
+    __shared__ int s_hot, s_cold;
+
+    if (tid == 0) {
+        *d_done = 0;
+        s_hot = 0;
+        s_cold = 0;
+    }
+    counts[tid] = 0;
+    counts[tid + 192] = 0;
+    __syncthreads();
+
+    const int pairs = M * 6;
+    for (int p = tid; p < pairs; p += 192) {
+        const int t = p / 6, j = p - t * 6;
+        const int e = __ldcg(&routes[t].ids[j]);
+        if (e >= 0 && e < EC) atomicAdd(&counts[e], 1);
+    }
+    __syncthreads();
+
+    const int e_lo = 2 * tid;
+    const int e_hi = e_lo + 1;
+    const int c0 = counts[e_lo], c1 = counts[e_hi];
+    const int vh0 = (c0 >= t_tc) ? 1 : 0, vh1 = (c1 >= t_tc) ? 1 : 0;
+    const int vc0 = (c0 > 0 && c0 < t_tc) ? 1 : 0, vc1 = (c1 > 0 && c1 < t_tc) ? 1 : 0;
+    int sp = c0 + c1, sh = vh0 + vh1, sc = vc0 + vc1;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int ap = __shfl_up_sync(0xffffffffu, sp, off);
+        const int ah = __shfl_up_sync(0xffffffffu, sh, off);
+        const int ac = __shfl_up_sync(0xffffffffu, sc, off);
+        if (lane >= off) { sp += ap; sh += ah; sc += ac; }
+    }
+    if (lane == 31) { wpos[warp] = sp; whot[warp] = sh; wcold[warp] = sc; }
+    __syncthreads();
+    if (warp == 0) {
+        int wp = lane < NW ? wpos[lane] : 0;
+        int wh = lane < NW ? whot[lane] : 0;
+        int wc = lane < NW ? wcold[lane] : 0;
+        const int op = wp, oh = wh, oc = wc;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int ap = __shfl_up_sync(0xffffffffu, wp, off);
+            const int ah = __shfl_up_sync(0xffffffffu, wh, off);
+            const int ac = __shfl_up_sync(0xffffffffu, wc, off);
+            if (lane >= off) { wp += ap; wh += ah; wc += ac; }
+        }
+        if (lane < NW) { wpos[lane] = wp - op; whot[lane] = wh - oh; wcold[lane] = wc - oc; }
+        if (lane == NW - 1) { s_hot = wh; s_cold = wc; }
+    }
+    __syncthreads();
+
+    const int pe0 = wpos[warp] + (sp - (c0 + c1));
+    const int he0 = whot[warp] + (sh - (vh0 + vh1));
+    const int ce0 = wcold[warp] + (sc - (vc0 + vc1));
+    cursor[e_lo] = pe0;
+    cursor[e_hi] = pe0 + c0;
+    auto emit_exp = [&](int e, int c, int pe, int he, int ce) {
+        if (c > 0) {
+            if (c >= t_tc) {
+                hp->hot_expert[he] = e;
+                hp->hot_begin[he] = pe;
+                hp->hot_count_rows[he] = c;
+            } else {
+                hp->cold.groups[ce].expert = e;
+                hp->cold.groups[ce].begin = pe;
+                hp->cold.groups[ce].count = c;
+                hp->cold.groups[ce].reserved = 0;
+                hp->cold.order[ce] = ce;
+            }
+        }
+    };
+    emit_exp(e_lo, c0, pe0, he0, ce0);
+    emit_exp(e_hi, c1, pe0 + c0, he0 + vh0, ce0 + vc0);
+    __syncthreads();
+
+    if (tid == 0) {
+        hp->active_m = M;
+        hp->hot_count = s_hot;
+        hp->cold.tile_count = s_cold;
+        hp->cold.active = s_cold;
+        hp->cold.max_tile_rows = 8;
+    }
+    for (int p = tid; p < pairs; p += 192) {
+        const int t = p / 6, j = p - t * 6;
+        const int e = __ldcg(&routes[t].ids[j]);
+        if (e >= 0 && e < EC) {
+            const int slot = atomicAdd(&cursor[e], 1);
+            hp->cold.token[slot] = t;
+            hp->cold.route[slot] = __ldcg(&routes[t].weights[j]);
+            hp->tok_slot[t * 6 + j] = slot;
+            hp->slot_hot[slot] = (counts[e] >= t_tc) ? 1 : 0;
+        }
+    }
+}
+
 struct Mxfp4MoeWorkspace::Impl {
     int max_rows = 0;
     int route_rows = 0;
@@ -3495,6 +3996,7 @@ struct Mxfp4MoeWorkspace::Impl {
     TileDesc* d_tile_list = nullptr;
     int32_t* d_total_chunks = nullptr;
     int32_t* d_task_counter = nullptr;
+    int32_t* d_w70_tp_done = nullptr;
 
     uint8_t* d_x_fp8 = nullptr;
     uint8_t* d_x_scale = nullptr;
@@ -3567,6 +4069,7 @@ cudaError_t Mxfp4MoeWorkspace::init(int max_rows, int tp_size, bool v2_tight) {
         MOE_ALLOC(im->d_tile_list, MAX_CHUNKS_CAP, TileDesc);
         MOE_ALLOC(im->d_total_chunks, 2, int32_t);
         MOE_ALLOC(im->d_task_counter, 1 + W2_MAX_SLICES, int32_t);
+        MOE_ALLOC(im->d_w70_tp_done, 1, int32_t);
         MOE_ALLOC(im->d_sorted_pair, max_pairs, int32_t);
         const size_t decode_slots = (size_t)(max_rows < MAX_VERIFY_ROWS ? max_rows : MAX_VERIFY_ROWS) * MAX_TOPK_CAP * HIDDEN_DIM;
         // The shared expert has finished reading d_shared_gate before W2.
@@ -3598,6 +4101,7 @@ cudaError_t Mxfp4MoeWorkspace::init(int max_rows, int tp_size, bool v2_tight) {
     if (err == cudaSuccess) {
         cudaMemset(im->d_counts, 0, MAX_EXPERTS_CAP * sizeof(int32_t));
         cudaMemset(im->d_task_counter, 0, (1 + W2_MAX_SLICES) * sizeof(int32_t));
+        cudaMemset(im->d_w70_tp_done, 0, sizeof(int32_t));
         const size_t w2_bytes =
             std::max((size_t)(max_rows < MAX_VERIFY_ROWS ? max_rows : MAX_VERIFY_ROWS) *
                          MAX_TOPK_CAP * HIDDEN_DIM,
@@ -3673,6 +4177,7 @@ void Mxfp4MoeWorkspace::shutdown() {
     cudaFree(im->d_tile_list);
     cudaFree(im->d_total_chunks);
     cudaFree(im->d_task_counter);
+    cudaFree(im->d_w70_tp_done);
     cudaFree(im->d_x_fp8);
     cudaFree(im->d_x_scale);
     cudaFree(im->d_inter_fp8);
@@ -3783,8 +4288,28 @@ cudaError_t Mxfp4MoeWorkspace::route_sp(const __nv_bfloat16* x, const LayerMoeWe
         launch_router_gemm_small(x, moe.gate_weight, logits, rows, E, s,
                                  force_mma_split && rows <= 16);
     }
+    if (opt_plan != nullptr && opt_plan_w < 0 && rows >= 1 && rows <= 64 &&
+        E == 384 && K == 6 && w70_par192_enabled() && impl_->d_w70_tp_done) {
+        const int t_tc = -opt_plan_w;
+        if (t_tc >= 2 && t_tc <= 8) {
+            router_topk_hybrid_plan_par192_w70<<<rows, 192, 0, s>>>(
+                logits, moe.gate_bias,
+                reinterpret_cast<w22route::W22RouteRow*>(local_routes),
+                reinterpret_cast<v2_decode_moe_tc::HybridPlan*>(opt_plan),
+                rows, t_tc, ROUTED_SCALE_FACTOR, impl_->d_w70_tp_done);
+            return cudaGetLastError();
+        }
+    }
     if (opt_plan != nullptr && rows >= 1 && rows <= 16 && E == 384 && K == 6 &&
         opt_plan_w == 4 && w66_fuse_topk_plan_enabled()) {
+        if (w70_par192_enabled() && impl_->d_w70_tp_done) {
+            router_topk_plan_par192_w67<<<rows, 192, 0, s>>>(
+                logits, moe.gate_bias,
+                reinterpret_cast<w22route::W22RouteRow*>(local_routes),
+                reinterpret_cast<v2_decode_moe::Plan*>(opt_plan),
+                rows, ROUTED_SCALE_FACTOR, opt_plan_w, impl_->d_w70_tp_done);
+            return cudaGetLastError();
+        }
         router_topk_and_plan_w66<16, 16, false><<<1, 512, 0, s>>>(
             logits, moe.gate_bias,
             reinterpret_cast<w22route::W22RouteRow*>(local_routes),

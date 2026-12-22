@@ -896,11 +896,53 @@ static void enumerate_ipv4_ifaces(std::vector<NetIfIpv4>& out) {
     freeifaddrs(ifap);
 }
 
+struct RoceCidrFilter {
+    uint32_t net;  // host byte order, pre-masked
+    uint32_t mask; // host byte order
+};
+
+static std::vector<RoceCidrFilter> parse_roce_cidr_env() {
+    std::vector<RoceCidrFilter> out;
+    const char* spec = getenv("DSV41_ROCE_CIDR");
+    if (!spec || !spec[0]) return out;
+    const char* p = spec;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';') ++p;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\t') ++p;
+        std::string tok(start, static_cast<size_t>(p - start));
+        int prefix_len = 24;
+        const size_t slash = tok.find('/');
+        std::string ip_str = (slash == std::string::npos) ? tok : tok.substr(0, slash);
+        if (slash != std::string::npos) {
+            char* end = nullptr;
+            const long v = strtol(tok.c_str() + slash + 1, &end, 10);
+            if (!end || *end != '\0' || v < 0 || v > 32) continue;
+            prefix_len = static_cast<int>(v);
+        }
+        struct in_addr ia{};
+        if (inet_pton(AF_INET, ip_str.c_str(), &ia) != 1) continue;
+        const uint32_t ip_h = ntohl(ia.s_addr);
+        const uint32_t mask = (prefix_len == 0) ? 0u : (~0u << (32 - prefix_len));
+        out.push_back(RoceCidrFilter{ip_h & mask, mask});
+    }
+    return out;
+}
+
+static bool ipv4_in_cidr_list(uint32_t ip_host, const std::vector<RoceCidrFilter>& cidrs) {
+    for (const auto& c : cidrs) {
+        if ((ip_host & c.mask) == c.net) return true;
+    }
+    return false;
+}
+
 static bool probe_local_roce_nics(std::vector<DiscoveredNic>& out) {
     out.clear();
     std::vector<NetIfIpv4> ifaces;
     enumerate_ipv4_ifaces(ifaces);
     const int forced_gid = parse_env_int("DSV41_RDMA_GID_INDEX", -1);
+    const std::vector<RoceCidrFilter> cidr_filters = parse_roce_cidr_env();
 
     int ndev = 0;
     struct ibv_device** dev_list = ibv_get_device_list(&ndev);
@@ -950,6 +992,7 @@ static bool probe_local_roce_nics(std::vector<DiscoveredNic>& out) {
 
             uint32_t g_ip = gid_ipv4_host(gid);
             if (g_ip == 0) continue;
+            if (!cidr_filters.empty() && !ipv4_in_cidr_list(g_ip, cidr_filters)) continue;
 
             char ndev_path[256], ndev_buf[64] = {0};
             snprintf(ndev_path, sizeof(ndev_path),
@@ -2516,14 +2559,92 @@ static bool solve_cluster_topology(
         return true;
     }
 
-    // W == 4: Check full 6-edge mesh first, otherwise solve Hamiltonian 4-cycle!
+    // W == 4: Check full 6-edge mesh (switched RoCE fabric), otherwise solve
+    // Hamiltonian 4-cycle on switchless direct links.
+    // On switched fabrics (all6 == true), default to synthesizing a logical
+    // dual-rail TOPO_RING_4 (0-1-2-3-0) so RING_SP4, V2 Engine, and continuous
+    // batching (max_batch > 1) stay enabled unless DSV41_RDMA_FORCE_MESH4=1 or
+    // V2/SP4 are both disabled.
     bool all6 = true;
     for (int a = 0; a < 4; ++a)
         for (int b = a + 1; b < 4; ++b)
             if (pair_links[a][b].num_rails <= 0) all6 = false;
-    if (all6 && parse_env_int("DSV41_RDMA_FORCE_RING4", 0) == 0) {
+    const bool force_mesh4 = parse_env_int("DSV41_RDMA_FORCE_MESH4", 0) == 1;
+    const bool want_ring4 = !force_mesh4 &&
+                            (parse_env_int("DSV41_RDMA_FORCE_RING4", 0) == 1 ||
+                             parse_env_int("DSV41_SP4", 0) == 1 ||
+                             parse_env_int("DSV41_V2", 1) == 1);
+    if (all6 && !want_ring4) {
         im->topo_mode = TOPO_MESH_4;
         return true;
+    }
+
+    if (all6) {
+        // Synthesize a balanced logical 4-node dual-rail ring (0-1-2-3-0) over
+        // the switched fabric: spread across distinct NICs/subnets when multiple
+        // ports exist, and ensure num_rails == 2 on every cycle edge (duplicating
+        // rail 0 on 1-port switched nodes) so RING_SP4 negotiates cleanly.
+        int used_cnt[4][DSV41_MAX_NICS] = {};
+        for (int e = 0; e < 4; ++e) {
+            const int a = e;
+            const int b = (e + 1) % 4;
+            SolvedPairLink link{};
+            int prev_ia = -1, prev_ib = -1;
+            uint32_t prev_sub = 0;
+            bool has_prev_sub = false;
+            for (int k = 0; k < DSV41_MAX_RAILS; ++k) {
+                int best_ia = -1, best_ib = -1;
+                int best_score = 1 << 30;
+                for (uint32_t ia = 0; ia < all_cats[a].num_nics; ++ia) {
+                    const DiscoveredNic& na = all_cats[a].nics[ia];
+                    if (na.ipv4 == 0) continue;
+                    for (uint32_t ib = 0; ib < all_cats[b].num_nics; ++ib) {
+                        const DiscoveredNic& nb = all_cats[b].nics[ib];
+                        if (nb.ipv4 == 0 || na.netmask != nb.netmask ||
+                            (na.ipv4 & na.netmask) != (nb.ipv4 & nb.netmask)) continue;
+                        int sc = (used_cnt[a][ia] + used_cnt[b][ib]) * 1000;
+                        if (k == 1) {
+                            if (static_cast<int>(ia) == prev_ia) sc += 500;
+                            if (static_cast<int>(ib) == prev_ib) sc += 500;
+                            if (has_prev_sub && (na.ipv4 & na.netmask) == prev_sub) sc += 100;
+                        }
+                        sc += static_cast<int>(ia) * 4 + static_cast<int>(ib);
+                        if (sc < best_score) {
+                            best_score = sc;
+                            best_ia = static_cast<int>(ia);
+                            best_ib = static_cast<int>(ib);
+                        }
+                    }
+                }
+                if (best_ia < 0) break;
+                link.nic_a[link.num_rails] = best_ia;
+                link.nic_b[link.num_rails] = best_ib;
+                link.num_rails++;
+                used_cnt[a][best_ia]++;
+                used_cnt[b][best_ib]++;
+                prev_ia = best_ia;
+                prev_ib = best_ib;
+                prev_sub = all_cats[a].nics[best_ia].ipv4 & all_cats[a].nics[best_ia].netmask;
+                has_prev_sub = true;
+            }
+            if (link.num_rails == 1) {
+                link.nic_a[1] = link.nic_a[0];
+                link.nic_b[1] = link.nic_b[0];
+                link.num_rails = 2;
+            }
+            pair_links[a][b] = link;
+            SolvedPairLink rev{};
+            rev.num_rails = link.num_rails;
+            for (int r = 0; r < link.num_rails; ++r) {
+                rev.nic_a[r] = link.nic_b[r];
+                rev.nic_b[r] = link.nic_a[r];
+            }
+            pair_links[b][a] = rev;
+        }
+        fprintf(stderr,
+                "[DSV41_RDMA] rank=%d switched fabric (all 6 pairs reachable): "
+                "synthesizing logical dual-rail TOPO_RING_4 (0-1-2-3-0) for V2/SP4\n",
+                im->rank);
     }
 
     const int perms[3][4] = {

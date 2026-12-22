@@ -401,9 +401,20 @@ namespace detail {
 
 class JsonParserImpl {
 public:
-    JsonParserImpl(const char* data, size_t len) : p_(data), e_(data + len) {}
+    JsonParserImpl(const char* data, size_t len,
+                   std::vector<int32_t>* fast_root_ids = nullptr,
+                   bool* out_pre_tokenized = nullptr,
+                   size_t max_ids = 0,
+                   int32_t max_vocab_id = 0)
+        : p_(data),
+          e_(data + len),
+          fast_root_ids_(fast_root_ids),
+          out_pre_tokenized_(out_pre_tokenized),
+          max_ids_(max_ids),
+          max_vocab_id_(max_vocab_id) {}
 
     bool parse(JsonVal& out) {
+        if (out_pre_tokenized_) *out_pre_tokenized_ = false;
         skip_ws();
         if (!parse_value(out, 0)) return false;
         skip_ws();
@@ -413,6 +424,45 @@ public:
 private:
     const char* p_;
     const char* e_;
+    std::vector<int32_t>* fast_root_ids_ = nullptr;
+    bool* out_pre_tokenized_ = nullptr;
+    size_t max_ids_ = 0;
+    int32_t max_vocab_id_ = 0;
+
+    bool peek_int_array() const {
+        if (p_ >= e_ || *p_ != '[') return false;
+        const char* q = p_ + 1;
+        while (q < e_ && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')) ++q;
+        if (q < e_ && *q == ']') return true;
+        return q < e_ && *q >= '0' && *q <= '9';
+    }
+
+    // Zero-DOM fast path for root prompt_token_ids / prompt:[int,...].
+    bool parse_root_ids(std::vector<int32_t>& ids) {
+        skip_ws();
+        if (p_ == e_ || *p_++ != '[') return false;
+        ids.clear();
+        skip_ws();
+        if (p_ < e_ && *p_ == ']') { ++p_; return true; }
+        for (;;) {
+            skip_ws();
+            if (p_ == e_ || *p_ < '0' || *p_ > '9') return false;
+            if (max_ids_ > 0 && ids.size() >= max_ids_) return false;
+            int32_t id = 0;
+            auto end = std::from_chars(p_, e_, id);
+            if (end.ec != std::errc{} || id < 0 ||
+                (max_vocab_id_ > 0 && id >= max_vocab_id_) ||
+                (*p_ == '0' && end.ptr != p_ + 1)) {
+                return false;
+            }
+            ids.push_back(id);
+            p_ = end.ptr;
+            skip_ws();
+            if (p_ == e_) return false;
+            if (*p_ == ']') { ++p_; return true; }
+            if (*p_++ != ',') return false;
+        }
+    }
 
     void skip_ws() {
         while (p_ < e_) {
@@ -454,6 +504,14 @@ private:
         ++p_;
         out.clear();
         while (p_ < e_) {
+            const char* run = p_;
+            while (p_ < e_) {
+                unsigned char c = static_cast<unsigned char>(*p_);
+                if (c == '"' || c == '\\' || c < 0x20) break;
+                ++p_;
+            }
+            if (p_ > run) out.append(run, static_cast<size_t>(p_ - run));
+            if (p_ >= e_) return false;
             unsigned char c = static_cast<unsigned char>(*p_++);
             if (c == '"') return true;
             if (c == '\\') {
@@ -490,8 +548,7 @@ private:
                     default: return false;
                 }
             } else {
-                if (c < 0x20) return false;
-                out.push_back(static_cast<char>(c));
+                return false; // unescaped control char < 0x20
             }
         }
         return false;
@@ -569,7 +626,18 @@ private:
                 if (p_ >= e_ || *p_ != ':') return false;
                 ++p_;
                 JsonVal v;
-                if (!parse_value(v, depth + 1)) return false;
+                const bool root_ids = (depth == 0) && (fast_root_ids_ != nullptr) &&
+                    (key == "prompt_token_ids" || (key == "prompt" && peek_int_array()));
+                if (root_ids) {
+                    if (out.has(key) || (out_pre_tokenized_ && *out_pre_tokenized_) ||
+                        !parse_root_ids(*fast_root_ids_)) {
+                        return false;
+                    }
+                    if (out_pre_tokenized_) *out_pre_tokenized_ = true;
+                    v = JsonVal::make_null();
+                } else if (!parse_value(v, depth + 1)) {
+                    return false;
+                }
                 out.set(key, std::move(v));
                 skip_ws();
                 if (p_ >= e_) return false;
@@ -672,6 +740,16 @@ inline bool parse_json(const std::string& s, JsonVal& out) {
     return parse_json(s.data(), s.size(), out);
 }
 
+inline bool parse_json_with_fast_ids(const char* data, size_t len, JsonVal& out,
+                                     std::vector<int32_t>* fast_root_ids,
+                                     bool* out_pre_tokenized,
+                                     size_t max_ids, int32_t max_vocab_id) {
+    out = JsonVal{};
+    detail::JsonParserImpl p(data, len, fast_root_ids, out_pre_tokenized,
+                             max_ids, max_vocab_id);
+    return p.parse(out);
+}
+
 // Python `json.dumps(x, ensure_ascii=False)` exact serializer (separators ", " / ": ").
 inline std::string to_json_py(const JsonVal& v) {
     std::string out;
@@ -697,6 +775,7 @@ struct ChatRenderOptions {
     bool default_add_generation_prompt = true;
     bool normalize_tool_arguments = true; // Parse JSON string tool_calls[].function.arguments into objects
     bool normalize_developer_role = true; // Map role="developer" -> "system"
+    bool stable_thinking_prefix = false;  // Wave 70-S: keep token-index-1 Reasoning Effort header invariant across thinking OFF<->ON toggles
 };
 
 struct ChatRenderResult {
@@ -924,6 +1003,9 @@ inline ChatRenderResult render_deepseek_chat_template(const JsonVal& body,
     const JsonVal* kw_drop_thinking   = resolve_kw("drop_thinking");
     const JsonVal* kw_reasoning_eff   = resolve_kw("reasoning_effort");
     const JsonVal* kw_add_gen_prompt  = resolve_kw("add_generation_prompt");
+    const JsonVal* kw_stable_prefix   = resolve_kw("stable_thinking_prefix");
+    const bool stable_thinking_prefix =
+        kw_stable_prefix ? is_truthy(*kw_stable_prefix) : opts.stable_thinking_prefix;
 
     // 0a. Resolve thinking_mode.
     std::string thinking_mode;
@@ -1258,10 +1340,11 @@ inline ChatRenderResult render_deepseek_chat_template(const JsonVal& body,
         }
 
         if (idx == 0) {
-            if (thinking || role == "system") {
+            const bool emit_effort = thinking || stable_thinking_prefix;
+            if (emit_effort || role == "system") {
                 out += detail::tok_sys();
             }
-            if (thinking) {
+            if (emit_effort) {
                 out += "Reasoning Effort: " + std::to_string(budget) +
                        " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
             }
@@ -2118,7 +2201,8 @@ struct AnthropicConvertResult {
     std::string cache_salt;
 };
 
-inline AnthropicConvertResult convert_anthropic_to_deepseek_chat(const JsonVal& anth_body) {
+inline AnthropicConvertResult convert_anthropic_to_deepseek_chat(
+    const JsonVal& anth_body, const ChatRenderOptions& render_opts = {}) {
     AnthropicConvertResult res;
     if (!anth_body.is_object()) {
         res.error = "request body must be a JSON object";
@@ -2377,7 +2461,7 @@ inline AnthropicConvertResult convert_anthropic_to_deepseek_chat(const JsonVal& 
         }
     }
 
-    res.rendered = render_deepseek_chat_template(chat_body);
+    res.rendered = render_deepseek_chat_template(chat_body, render_opts);
     if (!res.rendered.ok) {
         res.error = res.rendered.error;
         return res;
@@ -2409,14 +2493,15 @@ inline AnthropicConvertResult convert_anthropic_to_deepseek_chat(const JsonVal& 
     return res;
 }
 
-inline AnthropicConvertResult convert_anthropic_to_deepseek_chat(const std::string& anth_body_json) {
+inline AnthropicConvertResult convert_anthropic_to_deepseek_chat(
+    const std::string& anth_body_json, const ChatRenderOptions& render_opts = {}) {
     JsonVal body;
     if (!parse_json(anth_body_json, body)) {
         AnthropicConvertResult res;
         res.error = "invalid JSON body";
         return res;
     }
-    return convert_anthropic_to_deepseek_chat(body);
+    return convert_anthropic_to_deepseek_chat(body, render_opts);
 }
 
 struct AnthropicUsage {

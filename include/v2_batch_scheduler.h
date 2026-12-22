@@ -81,6 +81,7 @@ static constexpr uint32_t kBatchOpRetire  = 4;  // Rank0 -> all: retire banks
 static constexpr uint32_t kBatchOpWarm    = 5;  // Rank0 -> all: restore warm prompt snapshot
 static constexpr uint32_t kBatchOpPrefillPacked = 6; // Wave 37B: packed multi-slot short prefill
 static constexpr uint32_t kBatchOpDraftAndDecode = 7; // Wave 50: fused draft+decode opcode
+static constexpr uint32_t kBatchOpPrefillPackedChunk = 8; // Wave 70: packed multi-slot C4 chunk prefill
 
 // Wave 50: flag in BatchStepCmd::pad[0] instructing all ranks to run
 // lockstep post-commit batch_draft_worker for the next round (2->1 TCP/round).
@@ -132,6 +133,8 @@ static constexpr int kPlanFlagVerifyCut   = 16;
 static constexpr int kPlanFlagDraftSvd    = 32;
 static constexpr int kPlanFlagStartsInThink = 64;   // Wave 61-B: prompt ends inside open <think>
 static constexpr int kPlanFlagPrefixCache  = 256; // packed prefill: save warm snapshot
+static constexpr int kPlanFlagFirstChunk   = 512; // Wave 70: packed chunk prefill first chunk (reset bank)
+static constexpr int kPlanFlagLastChunk    = 1024; // Wave 70: packed chunk prefill last chunk (sample anchor)
 
 // ----------------------------------------------------------------------------
 // 1. Lightweight request / streaming / metrics types
@@ -398,6 +401,39 @@ public:
         return int(chosen.size());
     }
 
+    // Wave 70: pop 2..max_n consecutive non-exclusive chunk-eligible requests
+    // (prompt_len in (min_prompt, max_prompt]) from the queue front for cross-slot
+    // packed 8K/5.3K chunk prefill (staggered C4). Returns 0 unless >= 2 qualify.
+    template <class PickBank>
+    int pop_packed_chunk_admit(int max_n, int min_prompt, int max_prompt,
+                               std::vector<int> free_banks,
+                               std::vector<RequestPtr>& out_reqs,
+                               std::vector<int>& out_banks,
+                               PickBank pick_bank) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (max_n < 2 || q_.empty()) return 0;
+        std::vector<int> banks;
+        std::vector<RequestPtr> chosen;
+        auto fb = free_banks;
+        for (size_t i = 0; i < q_.size() && int(chosen.size()) < max_n; ++i) {
+            const RequestPtr& r = q_[i];
+            if (!r || r->exclusive) break;
+            const int L = int(r->prompt_ids.size());
+            if (L <= min_prompt || L > max_prompt) break;
+            const int idx = pick_bank(*r, fb);
+            if (idx < 0) break;
+            banks.push_back(fb[size_t(idx)]);
+            fb.erase(fb.begin() + idx);
+            chosen.push_back(r);
+        }
+        if (chosen.size() < 2) return 0;
+        q_.erase(q_.begin(), q_.begin() + std::ptrdiff_t(chosen.size()));
+        approx_size_.store(q_.size(), std::memory_order_release);
+        for (auto& r : chosen) out_reqs.push_back(std::move(r));
+        for (int b : banks) out_banks.push_back(b);
+        return int(chosen.size());
+    }
+
     // Wait for a request or close/timeout.  Returns false on timeout or close.
     bool wait_pop(RequestPtr& out, int timeout_ms, const std::atomic<bool>* stop) {
         std::unique_lock<std::mutex> lk(mu_);
@@ -632,12 +668,21 @@ struct SchedulerConfig {
     bool packed_short_prefill = true;
     int packed_short_max_prompt = 1024;
     int packed_short_max_total = 2048;
+    // Wave 70: cross-slot packed chunk prefill for staggered C4 (opt-in by engine).
+    bool packed_chunk_prefill = false;
+    int packed_chunk_max_total = 16384;
+    int packed_chunk_max_slots = 3;
+    int packed_chunk_max_prompt = 65536;
 };
 
 struct PackedShortPlan {
     int n = 0;
     int banks[kMaxBatch] = {};
     int lens[kMaxBatch] = {};
+    int chunk_start[kMaxBatch] = {};
+    int prompt_lens[kMaxBatch] = {};
+    bool first_chunk[kMaxBatch] = {};
+    bool last_chunk[kMaxBatch] = {};
     RequestPtr reqs[kMaxBatch];
 };
 
@@ -810,7 +855,7 @@ struct AdmitDecision {
 };
 
 struct RoundDecision {
-    enum Kind { kIdle, kAdmitChunk, kSingleStreamDecode, kBatchDecode, kExclusiveRun, kAdmitPackedShort } kind = kIdle;
+    enum Kind { kIdle, kAdmitChunk, kSingleStreamDecode, kBatchDecode, kExclusiveRun, kAdmitPackedShort, kAdmitPackedChunk } kind = kIdle;
     RequestPtr req;          // kExclusiveRun: dequeued exclusive request
     int bank = -1;
     int chunk_start = 0;
@@ -1328,7 +1373,65 @@ public:
             ? std::min(std::max(1, cfg_.prefill_chunk_rows),
                        std::max(1, cfg_.interleave_chunk_rows))
             : std::max(1, cfg_.prefill_chunk_rows);
-        // 1. Pending prefill chunk for an already-admitted request.
+        // 1. Pending prefill chunk(s) for already-admitted requests.
+        // Wave 70: if >=2 slots are simultaneously prefilling with matching
+        // last-chunk parity (so bounded 21L prefill applies cleanly to non-last
+        // chunks), pack their chunks into one shared-weight MoE pass (C4 win).
+        if (cfg_.packed_chunk_prefill && cfg_.packed_chunk_max_total >= 2048) {
+            std::vector<int> pref_banks;
+            for (int b = 0; b < cfg_.max_batch; ++b) {
+                const SlotState& s = slots_[size_t(b)];
+                if (s.active && s.prefilling && s.req) pref_banks.push_back(b);
+            }
+            if (pref_banks.size() >= 2) {
+                const int n_cand = std::min(int(pref_banks.size()),
+                                            std::clamp(cfg_.packed_chunk_max_slots, 2, kMaxBatch));
+                const int per_cap = std::max(
+                    256, std::min(chunk_cap, (cfg_.packed_chunk_max_total / n_cand) & ~255));
+                auto try_group = [&](bool want_last) -> bool {
+                    std::vector<int> grp;
+                    for (int b : pref_banks) {
+                        const SlotState& s = slots_[size_t(b)];
+                        if ((s.prefill_next & 3) != 0) continue;
+                        const int remain = s.req->prompt_len - s.prefill_next;
+                        const bool is_last = (remain <= per_cap);
+                        if (is_last == want_last) grp.push_back(b);
+                        if (int(grp.size()) >= n_cand) break;
+                    }
+                    if (grp.size() < 2) return false;
+                    const int ng = int(grp.size());
+                    const int gcap = std::max(
+                        256, std::min(chunk_cap, (cfg_.packed_chunk_max_total / ng) & ~255));
+                    int tot_pad = 0;
+                    for (int i = 0; i < ng; ++i) {
+                        const SlotState& s = slots_[size_t(grp[size_t(i)])];
+                        const int remain = s.req->prompt_len - s.prefill_next;
+                        const int rows = std::min(remain, gcap);
+                        tot_pad += (rows + 3) & ~3;
+                    }
+                    if (tot_pad > cfg_.packed_chunk_max_total) return false;
+                    d.kind = RoundDecision::kAdmitPackedChunk;
+                    d.packed.n = ng;
+                    for (int i = 0; i < ng; ++i) {
+                        const int b = grp[size_t(i)];
+                        const SlotState& s = slots_[size_t(b)];
+                        const int remain = s.req->prompt_len - s.prefill_next;
+                        const int rows = std::min(remain, gcap);
+                        d.packed.banks[i] = b;
+                        d.packed.chunk_start[i] = s.prefill_next;
+                        d.packed.lens[i] = rows;
+                        d.packed.prompt_lens[i] = s.req->prompt_len;
+                        d.packed.first_chunk[i] = (s.prefill_next == 0);
+                        d.packed.last_chunk[i] = (s.prefill_next + rows >= s.req->prompt_len);
+                        d.packed.reqs[i] = s.req;
+                    }
+                    last_round_was_prefill_ = true;
+                    return true;
+                };
+                // Prioritize finishing final chunks first so streams enter decode earlier.
+                if (try_group(true) || try_group(false)) return d;
+            }
+        }
         for (int b = 0; b < cfg_.max_batch; ++b) {
             SlotState& s = slots_[size_t(b)];
             if (!s.active || !s.prefilling || !s.req) continue;
@@ -1345,7 +1448,7 @@ public:
         // 2. Admit a new queued request into a free bank (skipped while an
         // exclusive request is waiting so active batch slots drain to 0).
         if (queue && !queue->empty() && !head_exclusive) {
-            if (cfg_.packed_short_prefill && cfg_.packed_short_max_prompt > 0) {
+            auto build_free_banks = [&]() {
                 std::vector<int> free_banks;
                 auto append_ordered = [&](int lo, int hi) {
                     std::vector<int> prot;
@@ -1365,6 +1468,10 @@ public:
                 } else {
                     append_ordered(0, cfg_.max_batch);
                 }
+                return free_banks;
+            };
+            if (cfg_.packed_short_prefill && cfg_.packed_short_max_prompt > 0) {
+                std::vector<int> free_banks = build_free_banks();
                 if (free_banks.size() >= 2) {
                     std::vector<RequestPtr> preqs;
                     std::vector<int> pbanks;
@@ -1397,7 +1504,64 @@ public:
                                                           : (now_ms > 0 ? now_ms : req->enqueue_ms);
                             s.prefill_next = 0;
                             d.packed.banks[i] = b;
+                            d.packed.chunk_start[i] = 0;
                             d.packed.lens[i] = req->prompt_len;
+                            d.packed.prompt_lens[i] = req->prompt_len;
+                            d.packed.first_chunk[i] = true;
+                            d.packed.last_chunk[i] = true;
+                            d.packed.reqs[i] = req;
+                        }
+                        last_round_was_prefill_ = true;
+                        return d;
+                    }
+                }
+            }
+            // Wave 70: admit 2..3 queued long requests together as a cross-slot
+            // packed chunk prefill (e.g. staggered C4 streams 1, 2, 3 arriving
+            // while stream 0 prefills -> 82 MoE layers instead of 183!).
+            if (cfg_.packed_chunk_prefill && cfg_.packed_chunk_max_total >= 2048) {
+                std::vector<int> free_banks = build_free_banks();
+                if (free_banks.size() >= 2) {
+                    const int max_n = std::clamp(cfg_.packed_chunk_max_slots, 2, kMaxBatch);
+                    std::vector<RequestPtr> preqs;
+                    std::vector<int> pbanks;
+                    const int n = queue->pop_packed_chunk_admit(
+                        max_n, cfg_.packed_short_max_prompt, cfg_.packed_chunk_max_prompt,
+                        free_banks, preqs, pbanks,
+                        [&](const Request& r, const std::vector<int>& fb) -> int {
+                            const int need = int(r.prompt_ids.size()) + r.cfg.max_tokens;
+                            for (size_t i = 0; i < fb.size(); ++i)
+                                if (need <= bank_cap(fb[i])) return int(i);
+                            return -1;
+                        });
+                    if (n >= 2) {
+                        const int per_cap = std::max(
+                            256, std::min(chunk_cap, (cfg_.packed_chunk_max_total / n) & ~255));
+                        d.kind = RoundDecision::kAdmitPackedChunk;
+                        d.packed.n = n;
+                        for (int i = 0; i < n; ++i) {
+                            RequestPtr& req = preqs[size_t(i)];
+                            const int b = pbanks[size_t(i)];
+                            SlotState& s = slots_[size_t(b)];
+                            s = SlotState{};
+                            s.active = true;
+                            s.bank = b;
+                            s.req = req;
+                            s.prefilling = true;
+                            req->bank = b;
+                            req->state.store(int(kReqPrefilling), std::memory_order_release);
+                            req->prompt_len = int(req->prompt_ids.size());
+                            req->prefill_next = 0;
+                            req->admit_ms = req->admit_ms ? req->admit_ms
+                                                          : (now_ms > 0 ? now_ms : req->enqueue_ms);
+                            s.prefill_next = 0;
+                            const int rows = std::min(req->prompt_len, per_cap);
+                            d.packed.banks[i] = b;
+                            d.packed.chunk_start[i] = 0;
+                            d.packed.lens[i] = rows;
+                            d.packed.prompt_lens[i] = req->prompt_len;
+                            d.packed.first_chunk[i] = true;
+                            d.packed.last_chunk[i] = (rows >= req->prompt_len);
                             d.packed.reqs[i] = req;
                         }
                         last_round_was_prefill_ = true;
@@ -2043,9 +2207,20 @@ inline int build_waterfill_tree_plan(const std::vector<WfTreeSlotInput>& in,
         if (!pick_best(wf_min_p)) break;
     }
     if (pad_to_bucket && total < M_budget) {
-        static const int kBuckets[] = {8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64};
+        // Wave 70: drop slow M=28, 32 BM=32 latency hump at B>=7 (89-90 ms vs 81 ms @ M=36).
+        static const bool drop_b8_hump = [] {
+            const char* e = std::getenv("DSV41_W70_DROP_B8_HUMP");
+            return !(e && e[0] == '0' && !e[1]);
+        }();
+        static const int kBucketsAll[] = {8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64};
+        static const int kBucketsNoHump[] = {8, 12, 16, 20, 24, 36, 40, 48, 56, 64};
+        const bool skip_hump = drop_b8_hump && B >= 7;
+        const int* bks = skip_hump ? kBucketsNoHump : kBucketsAll;
+        const int nbks = skip_hump ? int(sizeof(kBucketsNoHump) / sizeof(int))
+                                   : int(sizeof(kBucketsAll) / sizeof(int));
         int target = 0, lo_bk = 0;
-        for (int bk : kBuckets) {
+        for (int bi = 0; bi < nbks; ++bi) {
+            const int bk = bks[bi];
             if (bk <= total) lo_bk = bk;
             if (bk >= total) { target = bk; break; }
         }

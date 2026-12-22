@@ -55,43 +55,9 @@ static inline uint32_t __byte_perm(uint32_t a, uint32_t b, uint32_t s) {
 namespace aldrise_dsv41 {
 
 // ============================================================================
-// Minimal recursive-descent JSON parser (fast zero-DOM INT_ARR for pre-tokenized prompts)
+// Environment helpers (JSON parsing unified on serving::JsonVal — single pass!)
 // ============================================================================
 namespace {
-
-struct JVal {
-    enum Type { NUL = 0, BOOL, NUM, STR, ARR, OBJ, INT_ARR } type = NUL;
-    bool b = false;
-    double num = 0.0;
-    std::string str;
-    std::vector<JVal> arr;
-    std::vector<int32_t> ids;
-    std::vector<std::pair<std::string, JVal>> obj;
-
-    const JVal* find(const char* k) const {
-        if (type != OBJ) return nullptr;
-        for (const auto& kv : obj) {
-            if (kv.first == k) return &kv.second;
-        }
-        return nullptr;
-    }
-    bool has(const char* k) const { return find(k) != nullptr; }
-    std::string str_or(const char* k, const std::string& def) const {
-        const JVal* v = find(k);
-        return (v && v->type == STR) ? v->str : def;
-    }
-    double num_or(const char* k, double def) const {
-        const JVal* v = find(k);
-        return (v && v->type == NUM) ? v->num : def;
-    }
-    bool bool_or(const char* k, bool def) const {
-        const JVal* v = find(k);
-        if (!v) return def;
-        if (v->type == BOOL) return v->b;
-        if (v->type == NUM) return v->num != 0.0;
-        return def;
-    }
-};
 
 static float default_request_temperature() {
     static const float v = []() {
@@ -113,235 +79,15 @@ static float forced_request_temperature() {
     return v;
 }
 
-static void json_append_utf8(std::string& out, uint32_t cp) {
-    if (cp <= 0x7F) {
-        out.push_back((char)cp);
-    } else if (cp <= 0x7FF) {
-        out.push_back((char)(0xC0 | (cp >> 6)));
-        out.push_back((char)(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        out.push_back((char)(0xE0 | (cp >> 12)));
-        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back((char)(0x80 | (cp & 0x3F)));
-    } else {
-        out.push_back((char)(0xF0 | (cp >> 18)));
-        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back((char)(0x80 | (cp & 0x3F)));
-    }
+static serving::ChatRenderOptions default_chat_render_options() {
+    serving::ChatRenderOptions opts;
+    static const bool stable_prefix = []() {
+        const char* e = std::getenv("DSV41_STABLE_THINKING_PREFIX");
+        return e && e[0] == '1' && !e[1];
+    }();
+    opts.stable_thinking_prefix = stable_prefix;
+    return opts;
 }
-
-class JsonParser {
-public:
-    JsonParser(const char* data, size_t len, size_t max_ids)
-        : p_(data), e_(data + len), max_ids_(max_ids) {}
-
-    bool parse(JVal& out) {
-        skip_ws();
-        if (!parse_value(out, 0)) return false;
-        skip_ws();
-        return p_ == e_;
-    }
-
-private:
-    const char* p_;
-    const char* e_;
-    const size_t max_ids_;
-
-    // Only the root prompt_token_ids / prompt:[int,...] field uses this path.
-    bool parse_ids(JVal& out) {
-        skip_ws();
-        if (p_ == e_ || *p_++ != '[') return false;
-        out.type = JVal::INT_ARR;
-        skip_ws();
-        if (p_ < e_ && *p_ == ']') { ++p_; return true; }
-        for (;;) {
-            skip_ws();
-            if (p_ == e_ || *p_ < '0' || *p_ > '9' || out.ids.size() >= max_ids_) return false;
-            int32_t id;
-            auto end = std::from_chars(p_, e_, id);
-            if (end.ec != std::errc{} || id >= VOCAB_SIZE || (*p_ == '0' && end.ptr != p_ + 1))
-                return false;
-            out.ids.push_back(id);
-            p_ = end.ptr;
-            skip_ws();
-            if (p_ == e_) return false;
-            if (*p_ == ']') { ++p_; return true; }
-            if (*p_++ != ',') return false;
-        }
-    }
-
-    void skip_ws() {
-        while (p_ < e_) {
-            char c = *p_;
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++p_;
-            else break;
-        }
-    }
-
-    bool peek_int_array() const {
-        if (p_ >= e_ || *p_ != '[') return false;
-        const char* q = p_ + 1;
-        while (q < e_ && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')) ++q;
-        if (q < e_ && *q == ']') return true;
-        return q < e_ && *q >= '0' && *q <= '9';
-    }
-
-    bool lit(const char* s, size_t n) {
-        if ((size_t)(e_ - p_) < n) return false;
-        if (std::memcmp(p_, s, n) != 0) return false;
-        p_ += n;
-        return true;
-    }
-
-    static int hex_val(char c) {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    }
-
-    bool parse_hex4(uint32_t& out) {
-        if (e_ - p_ < 4) return false;
-        uint32_t v = 0;
-        for (int i = 0; i < 4; ++i) {
-            int h = hex_val(p_[i]);
-            if (h < 0) return false;
-            v = (v << 4) | (uint32_t)h;
-        }
-        p_ += 4;
-        out = v;
-        return true;
-    }
-
-    bool parse_string(std::string& out) {
-        if (p_ >= e_ || *p_ != '"') return false;
-        ++p_;
-        out.clear();
-        while (p_ < e_) {
-            unsigned char c = (unsigned char)*p_++;
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (p_ >= e_) return false;
-                char esc = *p_++;
-                switch (esc) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u': {
-                        uint32_t cp = 0;
-                        if (!parse_hex4(cp)) return false;
-                        if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            if (e_ - p_ >= 2 && p_[0] == '\\' && p_[1] == 'u') {
-                                p_ += 2;
-                                uint32_t lo = 0;
-                                if (!parse_hex4(lo)) return false;
-                                if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                                } else {
-                                    json_append_utf8(out, cp);
-                                    cp = lo;
-                                }
-                            }
-                        }
-                        json_append_utf8(out, cp);
-                        break;
-                    }
-                    default: return false;
-                }
-            } else {
-                if (c < 0x20) return false;
-                out.push_back((char)c);
-            }
-        }
-        return false;
-    }
-
-    bool parse_number(JVal& out) {
-        const char* start = p_;
-        if (p_ < e_ && *p_ == '-') ++p_;
-        while (p_ < e_ && *p_ >= '0' && *p_ <= '9') ++p_;
-        if (p_ < e_ && *p_ == '.') {
-            ++p_;
-            while (p_ < e_ && *p_ >= '0' && *p_ <= '9') ++p_;
-        }
-        if (p_ < e_ && (*p_ == 'e' || *p_ == 'E')) {
-            ++p_;
-            if (p_ < e_ && (*p_ == '+' || *p_ == '-')) ++p_;
-            while (p_ < e_ && *p_ >= '0' && *p_ <= '9') ++p_;
-        }
-        if (p_ == start) return false;
-        std::string tmp(start, (size_t)(p_ - start));
-        char* endp = nullptr;
-        out.type = JVal::NUM;
-        out.num = std::strtod(tmp.c_str(), &endp);
-        return endp && *endp == '\0';
-    }
-
-    bool parse_value(JVal& out, int depth) {
-        if (depth > 64) return false;
-        skip_ws();
-        if (p_ >= e_) return false;
-        char c = *p_;
-        if (c == '{') {
-            ++p_;
-            out.type = JVal::OBJ;
-            out.obj.clear();
-            skip_ws();
-            if (p_ < e_ && *p_ == '}') { ++p_; return true; }
-            while (true) {
-                skip_ws();
-                std::string key;
-                if (!parse_string(key)) return false;
-                skip_ws();
-                if (p_ >= e_ || *p_ != ':') return false;
-                ++p_;
-                JVal v;
-                const bool root_ids = depth == 0 &&
-                    (key == "prompt_token_ids" || (key == "prompt" && peek_int_array()));
-                if (root_ids) {
-                    if (out.has(key.c_str()) || !parse_ids(v)) return false;
-                } else if (!parse_value(v, depth + 1)) return false;
-                out.obj.emplace_back(std::move(key), std::move(v));
-                skip_ws();
-                if (p_ >= e_) return false;
-                if (*p_ == ',') { ++p_; continue; }
-                if (*p_ == '}') { ++p_; return true; }
-                return false;
-            }
-        }
-        if (c == '[') {
-            ++p_;
-            out.type = JVal::ARR;
-            out.arr.clear();
-            skip_ws();
-            if (p_ < e_ && *p_ == ']') { ++p_; return true; }
-            while (true) {
-                JVal v;
-                if (!parse_value(v, depth + 1)) return false;
-                out.arr.push_back(std::move(v));
-                skip_ws();
-                if (p_ >= e_) return false;
-                if (*p_ == ',') { ++p_; continue; }
-                if (*p_ == ']') { ++p_; return true; }
-                return false;
-            }
-        }
-        if (c == '"') {
-            out.type = JVal::STR;
-            return parse_string(out.str);
-        }
-        if (c == 't') { out.type = JVal::BOOL; out.b = true; return lit("true", 4); }
-        if (c == 'f') { out.type = JVal::BOOL; out.b = false; return lit("false", 5); }
-        if (c == 'n') { out.type = JVal::NUL; return lit("null", 4); }
-        return parse_number(out);
-    }
-};
 
 // ============================================================================
 // Global Prometheus Metrics (Wave 61, Qwen4 V8.2 /metrics parity)
@@ -433,14 +179,35 @@ static std::string json_escape(const std::string& s) {
 
 static bool send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
+    bool have_deadline = false;
+    std::chrono::steady_clock::time_point deadline{};
     while (sent < len) {
         ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!have_deadline) {
+                    deadline = now + std::chrono::seconds(30);
+                    have_deadline = true;
+                }
+                const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now).count();
+                if (rem_ms > 0) {
+                    pollfd pfd{fd, POLLOUT, 0};
+                    int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem_ms, 5000)));
+                    if (pr > 0 && (pfd.revents & POLLOUT) &&
+                        !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                        continue;
+                    }
+                    if (pr == 0) continue;
+                }
+            }
             return false;
         }
         if (n == 0) return false;
         sent += (size_t)n;
+        have_deadline = false;
     }
     return true;
 }
@@ -920,16 +687,17 @@ static int64_t steady_ms_now() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-static std::string extract_cache_salt_jval(const JVal& root) {
-    const JVal* cs = root.find("cache_salt");
+static std::string extract_cache_salt_json(const serving::JsonVal& root) {
+    const serving::JsonVal* cs = root.find("cache_salt");
     if (!cs) return {};
-    if (cs->type == JVal::STR) return cs->str;
-    if (cs->type == JVal::NUM) {
+    if (cs->is_string()) return cs->sv;
+    if (cs->is_number()) {
+        if (cs->is_int) return std::to_string(cs->iv);
         char sb[64];
-        std::snprintf(sb, sizeof(sb), "%.17g", cs->num);
+        std::snprintf(sb, sizeof(sb), "%.17g", cs->dv);
         return sb;
     }
-    if (cs->type == JVal::BOOL) return cs->b ? "true" : "false";
+    if (cs->is_bool()) return cs->bv ? "true" : "false";
     return {};
 }
 
@@ -1076,7 +844,9 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
         int nodelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        tv.tv_sec = 1;
+        // Wave 70-S: 30s send timeout (up from 1s) so slow WAN clients and
+        // large echo_logprobs / thinking pauses never trigger spurious aborts.
+        tv.tv_sec = 30;
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
         HttpRequest req;
@@ -1125,9 +895,8 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
         }
 
         if (req.method == "POST" && (req.path == "/tokenize" || req.path == "/v1/tokenize")) {
-            JVal root;
-            JsonParser jp(req.body.data(), req.body.size(), engine.max_seq_len());
-            if (!jp.parse(root) || root.type != JVal::OBJ) {
+            serving::JsonVal root;
+            if (!serving::parse_json(req.body, root) || !root.is_object()) {
                 send_json(cfd, 400, "Bad Request",
                           "{\"error\":{\"message\":\"invalid JSON body\",\"type\":\"invalid_request_error\"}}");
                 ::close(cfd);
@@ -1135,7 +904,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             }
             std::vector<int32_t> ids;
             if (root.has("messages")) {
-                auto cr = serving::render_deepseek_chat_template(req.body);
+                auto cr = serving::render_deepseek_chat_template(root, default_chat_render_options());
                 if (!cr.ok) {
                     send_json(cfd, 400, "Bad Request",
                               "{\"error\":{\"message\":\"" + json_escape(cr.error) + "\",\"type\":\"invalid_request_error\"}}");
@@ -1165,7 +934,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
 
         // ---- Native Anthropic token counting: POST /v1/messages/count_tokens ----
         if (req.method == "POST" && req.path == "/v1/messages/count_tokens") {
-            auto conv = serving::convert_anthropic_to_deepseek_chat(req.body);
+            auto conv = serving::convert_anthropic_to_deepseek_chat(req.body, default_chat_render_options());
             if (!conv.ok) {
                 send_json(cfd, 400, "Bad Request",
                           serving::format_anthropic_error_json("invalid_request_error", conv.error));
@@ -1182,7 +951,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
         if (req.method == "POST" && req.path == "/v1/messages") {
             ActiveReqGuard active_guard;
             const auto tokenize_start = std::chrono::steady_clock::now();
-            auto conv = serving::convert_anthropic_to_deepseek_chat(req.body);
+            auto conv = serving::convert_anthropic_to_deepseek_chat(req.body, default_chat_render_options());
             if (!conv.ok) {
                 send_json(cfd, 400, "Bad Request",
                           serving::format_anthropic_error_json("invalid_request_error", conv.error));
@@ -1414,9 +1183,14 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             (req.path == "/v1/completions" || req.path == "/v1/chat/completions")) {
             ActiveReqGuard active_guard;
             bool is_chat = (req.path == "/v1/chat/completions");
-            JVal root;
-            JsonParser jp(req.body.data(), req.body.size(), engine.max_seq_len());
-            if (!jp.parse(root) || root.type != JVal::OBJ) {
+            serving::JsonVal root;
+            std::vector<int32_t> prompt_ids;
+            bool pre_tokenized = false;
+            const size_t max_ids_cap = engine.max_seq_len() > 0 ? static_cast<size_t>(engine.max_seq_len()) : 0u;
+            if (!serving::parse_json_with_fast_ids(req.body.data(), req.body.size(), root,
+                                                   &prompt_ids, &pre_tokenized,
+                                                   max_ids_cap, VOCAB_SIZE) ||
+                !root.is_object()) {
                 send_json(cfd, 400, "Bad Request",
                           "{\"error\":{\"message\":\"invalid JSON body or prompt_token_ids\",\"type\":\"invalid_request_error\"}}");
                 ::close(cfd);
@@ -1425,13 +1199,13 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             std::string model = root.str_or("model", model_name);
             auto gp = engine.request_defaults();
             gp.prefix_cache = root.bool_or("prefix_cache", true);
-            gp.cache_salt = extract_cache_salt_jval(root);
+            gp.cache_salt = extract_cache_salt_json(root);
             gp.cancelled = client_gone;
 
             bool logprobs_requested = false;
-            if (const JVal* lpj = root.find("logprobs")) {
-                if (lpj->type == JVal::NUM) logprobs_requested = lpj->num >= 1.0;
-                else if (lpj->type == JVal::BOOL) logprobs_requested = lpj->b;
+            if (const serving::JsonVal* lpj = root.find("logprobs")) {
+                if (lpj->is_number()) logprobs_requested = lpj->dv >= 1.0;
+                else if (lpj->is_bool()) logprobs_requested = lpj->bv;
             }
             const bool echo_flag = root.bool_or("echo", false);
             const bool echo_logprobs = echo_flag && logprobs_requested && !is_chat;
@@ -1443,25 +1217,25 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             else if (raw_max_tok >= static_cast<double>(max_out_cap)) gp.max_tokens = max_out_cap;
             else gp.max_tokens = static_cast<int>(raw_max_tok);
 
-            const JVal* temp_v = root.find("temperature");
-            const bool has_temp = temp_v && temp_v->type != JVal::NUL;
+            const serving::JsonVal* temp_v = root.find("temperature");
+            const bool has_temp = temp_v && !temp_v->is_null();
             gp.temperature = has_temp ? (float)root.num_or("temperature", 0.0)
                                       : default_request_temperature();
             if (!echo_logprobs && forced_request_temperature() >= 0.0f)
                 gp.temperature = forced_request_temperature();
-            const JVal* seed_v = root.find("seed");
-            const bool has_seed = seed_v && seed_v->type != JVal::NUL;
+            const serving::JsonVal* seed_v = root.find("seed");
+            const bool has_seed = seed_v && !seed_v->is_null();
             double seed = has_seed ? root.num_or("seed", 0) : 0.0;
             double depth = root.num_or("fork_depth", gp.fork_depth);
-            const JVal* top_p_v = root.find("top_p");
-            const bool has_top_p = top_p_v && top_p_v->type != JVal::NUL;
+            const serving::JsonVal* top_p_v = root.find("top_p");
+            const bool has_top_p = top_p_v && !top_p_v->is_null();
             const double top_p_d = has_top_p ? root.num_or("top_p", 1.0) : 1.0;
-            const JVal* top_k_v = root.find("top_k");
-            const bool has_top_k = top_k_v && top_k_v->type != JVal::NUL;
+            const serving::JsonVal* top_k_v = root.find("top_k");
+            const bool has_top_k = top_k_v && !top_k_v->is_null();
             const double top_k_d = has_top_k ? root.num_or("top_k", 0.0) : 0.0;
             const auto bad_number = [&](const char* key) {
                 const auto* v = root.find(key);
-                return v && v->type != JVal::NUM && v->type != JVal::NUL;
+                return v && !v->is_number() && !v->is_null();
             };
             if (bad_number("seed") || bad_number("temperature") || bad_number("fork_depth") ||
                 bad_number("top_p") || bad_number("top_k") ||
@@ -1502,65 +1276,47 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             gp.eos_token_id = (int)root.num_or("eos_token_id", (double)EOS_TOKEN_ID);
 
             const auto tokenize_start = std::chrono::steady_clock::now();
-            std::vector<int32_t> prompt_ids;
-            bool pre_tokenized = false;
             bool starts_in_think = false;
             bool has_tools = false;
             bool include_usage = true;
             std::vector<std::string> stop_seqs;
 
-            for (auto& field : root.obj) {
-                if (field.second.type == JVal::INT_ARR) {
-                    prompt_ids = std::move(field.second.ids);
-                    pre_tokenized = true;
-                    break;
-                }
-            }
-
             // Extract stop sequences (works for both /v1/completions and /v1/chat/completions)
-            if (const JVal* stj = root.find("stop")) {
-                if (stj->type == JVal::STR && !stj->str.empty()) {
-                    stop_seqs.push_back(stj->str);
-                } else if (stj->type == JVal::ARR) {
+            if (const serving::JsonVal* stj = root.find("stop")) {
+                if (stj->is_string() && !stj->sv.empty()) {
+                    stop_seqs.push_back(stj->sv);
+                } else if (stj->is_array()) {
                     for (const auto& s : stj->arr) {
-                        if (s.type == JVal::STR && !s.str.empty() && stop_seqs.size() < 8)
-                            stop_seqs.push_back(s.str);
+                        if (s.is_string() && !s.sv.empty() && stop_seqs.size() < 8)
+                            stop_seqs.push_back(s.sv);
                     }
                 }
             }
-            if (const JVal* soj = root.find("stream_options")) {
-                if (soj->type == JVal::OBJ && soj->has("include_usage")) {
+            if (const serving::JsonVal* soj = root.find("stream_options")) {
+                if (soj->is_object() && soj->has("include_usage")) {
                     include_usage = soj->bool_or("include_usage", true);
                 }
             }
 
             if (pre_tokenized) {
                 // Fast pre-tokenized path (/v1/completions prompt:[int,...] or prompt_token_ids).
+                // Reuses the single already-parsed `root` DOM (zero double parse!).
                 if (is_chat) {
-                    serving::JsonVal sroot;
-                    if (serving::parse_json(req.body, sroot)) {
-                        int chat_top_lp = -1;
-                        std::string lp_err;
-                        if (!serving::validate_chat_logprobs_params(sroot, chat_top_lp, lp_err)) {
-                            send_json(cfd, 400, "Bad Request",
-                                      "{\"error\":{\"message\":\"" + json_escape(lp_err) + "\",\"type\":\"invalid_request_error\"}}");
-                            ::close(cfd);
-                            continue;
-                        }
-                        gp.chat_top_logprobs = chat_top_lp;
+                    int chat_top_lp = -1;
+                    std::string lp_err;
+                    if (!serving::validate_chat_logprobs_params(root, chat_top_lp, lp_err)) {
+                        send_json(cfd, 400, "Bad Request",
+                                  "{\"error\":{\"message\":\"" + json_escape(lp_err) + "\",\"type\":\"invalid_request_error\"}}");
+                        ::close(cfd);
+                        continue;
                     }
+                    gp.chat_top_logprobs = chat_top_lp;
                 }
             } else if (is_chat) {
-                serving::JsonVal sroot;
-                if (!serving::parse_json(req.body, sroot) || !sroot.is_object()) {
-                    send_json(cfd, 400, "Bad Request",
-                              "{\"error\":{\"message\":\"invalid JSON body\",\"type\":\"invalid_request_error\"}}");
-                    ::close(cfd);
-                    continue;
-                }
+                // Wave 70-S: Reuse the single already-parsed `root` directly!
                 int chat_top_lp = -1;
                 std::string lp_err;
-                if (!serving::validate_chat_logprobs_params(sroot, chat_top_lp, lp_err)) {
+                if (!serving::validate_chat_logprobs_params(root, chat_top_lp, lp_err)) {
                     send_json(cfd, 400, "Bad Request",
                               "{\"error\":{\"message\":\"" + json_escape(lp_err) + "\",\"type\":\"invalid_request_error\"}}");
                     ::close(cfd);
@@ -1569,15 +1325,15 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 gp.chat_top_logprobs = chat_top_lp;
 
                 // Optional per-request max_think_tokens or thinking.budget_tokens
-                int req_think_cap = (int)sroot.int_or("max_think_tokens", 0);
+                int req_think_cap = (int)root.int_or("max_think_tokens", 0);
                 if (req_think_cap <= 0) {
-                    if (const serving::JsonVal* tj = sroot.find("thinking")) {
+                    if (const serving::JsonVal* tj = root.find("thinking")) {
                         if (tj->is_object()) req_think_cap = (int)tj->int_or("budget_tokens", 0);
                     }
                 }
                 if (req_think_cap > 0) gp.max_think_tokens = req_think_cap;
 
-                auto cr = serving::render_deepseek_chat_template(sroot);
+                auto cr = serving::render_deepseek_chat_template(root, default_chat_render_options());
                 if (!cr.ok) {
                     send_json(cfd, 400, "Bad Request",
                               "{\"error\":{\"message\":\"" + json_escape(cr.error) + "\",\"type\":\"invalid_request_error\"}}");
@@ -1589,12 +1345,12 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 gp.starts_in_think = starts_in_think;
                 prompt_ids = tokenizer.encode(cr.rendered, /*add_bos=*/false);
             } else {
-                const JVal* pj = root.find("prompt");
+                const serving::JsonVal* pj = root.find("prompt");
                 std::string prompt;
                 if (pj) {
-                    if (pj->type == JVal::STR) prompt = pj->str;
-                    else if (pj->type == JVal::ARR && !pj->arr.empty() && pj->arr[0].type == JVal::STR)
-                        prompt = pj->arr[0].str;
+                    if (pj->is_string()) prompt = pj->sv;
+                    else if (pj->is_array() && !pj->arr.empty() && pj->arr[0].is_string())
+                        prompt = pj->arr[0].sv;
                 }
                 bool add_bos = root.bool_or("add_bos", root.bool_or("add_special_tokens", false));
                 prompt_ids = tokenizer.encode(prompt, add_bos);

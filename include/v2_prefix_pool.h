@@ -49,7 +49,6 @@ inline bool assistant_boundary(const std::vector<int32_t>& ids, int end) {
            (ids[size_t(end - 1)] == kThinkClose || ids[size_t(end - 1)] == kThinkOpen);
 }
 
-// Byte-for-byte identical segment schedule to the original engine prefix cache.
 inline std::vector<int> segments(const std::vector<int32_t>& ids, bool enabled) {
     const int n = int(ids.size());
     std::vector<int> ends;
@@ -57,7 +56,16 @@ inline std::vector<int> segments(const std::vector<int32_t>& ids, bool enabled) 
         bool assistant = false;
         for (int i = kMinimum; i <= n; ++i) {
             if (assistant_boundary(ids, i)) {
-                if (ends.empty() && i % kMinimum) ends.push_back(i / kMinimum * kMinimum);
+                // Wave 70-S: Always emit a pre-<think>/</think> checkpoint,
+                // including when i % kMinimum == 0 (e.g. P == 65536 -> pre = 65535)
+                // or after a leading system-prompt cut, so Thinking OFF->ON
+                // toggles match 65,535/65,536 (99.998%) instead of missing to 0.
+                const int pre = (i % kMinimum) ? (i / kMinimum * kMinimum) : (i - 1);
+                if (ends.empty()) {
+                    if (pre >= kMinimum) ends.push_back(pre);
+                } else if (i == n && pre >= kMinimum && ends.back() < pre) {
+                    ends.push_back(pre);
+                }
                 ends.push_back(i);
                 assistant = true;
             } else if (i < n && assistant && ids[size_t(i)] == kEosTokenId) {
@@ -127,6 +135,18 @@ inline MatchResult match_slot(const SlotMeta& m, const std::vector<int32_t>& ids
             best.keep = pos;
             best.source = Earlier;
         }
+    }
+    // Wave 70-S: Exact <think> <-> </think> toggle fallback when an earlier
+    // snapshot before the final assistant boundary exists (even if caller's
+    // current_ends omitted the P % 256 == 0 pre-think cut).
+    const int cur_len = int(ids.size());
+    if (m.earlier_len >= kMinimum && m.earlier_len <= lcp && m.earlier_len > best.keep &&
+        cur_len >= kMinimum && lcp == cur_len - 1 &&
+        int(m.tokens.size()) >= cur_len &&
+        assistant_boundary(ids, cur_len) &&
+        assistant_boundary(m.tokens, cur_len)) {
+        best.keep = m.earlier_len;
+        best.source = Earlier;
     }
     best.hit = best.keep > 0;
     return best;

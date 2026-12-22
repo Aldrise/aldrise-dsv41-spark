@@ -1,11 +1,14 @@
 #pragma once
 // ALDRISE DSV41 V2. One ordered CUDA stream per rank, identical collective
 // order on all ranks. Synchronize and check() before teardown or host reuse.
+#ifndef DSV41_LEAN_RDMA_HOST_TOPO_ONLY
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#endif
 #include <infiniband/verbs.h>
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sched.h>
@@ -25,16 +28,23 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <vector>
+#ifndef DSV41_LEAN_RDMA_HOST_TOPO_ONLY
 #include "v2_rank_map.cuh"
 #include "v2_fused_ar_mhc.cuh"
 #include "v2_bcast_host_rdma.cuh"
+#endif
 
 namespace dsv41_v2 {
+#ifndef DSV41_LEAN_RDMA_HOST_TOPO_ONLY
 using BF16 = __nv_bfloat16;
+#endif
 using u32 = uint32_t;
 using Byte = unsigned char;
+#ifndef DSV41_LEAN_RDMA_HOST_TOPO_ONLY
 constexpr int H = 5120, MaxM = 16384, KV = 1024, FP8Route = 5328;
 constexpr u32 Bank = MaxM * H * sizeof(BF16);
+#endif
 enum Topology { TOPO_HUB_3, TOPO_RING_4 };
 enum Op : u32 { Scatter, GatherKV, GatherFP8, Decode, Top1, Top2, Gather, DecodeOwner };
 struct Candidate { float logit; int token_id; };
@@ -47,6 +57,239 @@ inline void require(bool ok, const char* what) {
 inline void syscheck(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(std::string(what) + ": " + strerror(errno));
 }
+
+// Pure-C++17 RoCE v2 CIDR filtering, port discovery, and topology solver
+// (shared by CUDA Ring and pure-host C++17 unit tests via DSV41_LEAN_RDMA_HOST_TOPO_ONLY).
+struct RoceCidr {
+    uint32_t net;  // host byte order, pre-masked
+    uint32_t mask; // host byte order
+};
+inline std::vector<RoceCidr> parse_roce_cidrs(const char* spec) {
+    std::vector<RoceCidr> out;
+    if (!spec || !*spec) return out;
+    const char* p = spec;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';') ++p;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\t') ++p;
+        std::string tok(start, size_t(p - start));
+        int prefix_len = 24;
+        size_t slash = tok.find('/');
+        std::string ip_str = (slash == std::string::npos) ? tok : tok.substr(0, slash);
+        if (slash != std::string::npos) {
+            char* end = nullptr;
+            long v = std::strtol(tok.c_str() + slash + 1, &end, 10);
+            if (!end || *end != '\0' || v < 0 || v > 32) continue;
+            prefix_len = int(v);
+        }
+        in_addr ia{};
+        if (inet_pton(AF_INET, ip_str.c_str(), &ia) != 1) continue;
+        uint32_t ip_h = ntohl(ia.s_addr);
+        uint32_t mask = (prefix_len == 0) ? 0u : (~0u << (32 - prefix_len));
+        out.push_back(RoceCidr{ip_h & mask, mask});
+    }
+    return out;
+}
+inline bool ipv4_matches_cidrs(uint32_t ip_host, const std::vector<RoceCidr>& cidrs,
+                               uint32_t* matched_mask = nullptr) {
+    for (const auto& c : cidrs) {
+        if ((ip_host & c.mask) == c.net) {
+            if (matched_mask) *matched_mask = c.mask;
+            return true;
+        }
+    }
+    return false;
+}
+inline bool gid_extract_ipv4(const ibv_gid& g, uint32_t& ip_host) {
+    static constexpr Byte v4map[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+    if (memcmp(g.raw, v4map, 12) != 0) return false;
+    ip_host = (uint32_t(g.raw[12]) << 24) | (uint32_t(g.raw[13]) << 16) |
+              (uint32_t(g.raw[14]) << 8)  |  uint32_t(g.raw[15]);
+    return ip_host != 0;
+}
+inline uint32_t lookup_ipv4_netmask(uint32_t ip_host, uint32_t fallback_mask) {
+    ifaddrs* ifap = nullptr;
+    if (getifaddrs(&ifap) != 0 || !ifap) return fallback_mask;
+    uint32_t mask = fallback_mask;
+    for (ifaddrs* ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        const uint32_t addr = ntohl(reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr)->sin_addr.s_addr);
+        if (addr == ip_host) {
+            if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET)
+                mask = ntohl(reinterpret_cast<const sockaddr_in*>(ifa->ifa_netmask)->sin_addr.s_addr);
+            break;
+        }
+    }
+    freeifaddrs(ifap);
+    return mask;
+}
+inline int encode_subnet_key(uint32_t ip_host, uint32_t netmask) {
+    const uint32_t net = ip_host & netmask;
+    return (netmask & 0xffu) == 0u ? int(net >> 8) : int(net);
+}
+
+struct Nic {
+    char name[64];
+    ibv_gid gid;
+    int subnet, idx, mtu;
+};
+using Catalog = std::array<Nic,4>;
+using Devices = std::unique_ptr<ibv_device*, decltype(&ibv_free_device_list)>;
+inline Devices devices() {
+    Devices list(ibv_get_device_list(nullptr), ibv_free_device_list);
+    syscheck(bool(list), "verbs devices");
+    return list;
+}
+inline Catalog discover() {
+    Catalog cat{};
+    const char* cidr_env = std::getenv("DSV41_ROCE_CIDR");
+    const bool custom_cidr = (cidr_env && *cidr_env);
+    std::vector<RoceCidr> cidrs;
+    if (custom_cidr) {
+        cidrs = parse_roce_cidrs(cidr_env);
+        require(!cidrs.empty(), "invalid DSV41_ROCE_CIDR (expected comma-separated IPv4/prefix list)");
+    } else {
+        cidrs.push_back(RoceCidr{0x0a4d0000u, 0xffff0000u});
+    }
+    auto list = devices();
+    std::vector<Nic> found;
+    for (auto p = list.get(); *p; ++p) {
+        std::unique_ptr<ibv_context, decltype(&ibv_close_device)> ctx(ibv_open_device(*p), ibv_close_device);
+        ibv_port_attr port{};
+        if (!ctx || ibv_query_port(ctx.get(), 1, &port) || port.state != IBV_PORT_ACTIVE) continue;
+        for (int i = 0; i < port.gid_tbl_len; ++i) {
+            ibv_gid_entry e{};
+            if (ibv_query_gid_ex(ctx.get(), 1, i, &e, 0) || e.gid_type != IBV_GID_TYPE_ROCE_V2) continue;
+            uint32_t ip_h = 0, matched_mask = 0xffffff00u;
+            if (!gid_extract_ipv4(e.gid, ip_h) || !ipv4_matches_cidrs(ip_h, cidrs, &matched_mask)) continue;
+            Nic a{};
+            snprintf(a.name, sizeof(a.name), "%s", ibv_get_device_name(*p));
+            a.gid = e.gid;
+            const uint32_t fallback_mask = (matched_mask >= 0xffffff00u) ? matched_mask : 0xffffff00u;
+            const uint32_t netmask = custom_cidr ? lookup_ipv4_netmask(ip_h, fallback_mask) : 0xffffff00u;
+            a.subnet = encode_subnet_key(ip_h, netmask);
+            a.idx = i;
+            a.mtu = port.active_mtu;
+            found.push_back(a);
+            break;
+        }
+    }
+    const int n = int(found.size());
+    if (n == 4) {
+        for (int i = 0; i < 4; ++i) cat[i] = found[i];
+    } else if (n == 2) {
+        cat = {found[0], found[1], found[0], found[1]};
+    } else if (n == 1) {
+        cat = {found[0], found[0], found[0], found[0]};
+    } else if (custom_cidr && n > 4) {
+        for (int i = 0; i < 4; ++i) cat[i] = found[i];
+    } else {
+        require(false, custom_cidr
+            ? "need 1, 2, or >=4 active RoCE v2 ports matching DSV41_ROCE_CIDR"
+            : "need four active 10.77.x.y RoCE v2 ports (or 1-2 switched ports, or set DSV41_ROCE_CIDR)");
+    }
+    return cat;
+}
+struct Route {
+    int peer[2], opposite, nic[2][2];
+};
+inline Route solve(const std::array<Catalog,4>& cats, int rank) {
+    bool all_p2p = true;
+    for (int r = 0; r < 4 && all_p2p; ++r) {
+        for (int i = 0; i < 4; ++i) {
+            int matches = 0;
+            for (const auto& cat : cats) for (const auto& port : cat)
+                matches += (port.subnet == cats[r][i].subnet);
+            if (matches != 2) { all_p2p = false; break; }
+        }
+    }
+
+    if (all_p2p) {
+        int peer[4][2]{}, degree[4]{}, nic[4][2][2]{};
+        for (int r = 0; r < 4; ++r) {
+            for (int s = 0; s < 4; ++s) if (s != r) {
+                int n = 0, lane[2]{};
+                for (int i = 0; i < 4; ++i) for (auto& b : cats[s])
+                    if (cats[r][i].subnet == b.subnet) {
+                        require(n < 2, "ambiguous rail");
+                        lane[n++] = i;
+                    }
+                if (!n) continue;
+                require(n == 2 && degree[r] < 2, "expected two dual-rail neighbors");
+                if (uint32_t(cats[r][lane[0]].subnet) > uint32_t(cats[r][lane[1]].subnet))
+                    std::swap(lane[0], lane[1]);
+                int k = degree[r]++;
+                peer[r][k] = s;
+                std::copy_n(lane, 2, nic[r][k]);
+            }
+            require(degree[r] == 2, "incomplete square");
+        }
+        int cycle[4]{0,peer[0][0],0,peer[0][1]};
+        cycle[2] = 6 - cycle[1] - cycle[3];
+        int pos = std::find(cycle, cycle + 4, rank) - cycle;
+        Route q{{cycle[(pos+1)%4], cycle[(pos+3)%4]}, cycle[(pos+2)%4], {}};
+        for (int d = 0; d < 2; ++d)
+            std::copy_n(nic[rank][peer[rank][0] != q.peer[d]], 2, q.nic[d]);
+        std::swap(q.nic[(pos+1)&1][0], q.nic[(pos+1)&1][1]);
+        return q;
+    }
+
+    auto subnet_count = [&](int sub) {
+        int m = 0;
+        for (const auto& cat : cats)
+            for (const auto& port : cat)
+                m += (port.subnet == sub);
+        return m;
+    };
+    int edge_src[4][2]{}, edge_dst[4][2]{};
+    int used[4][4]{};
+    for (int e = 0; e < 4; ++e) {
+        const int a = e, b = (e + 1) % 4;
+        int prev_ia = -1, prev_ib = -1, prev_sub = 0;
+        bool has_prev = false;
+        for (int k = 0; k < 2; ++k) {
+            int best_ia = -1, best_ib = -1, best_score = 1 << 30;
+            for (int ia = 0; ia < 4; ++ia) {
+                const int sub = cats[a][ia].subnet;
+                if (subnet_count(sub) < 4) continue;
+                for (int ib = 0; ib < 4; ++ib) {
+                    if (cats[b][ib].subnet != sub) continue;
+                    int sc = (used[a][ia] + used[b][ib]) * 1000;
+                    if (k == 1) {
+                        if (ia == prev_ia) sc += 500;
+                        if (ib == prev_ib) sc += 500;
+                        if (has_prev && sub == prev_sub) sc += 100;
+                    }
+                    sc += ia * 4 + ib;
+                    if (sc < best_score) {
+                        best_score = sc;
+                        best_ia = ia;
+                        best_ib = ib;
+                    }
+                }
+            }
+            require(best_ia >= 0, "need point-to-point /24 subnets or switched RoCE fabric (matches >= 4)");
+            edge_src[e][k] = best_ia;
+            edge_dst[e][k] = best_ib;
+            used[a][best_ia]++;
+            used[b][best_ib]++;
+            prev_ia = best_ia;
+            prev_ib = best_ib;
+            prev_sub = cats[a][best_ia].subnet;
+            has_prev = true;
+        }
+    }
+    const int nxt = (rank + 1) % 4;
+    const int prv = (rank + 3) % 4;
+    const int opp = (rank + 2) % 4;
+    Route q{{nxt, prv}, opp, {{edge_src[rank][0], edge_src[rank][1]},
+                              {edge_dst[prv][0],  edge_dst[prv][1]}}};
+    std::swap(q.nic[(rank + 1) & 1][0], q.nic[(rank + 1) & 1][1]);
+    return q;
+}
+
+#ifndef DSV41_LEAN_RDMA_HOST_TOPO_ONLY
 inline void cu(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
@@ -94,6 +337,15 @@ inline bool w52_ar_ring() {
     // Read only at enqueue/capture. A graph contains the complete protocol.
     const char* v = std::getenv("DSV41_W52_AR_RING");
     return v && v[0] == '1' && !v[1];
+}
+inline bool w65_fused_ar_mhc_split() {
+    // Wave 70-S: SplitC=4/5 rescue for W65_FUSED_AR_MHC on low-M decode (M<=12).
+    // Enabled by default whenever W65_FUSED_AR_MHC is active unless explicitly
+    // disabled via DSV41_W65_FUSED_AR_MHC_SPLIT=0 (or DSV41_W65_FUSED_AR_MHC=0).
+    const char* s = std::getenv("DSV41_W65_FUSED_AR_MHC_SPLIT");
+    if (s && *s) return !(s[0] == '0' && !s[1]);
+    const char* f = std::getenv("DSV41_W65_FUSED_AR_MHC");
+    return !f || !(f[0] == '0' && !f[1]);
 }
 struct View {
     Control* ctrl;
@@ -902,6 +1154,192 @@ static __global__ void dsv41_v2_kick_owner_ag(Control* c, const u32* dflag) {
     }
 }
 
+// Wave 70-S: Multi-CTA-per-row (SplitC=4/5) Ring-integrated fused Wait +
+// 4-rank canonical BF16 AR + mHC-Post + Next-Collapse + RMSNorm (+ tap/FP8).
+// Rescues W65_FUSED_AR_MHC for low-M decode (M=1..12) by filling GB10's 48 SMs:
+//   - M=1..8:  SPLIT_C=5 (NT=128, 4 warps/CTA -> 5..40 CTAs)
+//   - M=9..12: SPLIT_C=4 (NT=160, 5 warps/CTA -> 36..48 CTAs)
+// Only blockIdx.x==0, tid==0 polls sys-mem ctrl_completion; all other CTAs wait
+// on L2-cached gpu.dflag[0]. Exact 20-warp reduction tree -> 0-ULP bit-exact.
+template<int SPLIT_C, bool DoCollapse, bool HasTap,
+         int QuantMode, bool WaitSendFence, bool OwnerAg>
+__global__ __launch_bounds__(fused_ar_mhc::kVecCols / SPLIT_C, 4)
+void fused_ring_wait_ar_mhc_rmsnorm_split_kernel(
+        fused_ar_mhc::RingWaitDesc desc,
+        const __nv_bfloat16* __restrict__ local_in,
+        const __nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ post,
+        const float* __restrict__ comb,
+        __nv_bfloat16* __restrict__ out_h,
+        const float* __restrict__ next_pre_mix,
+        const __nv_bfloat16* __restrict__ next_rms_weight,
+        __nv_bfloat16* __restrict__ out_next_x,
+        __nv_bfloat16* __restrict__ opt_tap_15360,
+        int opt_tap_slot,
+        int M,
+        uint8_t* __restrict__ out_fp8,
+        uint8_t* __restrict__ out_scale,
+        fused_ar_mhc::SplitScratch scratch) {
+    static_assert(SPLIT_C == 4 || SPLIT_C == 5, "SPLIT_C must be 4 or 5");
+    constexpr int kH = fused_ar_mhc::kH;
+    constexpr int kMhc = fused_ar_mhc::kMhc;
+    constexpr int kStream = fused_ar_mhc::kStream;
+    constexpr int kVecCols = fused_ar_mhc::kVecCols;
+    constexpr int NT = kVecCols / SPLIT_C; // 160 (SC=4), 128 (SC=5)
+    constexpr int NW = NT / 32;            // 5 (SC=4), 4 (SC=5)
+
+    const int m = blockIdx.x / SPLIT_C;
+    const int c = blockIdx.x - m * SPLIT_C;
+    const int tid = threadIdx.x;
+    if (m >= M) return;
+
+    __shared__ uint32_t sh_seq;
+    __shared__ int sh_ok;
+    if (tid == 0) {
+        if (blockIdx.x == 0) {
+            const uint32_t seq = fused_ar_mhc::load_gpu_u32(desc.dflag + 1);
+            bool ok = true;
+            if constexpr (OwnerAg) {
+                if (fused_ar_mhc::load_gpu_u32(desc.dflag) != 1u) ok = false;
+            }
+            if (ok) {
+                unsigned long long t0, now;
+                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+                for (uint32_t i = 1; fused_ar_mhc::load_sys_u32(desc.ctrl_completion) != seq; ++i) {
+                    if (!(i & 1023u)) {
+                        if (fused_ar_mhc::load_sys_u32(desc.ctrl_error)) { ok = false; break; }
+                        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+                        if (now - t0 > 30000000000ull) {
+                            fused_ar_mhc::store_sys_u32(desc.ctrl_error, 2u);
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            // SPLIT_C >= 4 -> peer CTAs (blockIdx.x > 0) always exist even at M == 1.
+            if constexpr (OwnerAg) fused_ar_mhc::store_gpu_u32(desc.dflag, ok ? 2u : 3u);
+            else                   fused_ar_mhc::store_gpu_u32(desc.dflag, ok ? 1u : 2u);
+            sh_seq = seq;
+            sh_ok = ok ? 1 : 0;
+        } else {
+            const uint32_t want = fused_ar_mhc::load_gpu_u32(desc.dflag + 1);
+            uint32_t got = 0u;
+            if constexpr (OwnerAg) {
+                while ((got = fused_ar_mhc::load_gpu_u32(desc.dflag)) < 2u) {}
+                sh_ok = (got == 2u) ? 1 : 0;
+            } else {
+                while ((got = fused_ar_mhc::load_gpu_u32(desc.dflag)) == 0u) {}
+                sh_ok = (got == 1u) ? 1 : 0;
+            }
+            sh_seq = want;
+        }
+    }
+    __syncthreads();
+    if (!sh_ok) return;
+
+    const uint32_t seq = sh_seq;
+    const uint4* rx_u4 = reinterpret_cast<const uint4*>(
+        desc.tx_base + size_t(desc.bank_bytes) * (1u + (seq & 1u)));
+    const uint4* ag_u4 = rx_u4 + size_t(M) * kVecCols;
+    const uint4* loc_u4 = reinterpret_cast<const uint4*>(local_in);
+    const uint32_t stride_u4 = uint32_t(M) * kVecCols;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col_v = c * NT + tid;
+    const int d0 = col_v << 3;
+    const uint32_t vec_idx = uint32_t(m) * kVecCols + uint32_t(col_v);
+
+    const float* pm = post + (size_t)m * kMhc;
+    const float* cb = comb + (size_t)m * 16;
+    const float pm0 = pm[0], pm1 = pm[1], pm2 = pm[2], pm3 = pm[3];
+    const float c00 = cb[0], c01 = cb[4], c02 = cb[8],  c03 = cb[12];
+    const float c10 = cb[1], c11 = cb[5], c12 = cb[9],  c13 = cb[13];
+    const float c20 = cb[2], c21 = cb[6], c22 = cb[10], c23 = cb[14];
+    const float c30 = cb[3], c31 = cb[7], c32 = cb[11], c33 = cb[15];
+    float np0 = 0.f, np1 = 0.f, np2 = 0.f, np3 = 0.f;
+    if constexpr (DoCollapse) {
+        np0 = next_pre_mix[(size_t)m * kMhc + 0];
+        np1 = next_pre_mix[(size_t)m * kMhc + 1];
+        np2 = next_pre_mix[(size_t)m * kMhc + 2];
+        np3 = next_pre_mix[(size_t)m * kMhc + 3];
+    }
+
+    const __nv_bfloat16* rb = residual + (size_t)m * kStream;
+    __nv_bfloat16* ob = out_h + (size_t)m * kStream;
+    __nv_bfloat16* tb = HasTap ? (opt_tap_15360 + (size_t)m * 15360 + (size_t)opt_tap_slot * kH) : nullptr;
+
+    uint4 xv;
+    if constexpr (OwnerAg) {
+        xv = __ldcv(ag_u4 + vec_idx);
+    } else {
+        const uint4 self = __ldcg(loc_u4 + vec_idx);
+        xv = fused_ar_mhc::sum8_local_exact(rx_u4, stride_u4, desc.rank, vec_idx, self);
+    }
+
+    __nv_bfloat162 y2[4];
+    const float sq = fused_ar_mhc::mhc_post_collapse_8<DoCollapse, HasTap, false>(
+        xv, rb, ob, tb, nullptr, d0,
+        pm0, pm1, pm2, pm3,
+        c00, c01, c02, c03, c10, c11, c12, c13,
+        c20, c21, c22, c23, c30, c31, c32, c33,
+        np0, np1, np2, np3,
+        y2);
+
+    if constexpr (DoCollapse) {
+        float scale = 1.f;
+        uint4 wv_pre = make_uint4(0u, 0u, 0u, 0u);
+        if (next_rms_weight) {
+            wv_pre = __ldg(reinterpret_cast<const uint4*>(next_rms_weight + d0));
+            float v = sq;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) {
+                scratch.sq_buf[m * 20 + c * NW + warp] = v;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                atomicAdd(&scratch.arr_cnt[m], 1u);
+                while (fused_ar_mhc::load_gpu_u32(&scratch.arr_cnt[m]) < uint32_t(SPLIT_C)) {}
+            }
+            __syncthreads();
+            float t = 0.f;
+            if (lane < 20) {
+                asm volatile("ld.global.cg.f32 %0, [%1];"
+                             : "=f"(t) : "l"(scratch.sq_buf + m * 20 + lane));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                t += __shfl_down_sync(0xffffffffu, t, off);
+            scale = fused_ar_mhc::hc_inv_rms<kH>(__shfl_sync(0xffffffffu, t, 0));
+            __syncthreads();
+            if (tid == 0) {
+                if (atomicAdd(&scratch.dep_cnt[m], 1u) == uint32_t(SPLIT_C - 1)) {
+                    fused_ar_mhc::store_gpu_u32(&scratch.dep_cnt[m], 0u);
+                    fused_ar_mhc::store_gpu_u32(&scratch.arr_cnt[m], 0u);
+                }
+            }
+        }
+        fused_ar_mhc::mhc_rmsnorm_emit_8<QuantMode>(
+            y2, scale, next_rms_weight,
+            next_rms_weight ? &wv_pre : nullptr,
+            out_next_x, out_fp8, out_scale,
+            m, d0, tid, (c * NT) >> 2);
+    }
+
+    if constexpr (WaitSendFence) {
+        if (blockIdx.x == 0 && tid == 0) {
+            const uint32_t wait_seq = sh_seq;
+            while (fused_ar_mhc::load_sys_u32(desc.ctrl_done) != wait_seq) {
+                if (fused_ar_mhc::load_sys_u32(desc.ctrl_error)) break;
+            }
+        }
+    }
+}
+
 template<int K, bool PUBLISH_ONLY = false, bool Fast = false, bool B1 = false, bool PipeFence = false>
 static __global__ void small(View v, const void* local, void* out, u32 m) {
     __shared__ int bank;
@@ -1400,84 +1838,7 @@ struct Bootstrap {
     }
 };
 
-struct Nic {
-    char name[64];
-    ibv_gid gid;
-    int subnet, idx, mtu;
-};
-using Catalog = std::array<Nic,4>;
-using Devices = std::unique_ptr<ibv_device*, decltype(&ibv_free_device_list)>;
-inline Devices devices() {
-    Devices list(ibv_get_device_list(nullptr), ibv_free_device_list);
-    syscheck(bool(list), "verbs devices");
-    return list;
-}
-inline Catalog discover() {
-    Catalog cat{};
-    auto list = devices();
-    int n = 0;
-    for (auto p = list.get(); *p; ++p) {
-        std::unique_ptr<ibv_context, decltype(&ibv_close_device)> ctx(ibv_open_device(*p), ibv_close_device);
-        ibv_port_attr port{};
-        if (!ctx || ibv_query_port(ctx.get(), 1, &port) || port.state != IBV_PORT_ACTIVE) continue;
-        for (int i = 0; i < port.gid_tbl_len; ++i) {
-            ibv_gid_entry e{};
-            if (ibv_query_gid_ex(ctx.get(), 1, i, &e, 0) || e.gid_type != IBV_GID_TYPE_ROCE_V2) continue;
-            const Byte prefix[14] = {0,0,0,0,0,0,0,0,0,0,255,255,10,77};
-            if (memcmp(e.gid.raw, prefix, sizeof(prefix))) continue;
-            require(n < 4, "extra 10.77 RoCE port");
-            auto& a = cat[n++];
-            snprintf(a.name, sizeof(a.name), "%s", ibv_get_device_name(*p));
-            a.gid = e.gid;
-            a.subnet = e.gid.raw[14]; // Spark point-to-point /24
-            a.idx = i;
-            a.mtu = port.active_mtu;
-            break;
-        }
-    }
-    require(n == 4, "need four active 10.77.x.y RoCE v2 ports");
-    return cat;
-}
-struct Route {
-    int peer[2], opposite, nic[2][2];
-};
-inline Route solve(const std::array<Catalog,4>& cats, int rank) {
-    // Match the same two point-to-point subnets at both ends of each edge.
-    int peer[4][2]{}, degree[4]{}, nic[4][2][2]{};
-    for (int r = 0; r < 4; ++r) {
-        for (int i = 0; i < 4; ++i) {
-            int matches = 0;
-            for (const auto& cat : cats) for (const auto& port : cat)
-                matches += port.subnet == cats[r][i].subnet;
-            require(matches == 2, "need point-to-point /24 subnets");
-        }
-        for (int s = 0; s < 4; ++s) if (s != r) {
-            int n = 0, lane[2]{};
-            for (int i = 0; i < 4; ++i) for (auto& b : cats[s])
-                if (cats[r][i].subnet == b.subnet) {
-                    require(n < 2, "ambiguous rail");
-                    lane[n++] = i;
-                }
-            if (!n) continue;
-            require(n == 2 && degree[r] < 2, "expected two dual-rail neighbors");
-            if (cats[r][lane[0]].subnet > cats[r][lane[1]].subnet) std::swap(lane[0], lane[1]);
-            int k = degree[r]++;
-            peer[r][k] = s;
-            std::copy_n(lane, 2, nic[r][k]);
-        }
-        require(degree[r] == 2, "incomplete square");
-    }
-    int cycle[4]{0,peer[0][0],0,peer[0][1]};
-    cycle[2] = 6 - cycle[1] - cycle[3];
-    int pos = std::find(cycle, cycle + 4, rank) - cycle;
-    Route q{{cycle[(pos+1)%4], cycle[(pos+3)%4]}, cycle[(pos+2)%4], {}};
-    for (int d = 0; d < 2; ++d)
-        std::copy_n(nic[rank][peer[rank][0] != q.peer[d]], 2, q.nic[d]);
-    // Tiny packets use one lane per direction. Alternate the preferred lane
-    // around the cycle so the two directions use separate PCIe controllers.
-    std::swap(q.nic[(pos+1)&1][0], q.nic[(pos+1)&1][1]);
-    return q;
-}
+// (RoceCidr, Nic, Catalog, discover, Route, solve defined above in pure-C++17 section)
 
 struct Endpoint {
     uint64_t base;
@@ -2337,8 +2698,8 @@ public:
         for (int side = 0; side < 2; ++side) for (int k = 0; k < 2; ++k) {
             auto& nic = local[poller.route.nic[side][k]];
             links[side][k] = poller.rails[side][k].setup(nic, h + meta, 3 * bank_bytes_ + 2 * SmallTxBytes);
-            fprintf(stderr, "[%d -> %d] %s gid %d 10.77.%u.%u\n", rank, poller.route.peer[side],
-                    nic.name, nic.idx, nic.gid.raw[14], nic.gid.raw[15]);
+            fprintf(stderr, "[%d -> %d] %s gid %d %u.%u.%u.%u\n", rank, poller.route.peer[side],
+                    nic.name, nic.idx, nic.gid.raw[12], nic.gid.raw[13], nic.gid.raw[14], nic.gid.raw[15]);
         }
         auto all = tcp.exchange(links);
         for (int side = 0; side < 2; ++side) for (int k = 0; k < 2; ++k)
@@ -2885,23 +3246,26 @@ public:
         }
         const bool b1 = (m <= 11 && detail::w55_ar_b1());
         const bool pipe = detail::w57_pipe_fence();
-        if (m <= 11) {
-            detail::small_decode_copy_and_kick<<<1, m == 1 ? 640 : 1024, 0, s>>>(
+        if (m == 1) {
+            detail::small_decode_copy_and_kick<<<1, 640, 0, s>>>(
                 gpu, local, u32(m), b1 ? detail::B1DecodeWidth : 0u, b1 && !pipe);
             detail::cu(cudaGetLastError());
             return false;
         }
+        // Wave 70-S: multi-SM TX copy for M>=2 (saturates 5..48 SMs instead of
+        // starving 1-CTA copy_and_kick) followed by lightweight non-blocking kick.
         const int blocks = std::min(48, (m * (H / 8) + 255) / 256);
         detail::small_decode_copy<true, true><<<blocks, 256, 0, s>>>(gpu, local, nullptr, u32(m));
         detail::cu(cudaGetLastError());
-        detail::dsv41_v2_kick_decode<<<1, 32, 0, s>>>(gpu.ctrl, n, 0u, false);
+        detail::dsv41_v2_kick_decode<<<1, 32, 0, s>>>(
+            gpu.ctrl, n, b1 ? detail::B1DecodeWidth : 0u, b1 && !pipe);
         detail::cu(cudaGetLastError());
         return false;
     }
-    // Wave 65-A: Fused RDMA-wait + 4-rank canonical BF16 sum (or Owner-AG read) +
-    // mHC-Post + Next-Collapse + RMSNorm (+ optional DSpark tap L37-39 + optional FP8 quant)
-    // in ONE kernel launch without bouncing attn_allred/ffn_allred through DRAM.
-    // 0-ULP bit-exact to separate allreduce + mhc_post_and_next_collapse.
+    // Wave 65-A + Wave 70-S SplitC=4/5: Fused RDMA-wait + 4-rank canonical BF16 sum
+    // (or Owner-AG read) + mHC-Post + Next-Collapse + RMSNorm (+ optional DSpark tap
+    // L37-39 + optional FP8 quant) in ONE kernel launch without bouncing attn/ffn_allred
+    // through DRAM. 0-ULP bit-exact to separate allreduce + mhc_post_and_next_collapse.
     cudaError_t allreduce_wait_mhc_post_collapse(
             const BF16* local, const BF16* residual, const float* post,
             const float* comb, BF16* out_h, const float* next_pre_mix,
@@ -2926,6 +3290,44 @@ public:
         const bool do_collapse = (out_next_x != nullptr && next_pre_mix != nullptr);
         const bool has_tap = (opt_tap_15360 != nullptr && opt_tap_slot >= 0);
         const bool has_fp8 = (out_fp8 != nullptr && out_scale != nullptr);
+
+        // Wave 70-S: SplitC=4/5 rescue for M=1..11 (M<=8 -> SplitC=5: 5..40 CTAs x 128;
+        // M=9..11 -> SplitC=4: 36..44 CTAs x 160), matching B1 decode range and filling
+        // GB10's 48 SMs with 0-ULP parity and 0 LOCAL spills (while keeping >=16 free
+        // CTA slots on single-GPU 4-virtual-rank loopback; M>=12 uses 12..32x640).
+        const bool use_split = (m <= 11 && gpu.dflag &&
+                                mhc_split_.sq_buf && mhc_split_.arr_cnt && mhc_split_.dep_cnt &&
+                                detail::w65_fused_ar_mhc_split());
+        if (use_split) {
+            #define LAUNCH_RING_SPLIT(SC, DC, HT, QM, WF, OA) \
+                detail::fused_ring_wait_ar_mhc_rmsnorm_split_kernel<SC, DC, HT, QM, WF, OA> \
+                    <<<m * (SC), fused_ar_mhc::kVecCols / (SC), 0, s>>>( \
+                        desc, local, residual, post, comb, out_h, next_pre_mix, next_rms_weight, \
+                        out_next_x, opt_tap_15360, opt_tap_slot, m, out_fp8, out_scale, mhc_split_)
+            #define DISPATCH_SPLIT_WF(SC, DC, HT, QM) do { \
+                if (owner_ag)             LAUNCH_RING_SPLIT(SC, DC, HT, QM, false, true); \
+                else if (wait_send_fence) LAUNCH_RING_SPLIT(SC, DC, HT, QM, true,  false); \
+                else                      LAUNCH_RING_SPLIT(SC, DC, HT, QM, false, false); \
+            } while (0)
+            #define DISPATCH_SPLIT_SC(SC) do { \
+                if (!do_collapse)      DISPATCH_SPLIT_WF(SC, false, false, 0); \
+                else if (has_tap) { \
+                    if (has_fp8)       DISPATCH_SPLIT_WF(SC, true,  true,  1); \
+                    else               DISPATCH_SPLIT_WF(SC, true,  true,  0); \
+                } else { \
+                    if (has_fp8)       DISPATCH_SPLIT_WF(SC, true,  false, 1); \
+                    else               DISPATCH_SPLIT_WF(SC, true,  false, 0); \
+                } \
+            } while (0)
+
+            if (m <= 8) DISPATCH_SPLIT_SC(5);
+            else        DISPATCH_SPLIT_SC(4);
+
+            #undef DISPATCH_SPLIT_SC
+            #undef DISPATCH_SPLIT_WF
+            #undef LAUNCH_RING_SPLIT
+            return cudaGetLastError();
+        }
 
         #define LAUNCH_RING_FUSED(NT, DC, HT, QM, WF, OA) \
             fused_ar_mhc::fused_ring_wait_ar_mhc_rmsnorm_kernel<NT, DC, HT, QM, WF, OA><<<m, NT, 0, s>>>( \
@@ -3012,4 +3414,7 @@ void init_transport(Topology topo, Ring& ring, int rank, const char* head, int p
     if (topo == TOPO_HUB_3) init_hub3(rank, head, port);
     else ring.init(rank, head, port);
 }
+#else
+} // namespace detail
+#endif
 } // namespace dsv41_v2
