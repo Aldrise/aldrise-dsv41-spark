@@ -1,5 +1,9 @@
 # ALDRISE Engine DSV41 V2 (`v2.0.0`)
 
+[![ALDRISE Engine DSV41 V2](assets/aldrise-dsv41-v2-release.gif)](https://aldrise.com/assets/aldrise-dsv41-v2-release.mp4)
+
+[Watch full 1080p60 release video](https://aldrise.com/assets/aldrise-dsv41-v2-release.mp4) · [Technical Release Notes](https://aldrise.com/releases/dsv41-v2/) · [Optional HuggingFace Overlay](https://huggingface.co/ALDRISE/DeepSeek-V4.1-Flash-1214-ALDRISE-SM121)
+
 Pure C++17 / CUDA 13 inference engine and zero-Python OpenAI + Anthropic HTTP/SSE server for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** across **`4×` (`--tp-size 4`) NVIDIA DGX Spark (`GB10 sm_121a`)** nodes connected over Dual-Rail `400G` ConnectX-7 RoCE v2 (both switchless direct-ring and switched `TOPO_MESH_4` fabrics).
 
 > **100% Lossless Stock Target Weights (`v2.0.0`):** Verified strictly offline against 100% unmodified stock `DeepSeek-V4.1-Flash-1214` target weights — Pure-FP8 dense prefill & decode (`DEC_FP4=0`, `FP4_MODE=0`, `PF_DENSE_FP4=0`, `PF_SHARED_FP4=0`, `PF_WOA_FP4=0`, `PF_ATTN_KV_FP4=0`, `PF_WQB_NVF4_Q=0`), native routed MXFP4 (`0-ULP` lossless `FP8H-P2144` / `BF16X-A5` weight codecs), native BF16 `lm_head`, exact NSA KV cache, **SieveTok ARM NEON BPE tokenizer** (`1.72 GB/s` cold JSON / `0` mismatches across `453,975` tokens vs HuggingFace), **`99.998%` (`59,835 / 59,836`) Thinking OFF → ON 60K KV cache reuse** (`116 ms` TTFT), switched-cluster `TOPO_MESH_4` + `DSV41_ROCE_CIDR` support, full `1M` (`1,048,576`) context & output support, `0` compiler warnings, `LOCAL>0: 0` across all `3,902` CUDA device functions, and a standalone pure-C++17 OpenAI + Anthropic serving frontend requiring **zero Python proxy**.
