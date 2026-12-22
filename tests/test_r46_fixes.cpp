@@ -235,7 +235,7 @@ struct C4Result {
 static C4Result run_c4() {
     SchedulerConfig cfg;
     cfg.prefill_chunk_rows = kMaxPromptChunk;
-    cfg.interleave_chunk_rows = batch_interleave_chunk_default();
+    cfg.interleave_chunk_rows = 8192;
     cfg.single_stream_fast_path = true;
     BatchScheduler sched(cfg);
     RequestQueue queue;

@@ -9,7 +9,7 @@
 //      exact int/float fidelity, UTF-8 safe `ensure_ascii=False`, Python
 //      `json.dumps` parity via `to_json_py` + compact `to_json_compact`).
 //   2. Byte-for-byte DeepSeek-V4.1 chat template renderer matching
-//      `/mnt/dsv41_s0_1214/chat_template.jinja` (`render_deepseek_chat_template`),
+//      `DeepSeek-V4.1-Flash-1214/chat_template.jinja` (`render_deepseek_chat_template`),
 //      plus opt-in `is_title_gen_request` detector.
 //   3. Non-streaming & streaming `<think>...</think>` splitters
 //      (`split_think_text`, `ThinkStreamSplitter`).
@@ -768,7 +768,7 @@ inline std::string to_json_compact(const JsonVal& v) {
 
 // ============================================================================
 // 2. Exact DeepSeek-V4.1-Flash-1214 Chat Template Renderer
-//    Byte-for-byte port of `/mnt/dsv41_s0_1214/chat_template.jinja`.
+//    Byte-for-byte port of `DeepSeek-V4.1-Flash-1214/chat_template.jinja`.
 // ============================================================================
 
 struct ChatRenderOptions {

@@ -209,3 +209,6 @@ $(BIN_DIR)/test_w61_serving_hooks: tests/test_w61_serving_hooks.cu $(BUILD_DIR)/
 
 $(BIN_DIR)/test_w62_temp_prefix: tests/test_w62_temp_prefix.cu $(BUILD_DIR)/head_screen.o $(BUILD_DIR)/kernels_fp8_sm12x.o src/sample.inl include/head_screen.cuh include/shared_gumbel.cuh include/v2_batch_scheduler.h include/dsv41_aldrise.cuh | $(BIN_DIR)
 	$(NVCC) $(NVCCFLAGS) $< $(BUILD_DIR)/head_screen.o $(BUILD_DIR)/kernels_fp8_sm12x.o -o $@ $(LDFLAGS)
+
+$(BIN_DIR)/test_w70_sievetok_serving: tests/test_w70_sievetok_serving.cpp include/neon_bpe_dsv41.hpp include/v2_chat_template.h include/v2_prefix_pool.h include/v2_lean_rdma.cuh include/dsv41_aldrise.cuh | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) -march=native $< -o $@ -libverbs -lpthread

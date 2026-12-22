@@ -52,7 +52,7 @@ static float bench_ms(std::function<void()> fn, cudaStream_t s, int warm, int re
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    const char* dir = argc > 1 ? argv[1] : "/home/btgs_spark/s2_1214/engram";
+    const char* dir = argc > 1 ? argv[1] : "/path/to/engram";
     const char* tokmap = argc > 2 ? argv[2] : "assets/engram_tokmap.bin";
     const int H = HIDDEN_DIM;
     const int Ms[] = {18, 4081, 16357, 16384};

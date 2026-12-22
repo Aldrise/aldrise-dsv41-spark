@@ -35,7 +35,7 @@ int main(){
   EngramTp3Runtime rt;
   fprintf(stderr, "before init\n");
   uint32_t flags = engram_layout::capability(0,3,4) | engram_layout::capability(1,3,4);
-  if(!rt.init(0, "/home/btgs_spark/s2_1214/engram", "assets/engram_tokmap.bin",
+  if(!rt.init(0, "/path/to/engram", "assets/engram_tokmap.bin",
               33792, 1536, 4, flags, 16384)){ printf("engram init failed\n"); return 1; }
   fprintf(stderr, "after init\n");
   Fp8GemmWorkspace ws; CK(ws.init(16384, 6144, 25600));

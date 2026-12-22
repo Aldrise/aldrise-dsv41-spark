@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
     int nl = argc > 1 ? std::atoi(argv[1]) : 40;
     int rank = argc > 2 ? std::atoi(argv[2]) : 0;
     std::string model_dir = argc > 3 ? argv[3]
-        : "/home/btgs_spark/models/aldrise_dsv41_1214/deepseek-ai--DeepSeek-V4.1-Flash-1214";
+        : "/path/to/DeepSeek-V4.1-Flash-1214";
     cudaFree(0);
     CHECK(cudaStreamCreateWithFlags(&g_st, cudaStreamNonBlocking));
     ResidentModelWeights w;

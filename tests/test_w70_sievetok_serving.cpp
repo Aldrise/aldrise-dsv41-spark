@@ -448,10 +448,10 @@ static void test_topo_mesh4_and_cidr() {
     using namespace dsv41_v2::detail;
 
     // 4A: CIDR parsing & IPv4 matching
-    auto cidrs = parse_roce_cidrs("192.168.100.0/24, 10.10.2.0/24; 172.16.0.0/16");
+    auto cidrs = parse_roce_cidrs("198.51.100.0/24, 10.10.2.0/24; 172.16.0.0/16");
     CHECK(cidrs.size() == 3, "expected 3 parsed CIDRs, got %zu", cidrs.size());
     uint32_t m = 0;
-    CHECK(ipv4_matches_cidrs(0xc0a8640bu, cidrs, &m) && m == 0xffffff00u, "192.168.100.11 match");
+    CHECK(ipv4_matches_cidrs(0xc633640bu, cidrs, &m) && m == 0xffffff00u, "198.51.100.11 match");
     CHECK(ipv4_matches_cidrs(0x0a0a0204u, cidrs, &m) && m == 0xffffff00u, "10.10.2.4 match");
     CHECK(ipv4_matches_cidrs(0xac105501u, cidrs, &m) && m == 0xffff0000u, "172.16.85.1 match");
     CHECK(!ipv4_matches_cidrs(0x0a4d0101u, cidrs, &m), "10.77.1.1 must not match custom CIDRs");
@@ -475,7 +475,7 @@ static void test_topo_mesh4_and_cidr() {
         CHECK(q0.opposite == 1, "switchless permutation 0-2-1-3 must find opposite(0)==1 (got %d)", q0.opposite);
     }
 
-    // 4C: Switched TOPO_MESH_4 — 4 ports per node on 1 custom /24 VLAN (192.168.100.0/24, matches=16)
+    // 4C: Switched TOPO_MESH_4 — 4 ports per node on 1 custom /24 VLAN (198.51.100.0/24, matches=16)
     {
         std::array<Catalog, 4> cats{};
         for (int r = 0; r < 4; ++r) {
@@ -548,12 +548,82 @@ static void test_topo_mesh4_and_cidr() {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Test 5: Multi-slot Prefix Pool (2 slots @ 256K, auto-clamp to 1 @ 1M) &
+//         ThinkGuard cap clamping (min of env max_think_toks and req cap)
+// ----------------------------------------------------------------------------
+static void test_prefix_slots_and_think_cap() {
+    using namespace prefix_pool;
+    const size_t cap_2560m = size_t(2560) << 20;
+
+    // 256K context: ~817 MiB/slot -> 2 persistent slots fit cleanly inside 2560 MiB
+    const auto lay_256k = compute_slot_storage(262144, false);
+    Pool p256;
+    p256.configure(2, lay_256k.device_bytes, cap_2560m, true);
+    CHECK(p256.persistent_slots() == 2,
+          "expected 2 persistent prefix slots at 256K under 2560 MiB cap, got %d",
+          p256.persistent_slots());
+
+    // 1M context: ~3217 MiB/slot -> gracefully auto-clamps to 1 slot (no OOM)
+    const auto lay_1m = compute_slot_storage(1048576, false);
+    Pool p1m;
+    p1m.configure(2, lay_1m.device_bytes, cap_2560m, true);
+    CHECK(p1m.persistent_slots() == 1,
+          "expected 1 persistent prefix slot at 1M under 2560 MiB cap, got %d",
+          p1m.persistent_slots());
+
+    // Main 8K conversation stays resident in slot 0 when a tiny 400-tok title
+    // prompt arrives and takes slot 1 (no eviction of the main conversation).
+    std::vector<int32_t> main_chat(8192, 42);
+    main_chat[8190] = kAssistantMarker;
+    main_chat[8191] = 128821;
+    auto seg_main = segments(main_chat, true);
+    p256.commit(0, main_chat, seg_main, "", 7936, 8192, 8192, 1);
+
+    std::vector<int32_t> title_req(400, 99);
+    title_req[398] = kAssistantMarker;
+    title_req[399] = 128822;
+    auto seg_title = segments(title_req, true);
+    auto m_title = p256.find(title_req, seg_title, "", 0, 8192);
+    CHECK(!m_title.hit && m_title.slot == 1 && !m_title.evicted,
+          "title prompt should allocate free slot 1 without evicting slot 0 (slot=%d evicted=%d)",
+          m_title.slot, int(m_title.evicted));
+    p256.commit(1, title_req, seg_title, "", 256, 400, 400, 2);
+    p256.mark_switched_away(0, 8192);
+
+    // Follow-up turn on main chat still hits slot 0 at full 8192 tokens
+    std::vector<int32_t> main_turn2 = main_chat;
+    main_turn2.resize(8400, 77);
+    auto seg_t2 = segments(main_turn2, true);
+    auto m_t2 = p256.find(main_turn2, seg_t2, "", 1, 400);
+    CHECK(m_t2.hit && m_t2.slot == 0 && m_t2.keep == 8192,
+          "main conversation should remain cached in slot 0 after title prompt (hit=%d slot=%d keep=%d)",
+          int(m_t2.hit), m_t2.slot, m_t2.keep);
+}
+
 int main(int argc, char** argv) {
-    const std::string tok_path = (argc > 1) ? argv[1] : "/mnt/dsv41_s0_1214/tokenizer.json";
-    test_sievetok_neon(tok_path);
-    test_thinking_off_to_on_prefix_pool(tok_path);
+    std::string tok_path;
+    if (argc > 1 && argv[1] && argv[1][0]) {
+        tok_path = argv[1];
+    } else if (const char* e = std::getenv("DSV41_TOKENIZER_JSON"); e && e[0]) {
+        tok_path = e;
+    }
+    bool have_tok = false;
+    if (!tok_path.empty()) {
+        if (FILE* f = std::fopen(tok_path.c_str(), "rb")) {
+            std::fclose(f);
+            have_tok = true;
+        }
+    }
+    if (have_tok) {
+        test_sievetok_neon(tok_path);
+        test_thinking_off_to_on_prefix_pool(tok_path);
+    } else {
+        printf("[SKIP] Tokenizer corpus checks (pass /path/to/tokenizer.json or set DSV41_TOKENIZER_JSON)\n");
+    }
     test_single_pass_json_parser();
     test_topo_mesh4_and_cidr();
+    test_prefix_slots_and_think_cap();
 
     printf("=== test_w70_sievetok_serving: PASS=%d FAIL=%d ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

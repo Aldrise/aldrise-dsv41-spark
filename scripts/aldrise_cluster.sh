@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ALDRISE Engine DSV41 V2 — Multi-Spark Cluster Manager (TP=3 or TP=4)
-# Supports 3-Spark and 4-Spark switchless Dual-Rail 200G ConnectX-7 RoCE v2 clusters.
+# Supports 3-Spark and 4-Spark switchless Dual-Rail 200G ConnectX-7 RoCE v2
+# rings as well as switched TOPO_MESH_4 fabrics (via DSV41_ROCE_CIDR).
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,6 +12,8 @@ NODES_CSV="${ALDRISE_NODES:-}"
 HEAD_IP="${ALDRISE_HEAD_IP:-}"
 MODEL_DIR="${ALDRISE_MODEL_DIR:-}"
 ENGRAM_DIR="${ALDRISE_ENGRAM_DIR:-}"
+MTP_OVERLAY="${ALDRISE_MTP_OVERLAY:-}"
+MAX_SEQ_LEN="${ALDRISE_MAX_SEQ_LEN:-}"
 PRESET_JSON="${ALDRISE_PRESET_JSON:-configs/golden_w70_flags.json}"
 PORT="${ALDRISE_PORT:-21888}"
 RDMA_PORT="${ALDRISE_RDMA_PORT:-29540}"
@@ -20,20 +23,22 @@ BIN_NAME="aldrise_dsv41_v2"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --nodes|--head-ip|--model-dir|--engram-dir|--preset-json|--port|--rdma-port|--workdir)
+    --nodes|--head-ip|--model-dir|--engram-dir|--mtp-overlay|--max-seq-len|--preset-json|--port|--rdma-port|--workdir)
       [[ $# -ge 2 ]] || { echo "Error: $1 requires a value" >&2; exit 2; }
       ;;
   esac
   case "$1" in
-    --help|-h)     ACTION=help; break ;;
-    --nodes)       NODES_CSV="$2"; shift 2 ;;
-    --head-ip)     HEAD_IP="$2"; shift 2 ;;
-    --model-dir)   MODEL_DIR="$2"; shift 2 ;;
-    --engram-dir)  ENGRAM_DIR="$2"; shift 2 ;;
-    --preset-json) PRESET_JSON="$2"; shift 2 ;;
-    --port)        PORT="$2"; shift 2 ;;
-    --rdma-port)   RDMA_PORT="$2"; shift 2 ;;
-    --workdir)     REMOTE_DIR="$2"; shift 2 ;;
+    --help|-h)      ACTION=help; break ;;
+    --nodes)        NODES_CSV="$2"; shift 2 ;;
+    --head-ip)      HEAD_IP="$2"; shift 2 ;;
+    --model-dir)    MODEL_DIR="$2"; shift 2 ;;
+    --engram-dir)   ENGRAM_DIR="$2"; shift 2 ;;
+    --mtp-overlay)  MTP_OVERLAY="$2"; shift 2 ;;
+    --max-seq-len)  MAX_SEQ_LEN="$2"; shift 2 ;;
+    --preset-json)  PRESET_JSON="$2"; shift 2 ;;
+    --port)         PORT="$2"; shift 2 ;;
+    --rdma-port)    RDMA_PORT="$2"; shift 2 ;;
+    --workdir)      REMOTE_DIR="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -41,16 +46,16 @@ done
 usage() {
   cat >&2 <<EOF
 Usage:
-  $0 start  --nodes host0,host1,host2,host3 --head-ip RANK0_IP --model-dir DIRS --engram-dir DIRS [--preset-json configs/golden_w70_flags.json] [--port 21888] [--rdma-port 29540] [--workdir DIR]
+  $0 start  --nodes host0,host1,host2,host3 --head-ip RANK0_IP --model-dir DIRS --engram-dir DIRS [--mtp-overlay PATH] [--max-seq-len N] [--preset-json configs/golden_w70_flags.json] [--port 21888] [--rdma-port 29540] [--workdir DIR]
   $0 stop   --nodes host0,host1,host2[,host3]
   $0 status --nodes host0,host1,host2[,host3]
   $0 health --head-ip RANK0_IP [--port 21888]
 
 Notes:
   - Pass 4 hosts in --nodes for TP=4 (recommended) or 3 hosts for TP=3.
-  - --model-dir and --engram-dir accept either one shared path or one comma-separated path per host.
-  - --preset-json defaults to configs/golden_w70_flags.json (pass "" to disable).
-  - Any DSV41_* variables already set in the caller environment override the preset JSON.
+  - --model-dir, --engram-dir, and --mtp-overlay accept either one shared path or one comma-separated path per host.
+  - --preset-json defaults to configs/golden_w70_flags.json (use configs/interactive_agent_flags.json for coding agents, or "" to disable).
+  - Any DSV41_* variables set in the caller environment are forwarded to ALL ranks and override the preset JSON.
 EOF
 }
 
@@ -132,6 +137,13 @@ case "$ACTION" in
     fi
     parse_list --model-dir "$MODEL_DIR" MODEL_DIRS "$TP_SIZE"
     parse_list --engram-dir "$ENGRAM_DIR" ENGRAM_DIRS "$TP_SIZE"
+    OVERLAY_PATHS=()
+    if [[ -n "$MTP_OVERLAY" ]]; then
+      parse_list --mtp-overlay "$MTP_OVERLAY" OVERLAY_PATHS "$TP_SIZE"
+    fi
+
+    # Forward all caller DSV41_* env overrides to every rank (including remote SSH ranks).
+    ENV_OVERRIDES_JSON="$(python3 -c 'import json, os; print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("DSV41_")}))')"
 
     for h in "${NODES[@]}"; do
       run_on_host "$h" "pkill -x ${BIN_NAME} || true; sleep 0.5; pkill -9 -x ${BIN_NAME} || true"
@@ -140,8 +152,15 @@ case "$ACTION" in
     for rank in "${!NODES[@]}"; do
       h="${NODES[$rank]}"
       EXTRA=()
+      if [[ -n "$MAX_SEQ_LEN" ]]; then
+        EXTRA+=(--max-seq-len "$MAX_SEQ_LEN")
+      fi
       if [[ "$rank" -eq 0 ]]; then
         EXTRA+=(--host 0.0.0.0 --port "$PORT")
+      fi
+      OVERLAY_FOR_RANK=""
+      if [[ ${#OVERLAY_PATHS[@]} -gt 0 ]]; then
+        OVERLAY_FOR_RANK="${OVERLAY_PATHS[$rank]}"
       fi
       LOG="/tmp/${BIN_NAME}_r${rank}.log"
       echo "[start] Launching rank ${rank}/${TP_SIZE} on ${h} (log: ${LOG})"
@@ -154,12 +173,16 @@ def host_path(path):
             return os.path.expanduser("~") + path[len(prefix):]
     return path
 
-workdir, bin_name, log, tp, rank, head, rdma, model, engram, preset, *extra = sys.argv[1:]
+workdir, bin_name, log, tp, rank, head, rdma, model, engram, preset, overlay, overrides_json, *extra = sys.argv[1:]
 os.chdir(host_path(workdir))
 env = os.environ.copy()
 if preset and os.path.isfile(preset):
     for k, v in json.loads(open(preset).read()).items():
         env.setdefault(str(k), str(v))
+for k, v in json.loads(overrides_json).items():
+    env[str(k)] = str(v)
+if overlay:
+    env["DSV41_MTP_OVERLAY_HOT"] = host_path(overlay)
 cmd = [f"./bin/{bin_name}", "--tp-size", tp, "--rank", rank,
        "--head-ip", head, "--rdma-port", rdma,
        "--model-dir", host_path(model), "--engram-dir", host_path(engram),
@@ -167,7 +190,7 @@ cmd = [f"./bin/{bin_name}", "--tp-size", tp, "--rank", rank,
 with open(log, "wb") as f:
     subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=True)
 ' "$REMOTE_DIR" "$BIN_NAME" "$LOG" "$TP_SIZE" "$rank" "$HEAD_IP" "$RDMA_PORT" \
-        "${MODEL_DIRS[$rank]}" "${ENGRAM_DIRS[$rank]}" "$PRESET_JSON" "${EXTRA[@]}"
+        "${MODEL_DIRS[$rank]}" "${ENGRAM_DIRS[$rank]}" "$PRESET_JSON" "$OVERLAY_FOR_RANK" "$ENV_OVERRIDES_JSON" "${EXTRA[@]}"
       [[ "$rank" -eq 0 ]] && sleep 0.5
     done
 

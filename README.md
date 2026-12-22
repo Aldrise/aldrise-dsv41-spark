@@ -1,8 +1,8 @@
-# ALDRISE Engine DSV41 V2 (`v2.0.0-w70-rc1`)
+# ALDRISE Engine DSV41 V2 (`v2.0.0`)
 
 Pure C++17 / CUDA 13 inference engine and zero-Python OpenAI + Anthropic HTTP/SSE server for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** across **`4×` (`--tp-size 4`) NVIDIA DGX Spark (`GB10 sm_121a`)** nodes connected over Dual-Rail `400G` ConnectX-7 RoCE v2 (both switchless direct-ring and switched `TOPO_MESH_4` fabrics).
 
-> **Private Release Candidate (`v2.0.0-w70-rc1`):** Verified strictly offline against 100% unmodified stock `DeepSeek-V4.1-Flash-1214` target weights — Pure-FP8 dense prefill & decode (`DEC_FP4=0`, `FP4_MODE=0`, `PF_DENSE_FP4=0`, `PF_SHARED_FP4=0`, `PF_WOA_FP4=0`, `PF_ATTN_KV_FP4=0`, `PF_WQB_NVF4_Q=0`), native routed MXFP4 (`0-ULP` lossless `FP8H-P2144` / `BF16X-A5` weight codecs), native BF16 `lm_head`, exact NSA KV cache, **SieveTok ARM NEON BPE tokenizer** (`1.72 GB/s` cold JSON / `0` mismatches across `453,975` tokens vs HuggingFace), **`99.998%` (`59,835 / 59,836`) Thinking OFF → ON 60K KV cache reuse** (`116 ms` TTFT), switched-cluster `TOPO_MESH_4` + `DSV41_ROCE_CIDR` support, full `1M` (`1,048,576`) context & output support, `0` compiler warnings, `LOCAL>0: 0` across all `3,902` CUDA device functions, and a standalone pure-C++17 OpenAI + Anthropic serving frontend requiring **zero Python proxy**.
+> **100% Lossless Stock Target Weights (`v2.0.0`):** Verified strictly offline against 100% unmodified stock `DeepSeek-V4.1-Flash-1214` target weights — Pure-FP8 dense prefill & decode (`DEC_FP4=0`, `FP4_MODE=0`, `PF_DENSE_FP4=0`, `PF_SHARED_FP4=0`, `PF_WOA_FP4=0`, `PF_ATTN_KV_FP4=0`, `PF_WQB_NVF4_Q=0`), native routed MXFP4 (`0-ULP` lossless `FP8H-P2144` / `BF16X-A5` weight codecs), native BF16 `lm_head`, exact NSA KV cache, **SieveTok ARM NEON BPE tokenizer** (`1.72 GB/s` cold JSON / `0` mismatches across `453,975` tokens vs HuggingFace), **`99.998%` (`59,835 / 59,836`) Thinking OFF → ON 60K KV cache reuse** (`116 ms` TTFT), switched-cluster `TOPO_MESH_4` + `DSV41_ROCE_CIDR` support, full `1M` (`1,048,576`) context & output support, `0` compiler warnings, `LOCAL>0: 0` across all `3,902` CUDA device functions, and a standalone pure-C++17 OpenAI + Anthropic serving frontend requiring **zero Python proxy**.
 
 ---
 
@@ -10,7 +10,7 @@ Pure C++17 / CUDA 13 inference engine and zero-Python OpenAI + Anthropic HTTP/SS
 
 All numbers below were measured strictly offline on `4×` headless NVIDIA DGX Sparks (`GB10 sm_121a`, `128 GiB` unified LPDDR5X each) with `configs/golden_w70_flags.json` (`DEC_FP4=0`, stock CUDA 13.0, `FastBoot` packed cache ready in `~28.0 s`, `4/4` pack hits):
 
-| Benchmark | Measured Result (`v2.0.0-w70-rc1`) | Notes |
+| Benchmark | Measured Result (`v2.0.0`) | Notes |
 |---|---:|---|
 | **B=1 Code Decode (`T=0.0`)** | **`119.4 tok/s`** median | Range `112.7–126.7 tok/s`, **`5/5` output gates PASS** |
 | **B=1 Prose Decode (`T=0.0`)** | **`72.8–79.8 tok/s`** median | Range `72.2–95.2 tok/s`, **`5/5` output gates PASS** |
@@ -29,7 +29,7 @@ All numbers below were measured strictly offline on `4×` headless NVIDIA DGX Sp
 | **Cold Boot Time (`FastBoot`)** | **`28.05 s`** | `4/4` per-rank packed weight cache hits |
 | **Unit & Static Audits** | **7/7 suites PASS (`201+276+33+8+7`), `LOCAL>0: 0`** | `0` warnings across all `3,902` device functions |
 
-### Realistic 5-Tier Cold Code-Edit Throughput (`100` to `5,000` Lines, `DSV41_COPY_WIDE_MAX=4096`, `v2.0.0-w70-rc1`)
+### Realistic 5-Tier Cold Code-Edit Throughput (`100` to `5,000` Lines, `DSV41_COPY_WIDE_MAX=4096`, `v2.0.0`)
 
 | Tier | File Size | Output Tokens | TTFT | Decode Throughput |
 |---|---:|---:|---:|---:|
@@ -70,15 +70,16 @@ All numbers below were measured strictly offline on `4×` headless NVIDIA DGX Sp
 Requires Ubuntu 24.04 ARM64 (`aarch64`), CUDA 13.0+ (`/usr/local/cuda`), `g++` (C++17), `make`, and `libibverbs-dev`:
 
 ```bash
-make -j$(nproc) all bin/w2b_ring_test bin/test_v2_chat_template bin/test_w61_serving_hooks
+make -j$(nproc) all bin/w2b_ring_test bin/test_v2_chat_template bin/test_w61_serving_hooks bin/test_w70_sievetok_serving
 ```
 
-Verify RDMA ring collectives and Wave 61 serving unit suites locally (no cluster required):
+Verify RDMA ring collectives, SieveTok NEON BPE, switched-fabric `TOPO_MESH_4` discovery, and serving unit suites locally (no cluster required):
 
 ```bash
 DSV41_V2_RING_LOOPBACK=1 ./bin/w2b_ring_test
 ./bin/test_v2_chat_template
 ./bin/test_w61_serving_hooks
+./bin/test_w70_sievetok_serving /path/to/DeepSeek-V4.1-Flash-1214/tokenizer.json
 ```
 
 ---
@@ -91,9 +92,15 @@ DSV41_V2_RING_LOOPBACK=1 ./bin/w2b_ring_test
 
 ---
 
+## Optional Speculative Drafter Overlay (`fp8_u9_spark_think.safetensors`)
+
+ALDRISE DSV41 V2 runs 100% standalone on unmodified stock `DeepSeek-V4.1-Flash-1214` weights (zero extra downloads required). For higher speculative acceptance on multi-turn thinking, code, and structured outputs while keeping the target model 100% lossless (`0.000000 Δ` NLL, zero `.pack` rebuild), you can optionally download our hot-swappable MTP overlay from [`ALDRISE/DeepSeek-V4.1-Flash-1214-ALDRISE-SM121`](https://huggingface.co/ALDRISE/DeepSeek-V4.1-Flash-1214-ALDRISE-SM121). See [scripts/download_dsv41_overlay.md](scripts/download_dsv41_overlay.md) and [SHA256SUMS.overlays](SHA256SUMS.overlays).
+
+---
+
 ## Launch (`TP = 4`)
 
-Use the cluster helper with `configs/golden_w60_flags.json`:
+### Standard / Benchmark Preset (`configs/golden_w70_flags.json`)
 
 ```bash
 ./scripts/aldrise_cluster.sh start \
@@ -101,7 +108,37 @@ Use the cluster helper with `configs/golden_w60_flags.json`:
   --head-ip 10.77.0.1 \
   --model-dir /path/to/DeepSeek-V4.1-Flash-1214 \
   --engram-dir /path/to/local/engram \
-  --preset-json configs/golden_w60_flags.json \
+  --preset-json configs/golden_w70_flags.json \
+  --port 21888
+```
+
+### Interactive Coding Agent Preset (`configs/interactive_agent_flags.json`)
+
+Enables `DSV41_PREFIX_SLOTS=2` (`DSV41_PREFIX_POOL_MIB=2560`, isolating background title-gen calls without evicting your active chat KV cache while auto-clamping safely to `1` slot at `1M` context), `DSV41_STABLE_THINKING_PREFIX=1` (`99.998%` Thinking OFF → ON 60K KV reuse), and opt-in think caps (`DSV41_MAX_THINK_TOKS=16384`, `DSV41_THINK_BUDGET_CAP=1`, `DSV41_THINK_LOOP_BREAK=1`):
+
+```bash
+./scripts/aldrise_cluster.sh start \
+  --nodes localhost,10.77.1.2,10.77.2.2,10.77.3.2 \
+  --head-ip 10.77.0.1 \
+  --model-dir /path/to/DeepSeek-V4.1-Flash-1214 \
+  --engram-dir /path/to/local/engram \
+  --mtp-overlay ~/.cache/aldrise/dsv41/overlays/fp8_u9_spark_think.safetensors \
+  --preset-json configs/interactive_agent_flags.json \
+  --port 21888
+```
+
+### Switched RoCE v2 Clusters (`TOPO_MESH_4` & `DSV41_ROCE_CIDR`)
+
+On switched 1-, 2-, or 4-port ConnectX-7 RoCE v2 fabrics using custom subnets, pass `DSV41_ROCE_CIDR` (comma-separated CIDRs; `aldrise_cluster.sh` automatically forwards all `DSV41_*` environment overrides to every rank):
+
+```bash
+DSV41_ROCE_CIDR=172.20.0.0/16 \
+./scripts/aldrise_cluster.sh start \
+  --nodes spark0,spark1,spark2,spark3 \
+  --head-ip 172.20.1.1 \
+  --model-dir /path/to/DeepSeek-V4.1-Flash-1214 \
+  --engram-dir /path/to/local/engram \
+  --preset-json configs/golden_w70_flags.json \
   --port 21888
 ```
 

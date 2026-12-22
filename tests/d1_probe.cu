@@ -1048,7 +1048,7 @@ int main(int argc, char** argv) {
     int nl = argc > 2 ? std::atoi(argv[2]) : 3;
     int rank = argc > 3 ? std::atoi(argv[3]) : 0;
     std::string model_dir = argc > 4 ? argv[4]
-        : "/home/btgs_spark/models/aldrise_dsv41_1214/deepseek-ai--DeepSeek-V4.1-Flash-1214";
+        : "/path/to/DeepSeek-V4.1-Flash-1214";
     printf("mode=%s nl=%d rank=%d model=%s\n", mode.c_str(), nl, rank, model_dir.c_str());
     cudaFree(0);
     ResidentModelWeights w;

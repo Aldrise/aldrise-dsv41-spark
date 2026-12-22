@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     int nl = argc > 1 ? std::atoi(argv[1]) : 6;
     int rank = argc > 2 ? std::atoi(argv[2]) : 0;
-    std::string model_dir = argc > 3 ? argv[3] : "/mnt/dsv41_s0_1214";
+    std::string model_dir = argc > 3 ? argv[3] : "/path/to/DeepSeek-V4.1-Flash-1214";
     const int M = 16384, loc = M / 4, rows_pad = M;
     const int layer0 = argc > 4 ? std::atoi(argv[4]) : 2;
     const int nlayers = argc > 5 ? std::atoi(argv[5]) : 4;

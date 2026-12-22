@@ -75,7 +75,7 @@ static void teardown(Ctx& c) {
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "sim";
     const char* model_dir = argc > 2 ? argv[2]
-        : "/home/btgs_spark/models/aldrise_dsv41_1214/deepseek-ai--DeepSeek-V4.1-Flash-1214";
+        : "/path/to/DeepSeek-V4.1-Flash-1214";
     const int iters = argc > 3 ? std::atoi(argv[3]) : 20;
     if (!strcmp(mode, "parts")) {
         Ctx c;

@@ -17,7 +17,7 @@ int main(){
   std::vector<int32_t> ht(256); for(int i=0;i<256;i++) ht[i]=100+i;
   cudaMemcpy(tok,ht.data(),1024,cudaMemcpyHostToDevice);
   DSpark16Pool pool;
-  auto e=pool.init("/home/btgs_spark/aldrise_specialists_v2",emb,2,0);
+  auto e=pool.init("/path/to/overlays",emb,2,0);
   printf("init %s specs=%d mask=0x%x markov=%d\n",cudaGetErrorString(e),pool.num_specialists(),pool.loaded_domain_mask(),(int)pool.markov_domain(2));
   if(e!=cudaSuccess) return 1;
   cudaMemset(emb,0,0);

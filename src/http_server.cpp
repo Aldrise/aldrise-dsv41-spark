@@ -351,6 +351,9 @@ static size_t valid_utf8_prefix(const std::string& s) {
 static int apply_think_budget_cap(int req_cap, bool starts_in_think, int max_tokens) {
     const auto& cfg = dsv41_think_guard_env_cfg();
     int cap = req_cap;
+    if (starts_in_think && cfg.max_think_toks > 0) {
+        if (cap <= 0 || cfg.max_think_toks < cap) cap = cfg.max_think_toks;
+    }
     if (cfg.budget_cap && starts_in_think && max_tokens >= 2048) {
         const int bcap = (max_tokens >= 4096) ? (max_tokens / 2) : (max_tokens * 3 / 4);
         if (cap <= 0 || bcap < cap) cap = bcap;
