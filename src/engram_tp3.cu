@@ -1408,7 +1408,7 @@ struct EngramTp3Runtime::Impl {
                 int32_t c = -1;
                 if (p >= 0) {
                     if (p < start_pos) {
-                        if (p < hist_cap) c = h[size_t(p)];
+                        if (p < slot_hist_cap(b)) c = h[size_t(p)];
                     } else {
                         int a = lr;
                         int guard = 0;
