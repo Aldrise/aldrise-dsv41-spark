@@ -64,7 +64,13 @@ HEADERS := \
 	include/v2_l2_lmhead.cuh \
 	include/v2_decode_moe_tc.cuh \
 	include/v2_slot_sam.h \
-	include/v2_tree_spec.h
+	include/v2_tree_spec.h \
+	include/v2_dp_tree_spec.h \
+	include/v2_direct_tx.cuh \
+	include/v2_w72_decode_opt.cuh \
+	include/v2_w72_kv_nvfp4.cuh \
+	include/v2_w72_mega_mhc_fp8.cuh \
+	include/v2_w73_mxfp8_gemm.cuh
 
 all: $(BIN_DIR)/aldrise_dsv41_v2 $(BIN_DIR)/pack_engram
 
@@ -73,7 +79,7 @@ $(BUILD_DIR) $(BIN_DIR):
 
 $(BUILD_DIR)/http_server.o: CXXFLAGS += -march=native
 $(BUILD_DIR)/http_server.o: include/neon_bpe_dsv41.hpp include/v2_chat_template.h
-$(BUILD_DIR)/kernels_fp8_sm12x.o: src/tp4_fast_dense.cuh
+$(BUILD_DIR)/kernels_fp8_sm12x.o: src/tp4_fast_dense.cuh include/v2_w73_mxfp8_gemm.cuh
 $(BUILD_DIR)/kernels_mxfp4_moe.o: src/tp4_fast_moe.cuh
 # Compile the host view where NsaMhcState::Impl is complete. The original
 # attention source stays unchanged and is compiled exactly once.

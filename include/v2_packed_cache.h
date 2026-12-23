@@ -881,8 +881,16 @@ public:
 
     void close() {
         free_direct_pool();
-        if (fd_direct_ >= 0) { ::close(fd_direct_); fd_direct_ = -1; }
-        if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+        if (fd_direct_ >= 0) {
+            (void)::posix_fadvise(fd_direct_, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd_direct_);
+            fd_direct_ = -1;
+        }
+        if (fd_ >= 0) {
+            (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd_);
+            fd_ = -1;
+        }
         regions_.clear();
         chunks_.clear();
         name_to_index_.clear();

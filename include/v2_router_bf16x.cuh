@@ -729,6 +729,148 @@ void router_mma_bf16x_a5(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+// Wave 73-r38 (Cut 3): Higher-occupancy 96-CTA (4 experts/CTA = 2 CTAs/SM -> 8 warps/SM)
+// 0-ULP BF16X-A5 Router MMA for M = 5..16 (half SMEM 20 KB vs 39 KB, 122 regs vs 156, 0 spills).
+template<int RT>
+__global__ __launch_bounds__(WARPS_MMA * 32, 2)
+void router_mma_bf16x_epc4_w73(const __nv_bfloat16* __restrict__ x,
+                               const uint8_t* __restrict__ data,
+                               const RowMeta* __restrict__ meta,
+                               float* __restrict__ logits, int M, int E) {
+    constexpr int KS = HIDDEN_DIM / 2, CHUNK = KS / WARPS_MMA;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t_l = lane & 3, e0 = blockIdx.x * 4, kbeg = warp * CHUNK;
+    const int l_sub = lane & 7, l_exp = lane >> 3;
+
+    __shared__ uint8_t  s_tov[4][TILES_PER_ROW];
+    __shared__ uint16_t s_ov[WARPS_MMA][4][32];
+    __shared__ __align__(16) uint32_t sw[2][WARPS_MMA][4][132];
+
+    const RowMeta* mp = &meta[e0 + l_exp];
+    const uint8_t* row = data + mp->row_off;
+    const int tbase = warp * TILES_PER_WARP;
+
+    uint32_t lo_c[8], lo_n[8], p0_c, p1_c, ps_c, p0_n, p1_n, ps_n;
+    auto issue = [&](int tile, uint32_t (&la)[8], uint32_t& q0, uint32_t& q1, uint32_t& qs) {
+        const int gt = tbase + tile, mb = gt >> 2, sub = gt & 3;
+        const uint8_t* m0 = row + mb * MB_BYTES;
+        ld_v8(reinterpret_cast<const uint32_t*>(m0 + sub * 256 + l_sub * 32), la);
+        q0 = ld_u32_ef(reinterpret_cast<const uint32_t*>(m0 + 1024 + sub * 32 + l_sub * 4));
+        q1 = ld_u32_ef(reinterpret_cast<const uint32_t*>(m0 + 1152 + sub * 32 + l_sub * 4));
+        qs = ld_u32_ef(reinterpret_cast<const uint32_t*>(m0 + 1280 + sub * 32 + l_sub * 4));
+    };
+    issue(0, lo_c, p0_c, p1_c, ps_c);
+
+    if (l_sub < TILES_PER_WARP)
+        s_tov[l_exp][tbase + l_sub] = ld_u8_ca(row + FIXED_ROW_BYTES + tbase + l_sub);
+    const uint16_t beg = mp->w_ov[warp];
+    const int len = ((warp < 3) ? mp->w_ov[warp + 1] : mp->ov_tot) - beg;
+    const uint16_t* ovg = reinterpret_cast<const uint16_t*>(row + OV_OFFSET) + beg;
+    uint16_t ovr[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = j * 8 + l_sub;
+        ovr[j] = (idx < len) ? ld_u16_ca(ovg + idx) : 0;
+    }
+
+    const uint32_t* ab = reinterpret_cast<const uint32_t*>(x);
+    const uint32_t* ar[RT], *ah[RT];
+    #pragma unroll
+    for (int rt = 0; rt < RT; ++rt) {
+        const int rr = rt * 16 + g;
+        ar[rt] = ab + min(rr, M - 1) * KS;
+        ah[rt] = ab + min(rr + 8, M - 1) * KS;
+    }
+    float d[RT][4];
+    #pragma unroll
+    for (int rt = 0; rt < RT; ++rt) d[rt][0] = d[rt][1] = d[rt][2] = d[rt][3] = 0.f;
+
+    int oi = 0;
+    const int g_e = g & 3;
+    for (int tile = 0; tile < TILES_PER_WARP; ++tile) {
+        if (tile + 1 < TILES_PER_WARP) issue(tile + 1, lo_n, p0_n, p1_n, ps_n);
+        const int buf = tile & 1;
+        const int gt = tbase + tile;
+        uint4* dst = reinterpret_cast<uint4*>(&sw[buf][warp][l_exp][l_sub * 16]);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t hi0 = decode_hi4(ps_c >> (q * 8), p0_c >> (q * 8), p1_c >> (q * 8));
+            const uint32_t hi1 = decode_hi4(ps_c >> (q * 8 + 4), p0_c >> (q * 8 + 4), p1_c >> (q * 8 + 4));
+            uint32_t w01, w23, w45, w67;
+            lohi4_to_bf16x4(lo_c[q * 2 + 0], hi0, w01, w23);
+            lohi4_to_bf16x4(lo_c[q * 2 + 1], hi1, w45, w67);
+            dst[q] = make_uint4(w01, w23, w45, w67);
+        }
+        if (tile == 0) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = j * 8 + l_sub;
+                if (idx < len) s_ov[warp][l_exp][idx] = ovr[j];
+            }
+        }
+        __syncwarp();
+
+        int c0 = s_tov[l_exp][gt];
+        if (c0 == 255) { c0 = (oi < 32) ? s_ov[warp][l_exp][oi] : ld_u16_ca(ovg + oi); oi++; }
+        uint8_t* db = reinterpret_cast<uint8_t*>(&sw[buf][warp][l_exp][0]);
+        for (int k = l_sub; k < c0; k += 8) {
+            const uint16_t pk = (oi + k < 32) ? s_ov[warp][l_exp][oi + k] : __ldg(ovg + oi + k);
+            db[(pk >> 8) * 2 + 1] = uint8_t(pk & 0xFFu);
+        }
+        oi += c0;
+        __syncwarp();
+
+        const int kb = kbeg + tile * 128;
+        #pragma unroll
+        for (int st = 0; st < 16; ++st) {
+            const int h = kb + st * 8 + t_l;
+            const uint32_t wl = (g < 4) ? sw[buf][warp][g_e][st * 8 + t_l] : 0u;
+            const uint32_t wh = (g < 4) ? sw[buf][warp][g_e][st * 8 + t_l + 4] : 0u;
+            #pragma unroll
+            for (int rt = 0; rt < RT; ++rt) {
+                const uint32_t a0 = __ldg(ar[rt] + h), a1 = __ldg(ah[rt] + h);
+                const uint32_t a2 = __ldg(ar[rt] + h + 4), a3 = __ldg(ah[rt] + h + 4);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+f"(d[rt][0]), "+f"(d[rt][1]), "+f"(d[rt][2]), "+f"(d[rt][3])
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(wl), "r"(wh));
+            }
+        }
+        if (tile + 1 < TILES_PER_WARP) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) lo_c[i] = lo_n[i];
+            p0_c = p0_n; p1_c = p1_n; ps_c = ps_n;
+        }
+    }
+
+    __shared__ float part[WARPS_MMA][32][RT * 4];
+    #pragma unroll
+    for (int rt = 0; rt < RT; ++rt) {
+        part[warp][lane][rt * 4 + 0] = d[rt][0];
+        part[warp][lane][rt * 4 + 1] = d[rt][1];
+        part[warp][lane][rt * 4 + 2] = d[rt][2];
+        part[warp][lane][rt * 4 + 3] = d[rt][3];
+    }
+    __syncthreads();
+    if (warp == 0 && t_l < 2) {
+        const int col0 = 2 * t_l;
+        #pragma unroll
+        for (int rt = 0; rt < RT; ++rt) {
+            float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+            #pragma unroll
+            for (int wp = 0; wp < WARPS_MMA; ++wp) {
+                s0 = __fadd_rn(s0, part[wp][lane][rt * 4 + 0]);
+                s1 = __fadd_rn(s1, part[wp][lane][rt * 4 + 1]);
+                s2 = __fadd_rn(s2, part[wp][lane][rt * 4 + 2]);
+                s3 = __fadd_rn(s3, part[wp][lane][rt * 4 + 3]);
+            }
+            const int rr0 = rt * 16 + g, rr1 = rr0 + 8;
+            if (rr0 < M) { logits[size_t(rr0) * E + e0 + col0] = s0; logits[size_t(rr0) * E + e0 + col0 + 1] = s1; }
+            if (rr1 < M) { logits[size_t(rr1) * E + e0 + col0] = s2; logits[size_t(rr1) * E + e0 + col0 + 1] = s3; }
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 0-ULP Bit-Exact RT-Parallel Double-Buffered MMA Kernel for M = 49..64 (RT = 4)
 // 16 warps/CTA (4 row-tiles x 4 K-warps), cooperative decode ONCE, 1 sync/tile!
@@ -983,7 +1125,14 @@ inline cudaError_t route_logits(const __nv_bfloat16* d_x, const RouterMat& mat,
     } else if (M == 4) {
         detail::router_gemv_bf16x_a5<4, 1><<<E, 32, 0, s>>>(d_x, mat.data, mat.meta, d_logits, E);
     } else if (M <= 16) {
-        detail::router_mma_bf16x_a5<1, true><<<E / 8, 128, 0, s>>>(d_x, mat.data, mat.meta, d_logits, M, E);
+        static const bool use_epc4 = [] {
+            const char* v = std::getenv("DSV41_W73_ROUTER_EPC4");
+            return v && v[0] == '1' && !v[1];
+        }();
+        if (use_epc4 && (E % 4) == 0)
+            detail::router_mma_bf16x_epc4_w73<1><<<E / 4, 128, 0, s>>>(d_x, mat.data, mat.meta, d_logits, M, E);
+        else
+            detail::router_mma_bf16x_a5<1, true><<<E / 8, 128, 0, s>>>(d_x, mat.data, mat.meta, d_logits, M, E);
     } else if (M <= 32) {
         detail::router_mma_bf16x_a5<2, true><<<E / 8, 128, 0, s>>>(d_x, mat.data, mat.meta, d_logits, M, E);
     } else if (M <= 48) {

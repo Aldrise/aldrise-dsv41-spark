@@ -32,6 +32,7 @@
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -494,6 +495,30 @@ static inline void cpu_relax() {
     #endif
 }
 
+static inline void w72_apply_uclamp_min() {
+#if defined(__linux__) && defined(SYS_sched_setattr)
+    static const uint32_t u = []() -> uint32_t {
+        const char* e = std::getenv("DSV41_W72_UCLAMP_MIN");
+        if (!e || !*e) return 1024u;
+        int v = std::atoi(e);
+        return (v <= 0) ? 0u : (v > 1024 ? 1024u : uint32_t(v));
+    }();
+    if (!u) return;
+    struct {
+        uint32_t size, sched_policy;
+        uint64_t sched_flags;
+        int32_t sched_nice;
+        uint32_t sched_priority;
+        uint64_t sched_runtime, sched_deadline, sched_period;
+        uint32_t sched_util_min, sched_util_max;
+    } attr{};
+    attr.size = sizeof(attr);
+    attr.sched_flags = 0x08ull | 0x10ull | 0x20ull;
+    attr.sched_util_min = u;
+    (void)::syscall(SYS_sched_setattr, static_cast<pid_t>(0), &attr, 0u);
+#endif
+}
+
 static inline void pin_current_thread_cpu(int target_cpu) {
     if (target_cpu < 0) return;
     const int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
@@ -503,6 +528,7 @@ static inline void pin_current_thread_cpu(int target_cpu) {
         CPU_SET(target_cpu, &set);
         (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     }
+    w72_apply_uclamp_min();
 }
 
 static inline int parse_env_int(const char* name, int def) {
@@ -2290,6 +2316,7 @@ static void prefer_fast_worker_cpus(int legacy_cpu) {
     }
     if (peak > low && CPU_COUNT(&fast) >= 2)
         (void)pthread_setaffinity_np(pthread_self(), sizeof(fast), &fast);
+    w72_apply_uclamp_min();
 }
 
 // ctrl_mu serializes complete frames. Preserve the two-part byte stream

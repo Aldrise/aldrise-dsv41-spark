@@ -84,6 +84,33 @@ __global__ void k_count_experts_compact(const uint8_t* __restrict__ full_pack,
     }
 }
 
+// Wave 72: zero-copy rank-major RX route compaction + expert counting for 5328 B rows.
+__global__ void k_count_experts_compact_rx(const uint8_t* __restrict__ rx_tx,
+                                           uint32_t rx_bank, const uint32_t* __restrict__ rx_seq,
+                                           uint32_t rx_stride, int rx_rank,
+                                           uint8_t* __restrict__ routes_out,
+                                           int32_t* __restrict__ counts, int M) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= M * 6) return;
+    uint32_t s;
+    asm volatile("ld.acquire.sys.global.u32 %0,[%1];" : "=r"(s) : "l"(rx_seq) : "memory");
+    const uint8_t* rx = rx_tx + (size_t)rx_bank * (size_t)(1u + (s & 1u));
+    const int row = p / 6, ord = p % 6;
+    const int r = row & 3;
+    const uint8_t* rbase = (r == rx_rank) ? rx_tx : (rx + (size_t)r * (size_t)rx_stride);
+    const uint8_t* rrow = rbase + (size_t)(row >> 2) * 5328u;
+    const Route48* rr = reinterpret_cast<const Route48*>(rrow + 5280);
+    const int e = rr->ids[ord];
+    if (e >= 0 && e < v2_moe::E) atomicAdd(counts + e, 1);
+    if (ord == 0) {
+        const uint4* src = reinterpret_cast<const uint4*>(rr);
+        uint4* dst = reinterpret_cast<uint4*>(routes_out + (size_t)row * 48);
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+}
+
 __global__ void k_scatter_pairs_compact(const uint8_t* __restrict__ routes,
                                         const int32_t* __restrict__ cursor,
                                         int32_t* __restrict__ tokens,

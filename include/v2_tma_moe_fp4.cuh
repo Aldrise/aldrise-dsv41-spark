@@ -26,8 +26,10 @@ constexpr int PackRow = 2768, PackScales = 2560, PackRoutes = 2720;
 struct Route48 { int32_t ids[6]; float w[6]; };
 static_assert(sizeof(Route48) == 48);
 inline bool pf_moe_fp4_enabled() {
+    const char* nat = std::getenv("DSV41_W72_PF_MOE_NATIVE");
+    if (nat && nat[0] == '1' && !nat[1]) return false;
     const char* a = std::getenv("DSV41_PF_MOE_FP4");
-    if (a && a[0] == '1' && !a[1]) return true;
+    if (a && a[0]) return a[0] == '1' && !a[1];
     const char* b = std::getenv("DSV41_FP4_MODE");
     return b && b[0] == '1' && !b[1];
 }
@@ -760,7 +762,7 @@ inline cudaError_t prepare_w2_fp4_attrs();
 inline cudaError_t prepare_w2_fp4(W2Fp4Maps& d, const byte* y, const byte* w, int m,
                                   cudaStream_t = 0) {
     d.rows = 0;
-    if (!y || !w || m <= 0 || m > 16384 || m % v2_moe::TP) return cudaErrorInvalidValue;
+    if (!y || !w || m <= 0 || m > 32768 || m % v2_moe::TP) return cudaErrorInvalidValue;
     using namespace detail;
     cudaError_t err = map_u8_2d(d.y, y, I / 2, m * K, 32, 32, CU_TENSOR_MAP_SWIZZLE_32B);
     if (err != cudaSuccess) return err;

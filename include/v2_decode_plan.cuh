@@ -142,7 +142,7 @@ __global__ void k_v2_build_decode_plan(v2_decode_moe::Plan* __restrict__ plan,
 }
 #endif
 
-// Wave 67-A (Day-3 rtx88 backport): Fused register-only TopK + ballot-scan decode plan builder
+// Wave 67-A (Blackwell SM12x backport): Fused register-only TopK + ballot-scan decode plan builder
 // (0 route diffs, 0 plan diffs, 12.00 -> 7.90 us = 1.52x on GB10, REG:64 STACK:0 LOCAL:0).
 inline bool w66_fuse_topk_plan_enabled() {
     static const bool on = []() {

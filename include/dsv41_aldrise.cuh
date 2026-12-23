@@ -26,6 +26,7 @@
 #include <memory>
 #include "v2_rank_map.cuh"
 #include "v2_batch_scheduler.h"
+#include "v2_direct_tx.cuh"
 
 namespace dsv41_v2 { class Ring; }
 
@@ -783,11 +784,29 @@ public:
     // C[M, N] = X_bf16[M, K] @ W_fp8[N, K]^T (verification and M <= 32 use native sm_121a MMA, larger prefill uses cuBLASLt)
     cudaError_t gemm_bf16_out(const __nv_bfloat16* x, const Fp8Block32Mat& w, __nv_bfloat16* y,
                               int M, cudaStream_t s);
+    // Strided-output BF16 GEMM: writes C[M, N] with row pitch ld_y >= N (0-BIT identical for N-sliced GEMMs)
+    cudaError_t gemm_bf16_out_strided(const __nv_bfloat16* x, const Fp8Block32Mat& w, __nv_bfloat16* y,
+                                      int M, int ld_y, cudaStream_t s);
+    bool can_fp8h_direct_tx(const Fp8Block32Mat& w, int M) const;
+    cudaError_t gemm_bf16_out_direct_tx(const __nv_bfloat16* x, const Fp8Block32Mat& w,
+                                        int M, const DecodeDirectTx& dtx, cudaStream_t s);
+    uint32_t direct_tx_wo_b_ctas(const Fp8Block32Mat& w, int M) const;
+    cudaError_t gemm_prequant_bf16_out_direct_tx(const uint8_t* x_fp8, const uint8_t* x_ue8m0,
+                                                 const Fp8Block32Mat& w, int M,
+                                                 const DecodeDirectTx& dtx, cudaStream_t s);
+    uint32_t band_tx_wo_b_ctas_per_band(const Fp8Block32Mat& w, int M) const;
+    cudaError_t gemm_prequant_bf16_out_band_tx(const uint8_t* x_fp8, const uint8_t* x_ue8m0,
+                                               const Fp8Block32Mat& w, int M,
+                                               const DecodeBandTx& btx, cudaStream_t s);
+    cudaError_t gemm_bf16_out_band_tx(const __nv_bfloat16* x, const Fp8Block32Mat& w,
+                                      int M, const DecodeBandTx& btx, cudaStream_t s);
     cudaError_t gemm_f32_out(const __nv_bfloat16* x, const Fp8Block32Mat& w, float* y,
                              int M, cudaStream_t s);
     // Reuse already-quantized internal activation buffer from the immediately preceding gemm_* call with identical (x, M, K)
     cudaError_t gemm_bf16_out_reuse(const Fp8Block32Mat& w, __nv_bfloat16* y,
                                     int M, cudaStream_t s);
+    cudaError_t gemm_bf16_out_reuse_lt(const Fp8Block32Mat& w, __nv_bfloat16* y,
+                                       int M, cudaStream_t s);
     cudaError_t gemm_bf16_out_reuse_if_needed(const Fp8Block32Mat& w, __nv_bfloat16* y,
                                               int M, const DeviceStepState* skip_step,
                                               int skip_max_start_pos, cudaStream_t s);
@@ -795,6 +814,7 @@ public:
                                    int M, cudaStream_t s);
     uint8_t* act_fp8_buf() const;
     uint8_t* act_scale_buf() const;
+    uint8_t* act_lt_scale_buf() const;
     // Run FP8 GEMM using caller-provided pre-quantized (x_fp8, x_ue8m0)
     cudaError_t gemm_prequant_bf16_out(const uint8_t* x_fp8, const uint8_t* x_ue8m0,
                                      const Fp8Block32Mat& w, __nv_bfloat16* y, int M, cudaStream_t s);
@@ -811,10 +831,22 @@ public:
                                  int M, int g_local, cudaStream_t s);
     cudaError_t grouped_woa_prequant_bf16(const Fp8Block32Mat& wo_a, __nv_bfloat16* y,
                                           int M, int g_local, cudaStream_t s);
+    // Wave 73-r19 (Cut A): Fused decode grouped wo_a -> MXFP8 (fp8 + UE8M0) for wo_b
+    // (0-ULP exact via L2-resident split-K reduction + BF16-rounded block-32 quant).
+    cudaError_t grouped_woa_prequant_fp8(const Fp8Block32Mat& wo_a, uint8_t* out_fp8,
+                                         uint8_t* out_scale, int M, int g_local, cudaStream_t s);
     // D2 prefill: consume SP-64 Lt-layout scales directly (zero scale pack kernels).
     // act_lt holds g_local consecutive Lt-layout scale matrices for [M, K] (K=4096).
     cudaError_t grouped_woa_prequant_lt_bf16(const Fp8Block32Mat& wo_a, const uint8_t* act_lt,
                                              __nv_bfloat16* y, int M, int g_local, cudaStream_t s);
+    // Wave 72-r11: native Blackwell D_OUT_SCALE_MODE VEC32_UE8M0 FP8 output for wo_a -> wo_b,
+    // skipping 67 MB BF16 d_og_ round-trip + launch_quant + launch_pack.
+    cudaError_t grouped_woa_prequant_lt_fp8(const Fp8Block32Mat& wo_a, const uint8_t* act_lt,
+                                            uint8_t* out_fp8, uint8_t* sd_scratch,
+                                            int M, int g_local, cudaStream_t s);
+    cudaError_t gemm_prequant_lt_bf16_out(const uint8_t* x_fp8, const uint8_t* x_lt_scale,
+                                          const Fp8Block32Mat& w, __nv_bfloat16* y,
+                                          int M, cudaStream_t s);
     // Sharded FP8 LM head -> local Top-1 (logit, global_token_id) per row (ZERO 43,104-float global write if desired!)
     cudaError_t head_top1(const __nv_bfloat16* x, const Fp8Block32Mat& head_tp,
                           float* logits_scratch, Top1Pair* out_local_top1,
@@ -856,13 +888,15 @@ public:
     // always use the checkpoint's router width.
     cudaError_t forward_mtp(const __nv_bfloat16* x, const LayerMoeWeights& moe,
                             Fp8GemmWorkspace& fp8, float* out, int rows, cudaStream_t s,
-                            bool shared_route);
-    // Wave 20-B: run the replicated MTP shared expert on a side stream behind
-    // router + routed MoE. Bit-identical FP32 output to forward_mtp.
+                            bool shared_route, int slot_pool_rows = 0);
+    // Wave 20-B / Wave 73-r36 / Wave 73-r43: run the replicated MTP shared expert on a side stream
+    // behind router + routed MoE. Optional out_bf16 writes BF16 directly (skips f32->bf16).
+    // Optional slot_pool_rows enables opt-in per-slot pooled MTP routing (DSV41_W73_MTP_SLOT_POOL).
     cudaError_t forward_mtp_overlap(const __nv_bfloat16* x, const LayerMoeWeights& moe,
                                     Fp8GemmWorkspace& fp8, float* out, int rows, cudaStream_t s,
                                     cudaStream_t shared_stream, cudaEvent_t ev_fork,
-                                    cudaEvent_t ev_done);
+                                    cudaEvent_t ev_done, __nv_bfloat16* out_bf16 = nullptr,
+                                    int slot_pool_rows = 0);
     // TP adds the local routed and shared contributions in FP32. With a
     // separate BF16 destination (verify TX or SP panel), out_partial_f32
     // holds shared scratch only. SP supplies quantized rows and routes.
@@ -885,7 +919,7 @@ public:
                             cudaEvent_t routed_start = nullptr, cudaEvent_t w2_start = nullptr, int w2_band = 0,
                             const cudaEvent_t* w2_quarter_done = nullptr, bool pool_mtp = false,
                             cudaStream_t shared_stream = nullptr, cudaEvent_t ev_shared_fork = nullptr,
-                            cudaEvent_t ev_shared_done = nullptr);
+                            cudaEvent_t ev_shared_done = nullptr, int slot_pool_rows = 0);
     // V2 TP4 token-owner prefill shared-expert helper (local I-slice FP32
     // [rows, 5120] from full gathered FP8 activations).
     cudaError_t v2_shared_fp32(const uint8_t* input_fp8, const uint8_t* input_ue8m0,
@@ -899,7 +933,18 @@ public:
     // local rows -> BF16 [rows, 5120].  Uses shared_w13_full / shared_w2_full.
     cudaError_t v2_shared_full_bf16(const uint8_t* input_fp8, const uint8_t* input_ue8m0,
                                     const LayerMoeWeights& moe, Fp8GemmWorkspace& fp8_ws,
-                                    __nv_bfloat16* shared_out, int rows, cudaStream_t s);
+                                    __nv_bfloat16* shared_out, int rows, cudaStream_t s,
+                                    size_t input_row_stride = 0);
+    // Wave 73 (r23): Split 2-stage full shared expert (zero extra FLOPs/reads, 0-ULP).
+    // Stage 1: shared_w13_full + SwiGLU (+ optional direct LT scale) -> fp8_ws act scratch.
+    // Stage 2: shared_w2_full -> shared_out (runs during P_RS idle RoCE wait window).
+    cudaError_t v2_shared_full_stage1(const uint8_t* input_fp8, const uint8_t* input_ue8m0,
+                                      const LayerMoeWeights& moe, Fp8GemmWorkspace& fp8_ws,
+                                      int rows, cudaStream_t s, bool* out_lt_ready,
+                                      size_t input_row_stride = 0);
+    cudaError_t v2_shared_full_stage2(const LayerMoeWeights& moe, Fp8GemmWorkspace& fp8_ws,
+                                      __nv_bfloat16* shared_out, int rows, bool lt_ready,
+                                      cudaStream_t s);
     size_t allocated_bytes() const { return bytes_; }
     size_t saved_bytes() const { return saved_; }
 private:
@@ -973,7 +1018,8 @@ public:
                                            int M, cudaStream_t s, const __nv_bfloat16* addend = nullptr,
                                            uint8_t* out_fp8 = nullptr, uint8_t* out_scale = nullptr,
                                            uint8_t* out_mx4 = nullptr, uint8_t* out_mxs = nullptr,
-                                           int mx_pack_stride = 0);
+                                           int mx_pack_stride = 0,
+                                           uint8_t* out_lt_scale = nullptr, bool skip_write_x = false);
     // P4 fused 1-pass mHC: post expand + next collapse + next-subLayer
     // coeffs projection + Sinkhorn in a single read of the residual stream.
     // All arithmetic matches the separate mhc_post_and_next_collapse +
@@ -1035,7 +1081,8 @@ public:
                                        const DeviceStepState* d_step, int M_graph,
                                        __nv_bfloat16* out_partial_bf16, cudaStream_t s,
                                        const uint8_t* qkv_fp8 = nullptr,
-                                       const uint8_t* qkv_scale = nullptr);
+                                       const uint8_t* qkv_scale = nullptr,
+                                       const DecodeDirectTx* wo_b_dtx = nullptr);
 
     // Wave 35 (BUG 5): hoisted batched dense attention for B>=2 continuous
     // batching. All per-row dense projections (wqkv_a, q/kv norm+RoPE+quant,
@@ -1048,7 +1095,9 @@ public:
     cudaError_t attention_decode_qkv_batch(int layer_id, const __nv_bfloat16* x_packed,
                                            const LayerAttnWeights& attn, Fp8GemmWorkspace& fp8_ws,
                                            const DeviceStepState* packed_step, int total_rows,
-                                           cudaStream_t s);
+                                           cudaStream_t s,
+                                           const uint8_t* qkv_fp8 = nullptr,
+                                           const uint8_t* qkv_scale = nullptr);
     cudaError_t attention_decode_core_slot(int layer_id, const LayerAttnWeights& attn,
                                            Fp8GemmWorkspace& fp8_ws,
                                            const DeviceStepState* d_step_slot, int row_offset,
@@ -1073,7 +1122,9 @@ public:
     cudaError_t attention_decode_out_batch(int layer_id, const LayerAttnWeights& attn,
                                            Fp8GemmWorkspace& fp8_ws,
                                            const DeviceStepState* packed_step, int total_rows,
-                                           __nv_bfloat16* out_partial_bf16, cudaStream_t s);
+                                           __nv_bfloat16* out_partial_bf16, cudaStream_t s,
+                                           const DecodeDirectTx* wo_b_dtx = nullptr,
+                                           const DecodeBandTx* wo_b_btx = nullptr);
     // Wave 37B: single batched saved-ring scatter for every packed slot
     // (replaces B separate D2D cudaMemcpyAsync calls per layer).
     cudaError_t attention_decode_save_rings_batch(int layer_id,
@@ -1154,14 +1205,15 @@ public:
     cudaError_t v2_index_legacy(int layer_id, const LayerAttnWeights& attn, int chunk_start,
                                 int tp_rank, int M, int local_valid, bool keys_only,
                                 bool index_bound, cudaStream_t s, int row_skip = 0,
-                                int full_end = -1, int local_row_off = 0);
+                                int full_end = -1, int local_row_off = 0, int topk_row_off = -1);
     // Local cyclic-row projections: wqkv_a, norm split, KV RoPE+FP8 grid,
     // optional compressor FP32 locals, optional index Q/weights locals.
     cudaError_t v2_attn_prep(int layer_id, const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
                              int chunk_start, int tp_rank, int local_valid, int local_pad,
                              bool keys_only, const __nv_bfloat16* x_local, cudaStream_t s,
                              __nv_bfloat16* kv_out = nullptr, int local_row_off = 0,
-                             const uint8_t* xq4 = nullptr, const uint8_t* xs4 = nullptr);
+                             const uint8_t* xq4 = nullptr, const uint8_t* xs4 = nullptr,
+                             bool x_fp8_reuse = false);
     // Wave 17: split prep for KV-allgather overlap. prep_kv computes wqkv_a,
     // Q/KV norms, KV RoPE + FP8 grid and KV padding (ready to kick_allgather);
     // prep_rest computes compressor locals and indexer Q/weights (no KV_full
@@ -1170,14 +1222,21 @@ public:
                                 int chunk_start, int tp_rank, int local_valid, int local_pad,
                                 bool keys_only, const __nv_bfloat16* x_local, cudaStream_t s,
                                 __nv_bfloat16* kv_out = nullptr, int local_row_off = 0,
-                                const uint8_t* xq4 = nullptr, const uint8_t* xs4 = nullptr);
+                                const uint8_t* xq4 = nullptr, const uint8_t* xs4 = nullptr,
+                                bool x_fp8_reuse = false);
+    // Wave 73 (r37): Flush deferred qr norm+quant_lt immediately after kick_allgather(kv)
+    // and BEFORE mhc_compute_coeffs forks on mhc_stream (DSV41_W73_FUSE_PREP_KV=4|5).
+    cudaError_t v2_attn_prep_qr_pending(const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
+                                        int local_valid, bool keys_only,
+                                        int idx_skip_local, bool need_qr_bf16,
+                                        cudaStream_t s);
     cudaError_t v2_attn_prep_rest(int layer_id, const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
                                   int chunk_start, int tp_rank, int local_valid, int local_pad,
                                   bool keys_only, const __nv_bfloat16* x_local, cudaStream_t s,
-                                  int local_row_off = 0);
+                                  int local_row_off = 0, int idx_skip_local = 0);
     cudaError_t v2_attn_wq_b(int layer_id, const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
                              int chunk_start, int tp_rank, int local_valid, cudaStream_t s,
-                             int local_row_off = 0);
+                             int local_row_off = 0, bool qr_reuse = false);
     cudaError_t v2_comp_pack(int which, int half, int local_valid, int local_pad, cudaStream_t s);
     cudaError_t v2_comp_unpack(int which, int half, int M, int M_pad, cudaStream_t s);
     // D2 prefill: one 5328-byte packed AllGather row carrying all four
@@ -1196,7 +1255,19 @@ public:
     cudaError_t v2_attn_apply(int layer_id, const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
                               int chunk_start, int tp_rank, int local_valid,
                               __nv_bfloat16* out_local, cudaStream_t s, int local_row_off = 0,
-                              bool q_precomputed = false);
+                              bool q_precomputed = false, int topk_row_off = -1);
+    // Wave 73: Split-wo_b path for 2-half / 4-slice wo_b + mHC-A + route -> streaming FP8-AG overlap.
+    // v2_attn_apply_to_woa runs wq_b (if needed) + sp64 + wo_a ONCE on all local_valid rows (preserving
+    // WOA_FP8_OUT=1 in d_og_ + ws.act_lt_scale_buf()), and v2_attn_apply_wob_slice projects rows
+    // [row_off, row_off + slice_rows) of wo_b_full -> out_local + row_off * HIDDEN_DIM (0-ULP exact).
+    cudaError_t v2_attn_apply_to_woa(int layer_id, const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
+                                     int chunk_start, int tp_rank, int local_valid,
+                                     cudaStream_t s, int local_row_off = 0,
+                                     bool q_precomputed = false, int topk_row_off = -1,
+                                     bool* out_og_fp8 = nullptr);
+    cudaError_t v2_attn_apply_wob_slice(const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
+                                        int row_off, int slice_rows, bool og_fp8,
+                                        __nv_bfloat16* out_local, cudaStream_t s);
     // Wave 42: packed short-prompt prefill helpers. Hoist the dense attention
     // projections across all slots into one GEMM per layer while preserving the
     // per-slot sparse/KV state path and exact row layout (slot s owns local
@@ -1275,6 +1346,9 @@ public:
     // the completed pinned buffers in with zero wait.
     void prefetch_next_chunk_nvme(const int32_t* next_tokens, int next_start, int next_M);
     cudaError_t prefill_record_tokens(const int32_t* host_tokens, int start_pos, int M, cudaStream_t s);
+    // On while one step holds several users' prompts: each user's table rows are
+    // then fetched on its own turn.
+    void set_packed(bool on);
     // Wave 28: export/import compressed token history for multi-slot prefix isolation.
     bool prefix_export(std::vector<int32_t>& out, int length) const;
     cudaError_t prefix_import(const std::vector<int32_t>& src, int length, cudaStream_t s);
@@ -1290,6 +1364,14 @@ public:
                               dsv41_v2::Ring* v2_ring = nullptr);
     cudaError_t wkv_gemm_sp(const LayerEngramWeights& weights, Fp8GemmWorkspace& ws,
                             int local, cudaStream_t s);
+    // Wave 73-r37: 0-BIT exact row-sliced WKV GEMM [row_off, row_off+slice_rows)
+    // to hide L14/L1 WKV compute inside idle P_FP8 RoCE bubbles without racing W2.
+    cudaError_t wkv_gemm_sp_slice(const LayerEngramWeights& weights, Fp8GemmWorkspace& ws,
+                                  int row_off, int slice_rows, cudaStream_t s);
+    // Wave 73-r39: 0-BIT exact N-sliced WKV GEMM (slice_count x 5120 cols at
+    // slice_start x 5120 into ldC=25600) for 1.00x weight reads at any M >= 4096.
+    cudaError_t wkv_gemm_sp_nslice(const LayerEngramWeights& weights, Fp8GemmWorkspace& ws,
+                                   int slice_start, int slice_count, int local, cudaStream_t s);
     // W6 zero-stall split: prepare local SP rows (wait NVMe prefetch + GPU
     // table patch + lookup/dequant into d_embed_local) with zero RDMA and
     // zero d_embed_global touch; reduce_scatter_sp then moves them into
@@ -1455,6 +1537,15 @@ public:
     // coupled Gumbel T>0 via optional per-slot seeds/temperatures.
     // `slot_banks` gives each slot's NsaMhcState active bank (for MTP rings).
     // out_tokens receives [n_slots][rows_per_slot] draft tokens (slot-major).
+    // Wave 73-r27: Optional zero-cost auxiliary outputs from draft_block_batch
+    // (DSV41_W73_BATCH_TREE_FORK=1): root top-3 sibling (all B=1..8) + parallel
+    // 2nd-beam Markov chain under root top-2 using idle m16n8k16 MMA lanes (B<=4).
+    struct BatchTreeAuxOut {
+        int32_t* out_top3 = nullptr;      // [n_slots] root 3rd-best token (-1 if none)
+        float*   out_top3_gap = nullptr;  // [n_slots] logit(top1[0]) - logit(top3[0])
+        int32_t* out_fork_toks = nullptr; // [n_slots * rows_per_slot] 2nd-beam chain: [sl*rows + d], d=0..rows-2
+        float*   out_fork_gaps = nullptr; // [n_slots * rows_per_slot] 2nd-beam logit gaps
+    };
     cudaError_t draft_block_batch(int n_slots,
                                   const int32_t* anchor_tokens,
                                   const int32_t* anchor_positions,
@@ -1471,7 +1562,8 @@ public:
                                   float* out_gaps = nullptr,
                                   int32_t* out_top2 = nullptr,
                                   const uint64_t* slot_seeds = nullptr,
-                                  const float* slot_temps = nullptr);
+                                  const float* slot_temps = nullptr,
+                                  BatchTreeAuxOut* out_tree_aux = nullptr);
 
     // Wave 50 Lever 3A: overlapped MTP tap projection into scratch [M, 3, HEAD_DIM]
     // BF16 using an isolated Fp8GemmWorkspace (zero hazard with lm_head!).
@@ -1481,6 +1573,7 @@ public:
         int32_t bank;
     };
     cudaError_t ensure_seed_overlap_ready(int max_banks = 8);
+    cudaError_t ensure_seed_fp4_ready(const ResidentModelWeights& model, cudaStream_t s);
     __nv_bfloat16* seed_scratch_buf() const;
     cudaStream_t seed_overlap_stream() const;
     cudaError_t seed_scratch(const __nv_bfloat16* taps_15360,
@@ -1506,6 +1599,13 @@ public:
     // =1 preserves the legacy W10-A all-UE8M0 path.
     cudaError_t init_draft_fp4(const ResidentModelWeights& model, cudaStream_t s);
 
+    // Wave 71-B / Wave 72: Zero-RDMA L2-resident pruned drafter lm_head + dynamic OOV tail slots
+    // (DSV41_W71_DRAFT_VOCAB_PRUNE=1 MXFP4 / =2 FP8; target verifier always uses exact 129,280 head).
+    cudaError_t init_pruned_head(const ResidentModelWeights& model, Tp3RdmaComm& comm, cudaStream_t s);
+    cudaError_t inject_pruned_oov(const int32_t* tok_ids, int count,
+                                  const ResidentModelWeights& model, Tp3RdmaComm& comm,
+                                  cudaStream_t s, bool reset_dyn);
+
     // Wave 14-B CF-MLP host views from the most recent draft_block5 pass:
     // raw (pre-sigmoid) confidence logits [DSPARK_MAX_BLOCK] and gathered
     // per-rank CF records [tp_size][block_size][4], plus the number of
@@ -1530,7 +1630,9 @@ public:
                                     int32_t* out_top2,
                                     float* out_top1_logit,
                                     Tp3RdmaComm& comm,
-                                    cudaStream_t s);
+                                    cudaStream_t s,
+                                    int32_t* out_top3 = nullptr,
+                                    float* out_gap13 = nullptr);
 
     // Zero-overhead provisional MTP KV ring push/pop for 2-block DSpark-5x2 chaining (backs up & restores 15 KiB)
     cudaError_t push_provisional_rings(int anchor_pos, NsaMhcState& nsa_state, cudaStream_t s);

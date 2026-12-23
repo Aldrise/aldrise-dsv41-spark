@@ -4,6 +4,7 @@
 #include "nsa_rope_quant_impl.cuh"
 #include "tp4_fast_attn.cuh"
 #include "v2_sp64_attn.cuh"
+#include "v2_w72_kv_nvfp4.cuh"
 #include "comp_gemm_w10.cuh"
 #include "v2_dec_fp4.cuh"
 #include "v2_pf_dense_fp4.cuh"
@@ -48,6 +49,13 @@ static inline bool w65_sparse_union_on() {
         return v && v[0] == '1' && !v[1];
     }();
     return on;
+}
+static inline int w73_sparse_union_max_m() {
+    static const int lim = []() {
+        const char* v = std::getenv("DSV41_W73_SPARSE_UNION_MAX_M");
+        return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+    }();
+    return lim;
 }
 static inline int w65_par_topk_mode() {
     static const int mode = []() {
@@ -354,7 +362,21 @@ struct W70NsaImplBase {
         uint8_t *win_fp4 = nullptr;
         int win_lo = 0;
         int win_old = 0;
+        int qr_fp8_lt_rows = 0;
+        int qr_fp8_lt_gemm_m = 0;
+        int qr_norm_pending = 0;
+        int comp_ag_packed_rows = 0;
+        int comp_ag_packed_ratio = 0;
         V2RankMap rank_map{};
+        struct FusedPrepW {
+            __nv_bfloat16* w = nullptr;
+            const __nv_bfloat16* k_ptr = nullptr;
+            const __nv_bfloat16* g_ptr = nullptr;
+            const __nv_bfloat16* i_ptr = nullptr;
+            int n_tot = 0;
+            bool has_gate = false;
+            bool has_idx = false;
+        } fused_prep[40]{};
     } v2;
 };
 
@@ -366,6 +388,15 @@ static constexpr int SPLIT_KV_MAX = 16;   // Wave 17: max partial slots (M<=4 us
 static bool pf_attn_kvfp4_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("DSV41_PF_ATTN_KV_FP4");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+// Wave 72: 0-bit-diff model-native 288 B NVFP4 compressed KV + upgraded sp64
+// attention (window stays exact BF16; compressed KV unpacks exact BF16 in regs).
+static bool w72_nvfp4_kv_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DSV41_W72_NVFP4_KV");
         return e && e[0] == '1' && !e[1];
     }();
     return on;
@@ -406,7 +437,8 @@ static bool kv_ag_ab_attn_path() {
     return on;
 }
 static bool kv_ag_fp8_layer(int layer) {
-    return kv_ag_fp8_enabled() && !kv_ag_ab_attn_path() && layer >= 2 && layer <= 38;
+    (void)layer;
+    return kv_ag_fp8_enabled() && !kv_ag_ab_attn_path();
 }
 
 __global__ void k_fill_f32(float *p, size_t n, float v) {
@@ -819,19 +851,47 @@ static cudaError_t dispatch_topk_w65(const float* scores, const uint8_t* mask, i
     return cudaGetLastError();
 }
 
+static inline bool w73_idx_dyn_rq4_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DSV41_W73_IDX_DYN_RQ4");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+
 static cudaError_t index_dyn(const BF* iq, const float* iw, w43kv::Fp4DynBankPtrs idx,
         float* scores, uint8_t* mask, int32_t* topk, const DeviceStepState* steps,
         const int32_t* slot, const int32_t* local, int rows, int pitch, int layer,
         int ratio, int mp, cudaStream_t s,
-        uint32_t* par_scratch = nullptr, int par_max_rows = 0, bool allow_par = false) {
-    const dim3 grid(rows,score_grid(rows));
+        uint32_t* par_scratch = nullptr, int par_max_rows = 0, bool allow_par = false,
+        w65_union::UnionGroupDesc* dyn_descs = nullptr, int32_t* dyn_ngroups = nullptr) {
     const bool later = layer > CANDIDATE_SOURCE_L;
-    if (later && ratio==1 && pitch>w43kv::kCandidateLimit)
-        w43kv::k_index_scores_fp4_tc_dyn<true><<<grid,64,0,s>>>(
-            iq,iw,idx,scores,steps,slot,local,rows,pitch,ratio,mp,mask);
-    else
-        w43kv::k_index_scores_fp4_tc_dyn<false><<<grid,64,0,s>>>(
-            iq,iw,idx,scores,steps,slot,local,rows,pitch,ratio,mp,mask);
+    const bool prune = later && ratio==1 && pitch>w43kv::kCandidateLimit;
+    if (w73_idx_dyn_rq4_enabled() && dyn_descs && dyn_ngroups && rows >= 2) {
+        static_assert(sizeof(w65_union::UnionGroupDesc) == sizeof(int4), "UnionGroupDesc int4 layout");
+        w65_union::k_union_plan_dyn<<<1, 32, 0, s>>>(slot, local, rows, dyn_descs, dyn_ngroups);
+        auto ep = cudaGetLastError();
+        if (ep != cudaSuccess) return ep;
+        const int max_g = std::min(w65_union::kUnionMaxGroups,
+            std::min(rows, (rows + 3 * 8) / 4 + 2));
+        const int est_ng = std::max(1, (rows + 2) / 3);
+        const dim3 grid_rq4(max_g, score_grid(est_ng));
+        const int4* descs_i4 = reinterpret_cast<const int4*>(dyn_descs);
+        if (prune)
+            w43kv::k_index_scores_fp4_tc_dyn_rq4<true><<<grid_rq4, 256, 0, s>>>(
+                iq, iw, idx, scores, steps, descs_i4, dyn_ngroups, pitch, ratio, mp, mask);
+        else
+            w43kv::k_index_scores_fp4_tc_dyn_rq4<false><<<grid_rq4, 256, 0, s>>>(
+                iq, iw, idx, scores, steps, descs_i4, dyn_ngroups, pitch, ratio, mp, mask);
+    } else {
+        const dim3 grid(rows,score_grid(rows));
+        if (prune)
+            w43kv::k_index_scores_fp4_tc_dyn<true><<<grid,64,0,s>>>(
+                iq,iw,idx,scores,steps,slot,local,rows,pitch,ratio,mp,mask);
+        else
+            w43kv::k_index_scores_fp4_tc_dyn<false><<<grid,64,0,s>>>(
+                iq,iw,idx,scores,steps,slot,local,rows,pitch,ratio,mp,mask);
+    }
     auto e = cudaGetLastError();
     if (e != cudaSuccess) return e;
     if (layer==CANDIDATE_SOURCE_L) {
@@ -1002,7 +1062,7 @@ using BF = __nv_bfloat16;
 
 // Fused split + RMSNorm + (qr FP8 quant) + (kv RoPE + FP8 grid + saved_rings).
 // Exact bit-compatible with k_split_norm_qkv + quantize_aligned_kernel.
-// Wave 67-A (Day-3 rtx88 backport): register-resident 1-barrier k_split_norm_qkv_quant
+// Wave 67-A (Blackwell SM12x backport): register-resident 1-barrier k_split_norm_qkv_quant
 // (7.90 -> 5.86 us = 1.35x on GB10, fp8=0 sc=0 kv=0 qr_max_ulp=1, REG:35 STACK:0 LOCAL:0).
 static inline bool w66_split_fast_enabled() {
     static const bool on = []() {
@@ -2122,16 +2182,29 @@ static inline int sparse_split_policy(int total_rows) {
         const char* e = std::getenv("DSV41_W65_SPARSE_SPLIT");
         return (e && *e) ? std::atoi(e) : 0;
     }();
+    static const int w73_auto = []() {
+        const char* e = std::getenv("DSV41_W73_SPARSE_SPLIT_AUTO");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
     if (w65_sp > 0 && total_rows <= 16) {
-        if (w65_sp == 4 || w65_sp == 6 || w65_sp == 8 || w65_sp == 10 ||
-            w65_sp == 12 || w65_sp == 16 || w65_sp == 20 || w65_sp == 24)
+        if (w65_sp == 3 || w65_sp == 4 || w65_sp == 5 || w65_sp == 6 || w65_sp == 8 ||
+            w65_sp == 10 || w65_sp == 12 || w65_sp == 16 || w65_sp == 20 || w65_sp == 24)
             return w65_sp;
         return 12;
+    }
+    if (w73_auto > 0) {
+        // Wave 73-r38 (Cut 2B): Fill GB10's 48 SMs in 1 wave across M=9..16 (nchunks=10):
+        // M=9->5 (45 CTAs, 2 chunks/CTA), M=10..12->4 (40..48 CTAs, 3 chunks), M=13..16->3 (39..48 CTAs, 4 chunks).
+        if (total_rows >= 24) return 1;
+        if (total_rows >= 13) return 3;
+        if (total_rows >= 10) return 4;
+        if (total_rows == 9)  return 5;
+        return (total_rows >= 5) ? 4 : 8;
     }
     return (total_rows >= 24) ? 1 : (total_rows >= 9 ? 2 : (total_rows >= 5 ? 4 : 8));
 }
 static inline bool has_merge(int split) {
-    return split == 2 || split == 4 || split == 6 || split == 8 ||
+    return split == 2 || split == 3 || split == 4 || split == 5 || split == 6 || split == 8 ||
            split == 10 || split == 12 || split == 16 || split == 20 || split == 24;
 }
 static inline cudaError_t ensure_smem() {
@@ -2158,7 +2231,9 @@ static cudaError_t merge(const w43sa::MmaSparseTable& tab, const float* sink,
     const int blocks = tab.total_rows * heads;
     switch (split) {
         case 2:  k_merge_w54<2><<<blocks, 128, 0, s>>>(tab, sink, freq, heads); break;
+        case 3:  k_merge_w54<3><<<blocks, 128, 0, s>>>(tab, sink, freq, heads); break;
         case 4:  k_merge_w54<4><<<blocks, 128, 0, s>>>(tab, sink, freq, heads); break;
+        case 5:  k_merge_w54<5><<<blocks, 128, 0, s>>>(tab, sink, freq, heads); break;
         case 6:  k_merge_w54<6><<<blocks, 128, 0, s>>>(tab, sink, freq, heads); break;
         case 8:  k_merge_w54<8><<<blocks, 128, 0, s>>>(tab, sink, freq, heads); break;
         case 10: k_merge_w54<10><<<blocks, 128, 0, s>>>(tab, sink, freq, heads); break;
@@ -2362,8 +2437,16 @@ static constexpr int sp_mask_bytes(int end) { return ((end + 127) / 128) * 16; }
 static size_t index_score_words(int tp, int rows, int seq) {
     // Retain the decode/TP3 allocation floor. At 64K SP4 fits 1024 rows
     // (2048 with ratio two), without allocating a full M x context matrix.
+    // Wave 73: optional DSV41_W73_IDX_SCORE_MB override (0 = default 256 MiB).
+    static const size_t ov_words = [] {
+        const char* v = std::getenv("DSV41_W73_IDX_SCORE_MB");
+        if (!v || !v[0]) return size_t(0);
+        const long mb = std::atol(v);
+        return (mb > 0 && mb <= 2048) ? (size_t(mb) * 1024u * 256u) : size_t(0);
+    }();
     size_t base = size_t(256) * seq;
-    return tp == 4 ? std::max(base, size_t(std::min(1024,(rows+3)/4))*std::min(seq,65536)) : base;
+    size_t def = tp == 4 ? std::max(base, size_t(std::min(1024,(rows+3)/4))*std::min(seq,65536)) : base;
+    return tp == 4 && ov_words > def ? ov_words : def;
 }
 struct ScoreKey {
     const float *sc; const uint8_t *cm; bool use_mask; int first = 0;
@@ -5048,7 +5131,7 @@ cudaError_t NsaMhcState::pack_attn_sp(const LayerAttnWeights &a, Fp8GemmWorkspac
     // This uses the independent private wire workspace. It must not mutate
     // the compute stream's Lt handle, packed scales or current layer data.
     constexpr int nq = Q_LORA_RANK + HEAD_DIM;
-    if (!x || !compact || !tmp || n <= 0 || n > 16384 || k < n/4 || k > (n+3)/4 ||
+    if (!x || !compact || !tmp || n <= 0 || n > 32768 || k < n/4 || k > (n+3)/4 ||
         !a.wqkv_a.weight || a.wqkv_a.rows != nq || a.wqkv_a.cols != HIDDEN_DIM ||
         (a.has_compressor && !a.has_indexer) ||
         (a.has_compressor && (a.compress_ratio==2) != bool(a.comp_wgate)) ||
@@ -5266,7 +5349,8 @@ static cudaError_t run_attention(ImplT *im, int layer_id, const __nv_bfloat16 *x
                                  Tp3RdmaComm *early_attn = nullptr, int row_offset = 0,
                                  bool keys_only = false,
                                  const uint8_t *qkv_fp8 = nullptr, const uint8_t *qkv_scale = nullptr,
-                                 bool sp_projected = false, const NsaMhcState::SpIndex *sp_index = nullptr) {
+                                 bool sp_projected = false, const NsaMhcState::SpIndex *sp_index = nullptr,
+                                 const DecodeDirectTx *wo_b_dtx = nullptr) {
     if (sp_projected && (step || !x || qkv_fp8 || !attn.wqkv_a.weight || checkpoint_prefill || row_offset%4))
         return cudaErrorInvalidValue;
     if ((qkv_fp8 != nullptr) != (qkv_scale != nullptr) ||
@@ -5425,7 +5509,7 @@ static cudaError_t run_attention(ImplT *im, int layer_id, const __nv_bfloat16 *x
     // QKV-A, Q-B and shared-expert FP8 GEMMs already consume all M.
     // Only the output projection was physically sliced for early transfer.
     const bool wide = !step && heads == 16 && im->full_wo &&
-                      (M == 8192 || M == 16384);
+                      (M == 8192 || M == 16384 || M == 24576 || M == 32768);
     const bool fused = !step && M > 64 && heads == 16 &&
                        im->fuse_attn_fp8 && (!early_attn || wide);
     if (!keys_only) {
@@ -5613,7 +5697,15 @@ static cudaError_t run_attention(ImplT *im, int layer_id, const __nv_bfloat16 *x
     // position with the input rows, recycling the FP8 and WO_A scratch.
     const int slices = early_attn ? Tp3RdmaComm::attn_slices(M) : 1;
     auto *projected = early_attn ? early_attn->attn_tx(M) : out_partial;
-    if (!projected) return cudaErrorInvalidValue;
+    const bool use_dtx = (wo_b_dtx != nullptr && wo_b_dtx->active() &&
+                          !early_attn && !checkpoint_prefill && slices == 1 && M <= 32);
+    if (!projected && !use_dtx) return cudaErrorInvalidValue;
+    static const int w73_woa_fuse_q_min = []() {
+        const char* v = std::getenv("DSV41_W73_WOA_FUSE_Q");
+        if (!v || !*v) return 0;
+        const int m = std::atoi(v);
+        return (m <= 0) ? 0 : m;
+    }();
     // Keep two wire messages per projection when individual row tiles
     // would be too small to fill the device.
     const int batch = wide ? slices : (early_attn && M < slices * 448 ? 2 : 1);
@@ -5631,9 +5723,28 @@ static cudaError_t run_attention(ImplT *im, int layer_id, const __nv_bfloat16 *x
             if (e != cudaSuccess) return e;
             e = v2_dec_fp4::dec_fp4_gemm_bf16_out(attn.dec_fp4->wo_b, im->d_og_, projected + size_t(first) * HIDDEN_DIM, rows, 1, reinterpret_cast<__half*>(ws.act_fp8_buf()), s);
         } else {
-            e = ws.grouped_woa_prequant_bf16(attn.wo_a, im->d_og_, rows, groups, s);
-            if (e != cudaSuccess) return e;
-            e = ws.gemm_bf16_out(im->d_og_, attn.wo_b, projected + size_t(first) * HIDDEN_DIM, rows, s);
+            bool woa_q_done = false;
+            if (w73_woa_fuse_q_min > 0 && !checkpoint_prefill && rows >= w73_woa_fuse_q_min && rows <= 64) {
+                uint8_t* og_fp8 = reinterpret_cast<uint8_t*>(im->d_og_);
+                uint8_t* og_sc  = og_fp8 + size_t(rows) * size_t(attn.wo_a.rows);
+                if (ws.grouped_woa_prequant_fp8(attn.wo_a, og_fp8, og_sc, rows, groups, s) == cudaSuccess) {
+                    if (use_dtx) {
+                        e = ws.gemm_prequant_bf16_out_direct_tx(og_fp8, og_sc, attn.wo_b, rows, *wo_b_dtx, s);
+                    } else {
+                        e = ws.gemm_prequant_bf16_out(og_fp8, og_sc, attn.wo_b, projected + size_t(first) * HIDDEN_DIM, rows, s);
+                    }
+                    woa_q_done = true;
+                }
+            }
+            if (!woa_q_done) {
+                e = ws.grouped_woa_prequant_bf16(attn.wo_a, im->d_og_, rows, groups, s);
+                if (e != cudaSuccess) return e;
+                if (use_dtx) {
+                    e = ws.gemm_bf16_out_direct_tx(im->d_og_, attn.wo_b, rows, *wo_b_dtx, s);
+                } else {
+                    e = ws.gemm_bf16_out(im->d_og_, attn.wo_b, projected + size_t(first) * HIDDEN_DIM, rows, s);
+                }
+            }
         }
         if (e != cudaSuccess) return e;
         if (early_attn) {
@@ -5817,12 +5928,16 @@ cudaError_t NsaMhcState::v2_attn_prep(int layer_id, const LayerAttnWeights& attn
                                       int chunk_start, int tp_rank, int local_valid, int local_pad,
                                       bool keys_only, const __nv_bfloat16* x_local, cudaStream_t s,
                                       __nv_bfloat16* kv_out, int local_row_off,
-                                      const uint8_t* xq4, const uint8_t* xs4) {
+                                      const uint8_t* xq4, const uint8_t* xs4, bool x_fp8_reuse) {
     if (!impl_ || !impl_->v2.kv_full || local_valid < 0 || local_pad < local_valid ||
         local_row_off < 0 || local_row_off + local_valid > impl_->v2.local_cap ||
         (local_valid && !x_local)) return cudaErrorInvalidValue;
     if (checkpoint_prefill) return cudaErrorInvalidValue;
     Impl* im = impl_;
+    im->v2.qr_fp8_lt_rows = 0;
+    im->v2.qr_fp8_lt_gemm_m = 0;
+    im->v2.qr_norm_pending = 0;
+    im->v2.comp_ag_packed_rows = 0;
     const int rank = tp_rank;
     const int ratio = attn.compress_ratio;
     const float* freq = (ratio > 0) ? im->d_freqs_[1] : im->d_freqs_[0];
@@ -5848,6 +5963,8 @@ cudaError_t NsaMhcState::v2_attn_prep(int layer_id, const LayerAttnWeights& attn
         else if (local_valid > 64 && attn.pf_dense_fp4 && attn.pf_dense_fp4->active)
             e = v2_pf_dense::pf_dense_gemm_bf16(attn.pf_dense_fp4->wqkv_a, x_local, im->d_qkv_a_,
                                                 local_valid, ws.act_fp8_buf(), s);
+        else if (x_fp8_reuse)
+            e = ws.gemm_bf16_out_reuse_lt(attn.wqkv_a, im->d_qkv_a_, local_valid, s);
         else
             e = ws.gemm_bf16_out(x_local, attn.wqkv_a, im->d_qkv_a_, local_valid, s);
         if (e != cudaSuccess) return e;
@@ -5910,6 +6027,664 @@ cudaError_t NsaMhcState::v2_attn_prep(int layer_id, const LayerAttnWeights& attn
 }
 
 
+// Wave 73 (r27): Fused 4->1 prep_kv kernel (k_split_norm_qkv + nsa_rope_tail64 +
+// pack_kv_mxfp8_544 + quantize_aligned_lt(qr)) at literal 0-BIT exactness.
+// Eliminates kv_stage BF16 round-trip, d_qr_ re-read in idx_wq_b/wq_b, and 3 launches/layer.
+// Wave 73 (r27/r32): Fused prep_kv modes (0-BIT exact):
+//   0: off (legacy)
+//   1: single fused kernel (qr + kv before kick_allgather)
+//   2: split KV-first (normal vectorized stores to tx_mr before kick_allgather,
+//      zero qr blocking RDMA kick, skip qr on keys_only) + fused qr norm+quant_lt
+//      at v2_attn_prep_rest entry (100% overlapped with KV RDMA, qr_fp8 L2-hot for wq_b!)
+//   3: same KV-first before kick + qr norm-only after kick (no emit_qr_lt, A/B diagnostic)
+static int w73_fuse_prep_kv_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("DSV41_W73_FUSE_PREP_KV");
+        return (v && *v) ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
+static int w73_fuse_state_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("DSV41_W73_FUSE_STATE");
+        return (v && *v) ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
+static bool w73_pf_any_m_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W73_PF_ANY_M");
+        return v && *v && std::atoi(v) != 0;
+    }();
+    return on;
+}
+static bool w73_tail_opt_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W73_TAIL_OPT");
+        return v && *v && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+static __device__ __forceinline__ float w73_prep_ue8m0_to_f(uint8_t e) {
+    return __uint_as_float(uint32_t(e) << 23);
+}
+
+static __device__ __forceinline__ uint8_t w73_prep_float_to_ue8m0_ceil(float amax, float inv_max) {
+    const float s = fmaxf(amax, 1e-30f) * inv_max;
+    const uint32_t bits = __float_as_uint(s);
+    int e = int((bits >> 23) & 0xffu) + ((bits & 0x7fffffu) != 0u ? 1 : 0);
+    if (e < 0) e = 0;
+    if (e > 254) e = 254;
+    return static_cast<uint8_t>(e);
+}
+
+template <bool EmitQrLt>
+__global__ __launch_bounds__(256)
+void k_v2_split_norm_qkv_rope_pack_lt(
+        const __nv_bfloat16* __restrict__ qkv,
+        const __nv_bfloat16* __restrict__ q_norm,
+        const __nv_bfloat16* __restrict__ kv_norm,
+        const float* __restrict__ freq,
+        __nv_bfloat16* __restrict__ qr_out,
+        uint8_t* __restrict__ qr_fp8,
+        uint8_t* __restrict__ qr_sc,
+        uint8_t* __restrict__ qr_lt,
+        uint8_t* __restrict__ kv_pack_out,
+        int local_valid,
+        int local_pad,
+        V2RowPos kv_rp) {
+    const int row = blockIdx.x;
+    const int is_kv = blockIdx.y; // 0 = qr (1280), 1 = kv (512)
+    const int tid = threadIdx.x;
+    if (row >= local_pad) return;
+    if (row >= local_valid) {
+        if (is_kv && kv_pack_out && tid < sp64::kvfp4::KVAG8_ROW_BYTES / 16) {
+            uint4* o = reinterpret_cast<uint4*>(
+                kv_pack_out + (size_t)row * sp64::kvfp4::KVAG8_ROW_BYTES);
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                         :: "l"(o + tid), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+        }
+        return;
+    }
+
+    const int dim = is_kv ? HEAD_DIM : Q_LORA_RANK;
+    const __nv_bfloat16* src = qkv + (size_t)row * (Q_LORA_RANK + HEAD_DIM) +
+                               (is_kv ? Q_LORA_RANK : 0);
+    const __nv_bfloat16* w = is_kv ? kv_norm : q_norm;
+
+    float sum = 0.f;
+    #pragma unroll
+    for (int j = tid; j < dim; j += 256) {
+        const float v = __bfloat162float(src[j]);
+        sum += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    __shared__ float ws[8];
+    __shared__ union {
+        struct {
+            float kv_f[HEAD_DIM];
+            uint8_t kv_p[sp64::kvfp4::KVAG8_ROW_BYTES];
+        } kv;
+        struct {
+            __nv_bfloat16 bf[Q_LORA_RANK];
+            uint8_t fp8[Q_LORA_RANK];
+            uint8_t sc[Q_LORA_RANK / 32];
+        } qr;
+    } sm;
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) ws[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? ws[lane] : 0.f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) t += __shfl_down_sync(0xffffffffu, t, off);
+        if (lane == 0) ws[0] = rsqrtf(t / (float)dim + 1e-20f);
+    }
+    __syncthreads();
+    const float inv = ws[0];
+
+    if (is_kv) {
+        #pragma unroll
+        for (int j = tid; j < HEAD_DIM; j += 256) {
+            const __nv_bfloat16 b = __float2bfloat16(
+                __bfloat162float(src[j]) * inv * __bfloat162float(w[j]));
+            sm.kv.kv_f[j] = __bfloat162float(b);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int pos = kv_rp.pos(row);
+            const float* t = freq + (size_t)pos * 64;
+            const auto z = nsa_detail::rope_pair(
+                sm.kv.kv_f[HEAD_DIM - 64 + 2 * tid],
+                sm.kv.kv_f[HEAD_DIM - 64 + 2 * tid + 1],
+                t[2 * tid], t[2 * tid + 1], false);
+            sm.kv.kv_f[HEAD_DIM - 64 + 2 * tid]     = __bfloat162float(z.x);
+            sm.kv.kv_f[HEAD_DIM - 64 + 2 * tid + 1] = __bfloat162float(z.y);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int blk = pass * 8 + wid;
+            const float val = sm.kv.kv_f[blk * 32 + lane];
+            float m = fabsf(val);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const uint8_t ue = w73_prep_float_to_ue8m0_ceil(fmaxf(m, 1e-4f), 1.0f / 448.0f);
+            const float inv_s = 1.0f / w73_prep_ue8m0_to_f(ue);
+            const float qv = fminf(fmaxf(val * inv_s, -448.f), 448.f);
+            sm.kv.kv_p[blk * 32 + lane] =
+                static_cast<uint8_t>(__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3));
+            if (lane == 0) sm.kv.kv_p[512 + blk] = ue;
+        }
+        if (tid < 16) sm.kv.kv_p[528 + tid] = 0;
+        __syncthreads();
+        if (tid < sp64::kvfp4::KVAG8_ROW_BYTES / 16) {
+            const uint4 v = reinterpret_cast<const uint4*>(sm.kv.kv_p)[tid];
+            uint4* o = reinterpret_cast<uint4*>(
+                kv_pack_out + (size_t)row * sp64::kvfp4::KVAG8_ROW_BYTES);
+            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                         :: "l"(o + tid), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+        }
+        return;
+    }
+
+    // is_kv == 0: qr (1280 dims)
+    if constexpr (!EmitQrLt) {
+        __nv_bfloat16* dst = qr_out + (size_t)row * Q_LORA_RANK;
+        #pragma unroll
+        for (int j = tid; j < Q_LORA_RANK; j += 256) {
+            dst[j] = __float2bfloat16(__bfloat162float(src[j]) * inv * __bfloat162float(w[j]));
+        }
+    } else {
+        #pragma unroll
+        for (int j = tid; j < Q_LORA_RANK; j += 256) {
+            sm.qr.bf[j] = __float2bfloat16(
+                __bfloat162float(src[j]) * inv * __bfloat162float(w[j]));
+        }
+        __syncthreads();
+        // Streaming 16B stores keep d_qr_ 100% valid for any fallback (e.g. post_state_clip)
+        // without polluting L2 cache.
+        if (qr_out && tid < (Q_LORA_RANK * 2) / 16) {
+            const uint4 v = reinterpret_cast<const uint4*>(sm.qr.bf)[tid];
+            uint4* o = reinterpret_cast<uint4*>(qr_out + (size_t)row * Q_LORA_RANK);
+            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                         :: "l"(o + tid), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+        }
+        #pragma unroll
+        for (int pass = 0; pass < 5; ++pass) {
+            const int kb = pass * 8 + wid;
+            const float val = __bfloat162float(sm.qr.bf[kb * 32 + lane]);
+            float mag = fabsf(val);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mag = fmaxf(mag, __shfl_xor_sync(0xffffffffu, mag, o));
+            const uint8_t ue = w73_prep_float_to_ue8m0_ceil(fmaxf(mag, 1e-4f), 1.f / 448.f);
+            const float inv_s = 1.f / w73_prep_ue8m0_to_f(ue);
+            const float qv = fminf(fmaxf(val * inv_s, -448.f), 448.f);
+            sm.qr.fp8[kb * 32 + lane] =
+                static_cast<uint8_t>(__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3));
+            if (lane == 0) sm.qr.sc[kb] = ue;
+        }
+        __syncthreads();
+        if (tid < Q_LORA_RANK / 16) {
+            reinterpret_cast<uint4*>(qr_fp8 + (size_t)row * Q_LORA_RANK)[tid] =
+                reinterpret_cast<const uint4*>(sm.qr.fp8)[tid];
+        }
+        if (tid < 10) {
+            const uint32_t sc4 = reinterpret_cast<const uint32_t*>(sm.qr.sc)[tid];
+            reinterpret_cast<uint32_t*>(qr_sc + (size_t)row * 40)[tid] = sc4;
+            const size_t lt_off = ((size_t)(row >> 7) * 10u + (size_t)tid) * 512u
+                                + (size_t)(row & 31) * 16u
+                                + (size_t)((row >> 5) & 3) * 4u;
+            *reinterpret_cast<uint32_t*>(qr_lt + lt_off) = sc4;
+        }
+    }
+}
+
+// Wave 73 (r32 Cut E): KV-only norm + RoPE + MXFP8-544 pack (runs BEFORE ring.kick_allgather
+// with normal cached 16B stores so KV RDMA kicks ~2x earlier with zero qr blocking!).
+__global__ __launch_bounds__(256)
+void k_v2_kv_norm_rope_pack_544(
+        const __nv_bfloat16* __restrict__ qkv,
+        const __nv_bfloat16* __restrict__ kv_norm,
+        const float* __restrict__ freq,
+        uint8_t* __restrict__ kv_pack_out,
+        int local_valid,
+        int local_pad,
+        V2RowPos kv_rp) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (row >= local_pad) return;
+    if (row >= local_valid) {
+        if (kv_pack_out && tid < sp64::kvfp4::KVAG8_ROW_BYTES / 16) {
+            reinterpret_cast<uint4*>(kv_pack_out + (size_t)row * sp64::kvfp4::KVAG8_ROW_BYTES)[tid] =
+                make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+    const __nv_bfloat16* src = qkv + (size_t)row * (Q_LORA_RANK + HEAD_DIM) + Q_LORA_RANK;
+    float sum = 0.f;
+    #pragma unroll
+    for (int j = tid; j < HEAD_DIM; j += 256) {
+        const float v = __bfloat162float(src[j]);
+        sum += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    __shared__ float ws[8];
+    __shared__ float kv_f[HEAD_DIM];
+    __shared__ __align__(16) uint8_t kv_p[sp64::kvfp4::KVAG8_ROW_BYTES];
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) ws[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? ws[lane] : 0.f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) t += __shfl_down_sync(0xffffffffu, t, off);
+        if (lane == 0) ws[0] = rsqrtf(t / (float)HEAD_DIM + 1e-20f);
+    }
+    __syncthreads();
+    const float inv = ws[0];
+    #pragma unroll
+    for (int j = tid; j < HEAD_DIM; j += 256) {
+        const __nv_bfloat16 b = __float2bfloat16(
+            __bfloat162float(src[j]) * inv * __bfloat162float(kv_norm[j]));
+        kv_f[j] = __bfloat162float(b);
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const int pos = kv_rp.pos(row);
+        const float* t = freq + (size_t)pos * 64;
+        const auto z = nsa_detail::rope_pair(
+            kv_f[HEAD_DIM - 64 + 2 * tid], kv_f[HEAD_DIM - 64 + 2 * tid + 1],
+            t[2 * tid], t[2 * tid + 1], false);
+        kv_f[HEAD_DIM - 64 + 2 * tid]     = __bfloat162float(z.x);
+        kv_f[HEAD_DIM - 64 + 2 * tid + 1] = __bfloat162float(z.y);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int blk = pass * 8 + wid;
+        const float val = kv_f[blk * 32 + lane];
+        float m = fabsf(val);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const uint8_t ue = w73_prep_float_to_ue8m0_ceil(fmaxf(m, 1e-4f), 1.0f / 448.0f);
+        const float inv_s = 1.0f / w73_prep_ue8m0_to_f(ue);
+        const float qv = fminf(fmaxf(val * inv_s, -448.f), 448.f);
+        kv_p[blk * 32 + lane] =
+            static_cast<uint8_t>(__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3));
+        if (lane == 0) kv_p[512 + blk] = ue;
+    }
+    if (tid < 16) kv_p[528 + tid] = 0;
+    __syncthreads();
+    if (tid < sp64::kvfp4::KVAG8_ROW_BYTES / 16) {
+        reinterpret_cast<uint4*>(kv_pack_out + (size_t)row * sp64::kvfp4::KVAG8_ROW_BYTES)[tid] =
+            reinterpret_cast<const uint4*>(kv_p)[tid];
+    }
+}
+
+// Wave 73 (r32 Cut E): QR norm + optional MXFP8+LT quant (runs AFTER ring.kick_allgather
+// inside v2_attn_prep_rest, 100% overlapped with KV RDMA and keeping qr_fp8 L2-hot for wq_b!).
+template <bool EmitQrLt>
+__global__ __launch_bounds__(256)
+void k_v2_qr_norm_quant_lt(
+        const __nv_bfloat16* __restrict__ qkv,
+        const __nv_bfloat16* __restrict__ q_norm,
+        __nv_bfloat16* __restrict__ qr_out,
+        uint8_t* __restrict__ qr_fp8,
+        uint8_t* __restrict__ qr_sc,
+        uint8_t* __restrict__ qr_lt,
+        int local_valid,
+        int gemm_m = 0) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (row >= local_valid) {
+        if constexpr (EmitQrLt) {
+            const int fp8_end = ((gemm_m > local_valid ? gemm_m : local_valid) + 31) & ~31;
+            if (row < fp8_end) {
+                if (tid < Q_LORA_RANK / 16) {
+                    reinterpret_cast<uint4*>(qr_fp8 + (size_t)row * Q_LORA_RANK)[tid] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                if (tid < 10) {
+                    reinterpret_cast<uint32_t*>(qr_sc + (size_t)row * 40)[tid] = 0x7f7f7f7fu;
+                }
+            }
+            if (tid < 10) {
+                const size_t lt_off = ((size_t)(row >> 7) * 10u + (size_t)tid) * 512u
+                                    + (size_t)(row & 31) * 16u
+                                    + (size_t)((row >> 5) & 3) * 4u;
+                *reinterpret_cast<uint32_t*>(qr_lt + lt_off) = 0x7f7f7f7fu;
+            }
+        }
+        return;
+    }
+    const __nv_bfloat16* src = qkv + (size_t)row * (Q_LORA_RANK + HEAD_DIM);
+    float sum = 0.f;
+    #pragma unroll
+    for (int j = tid; j < Q_LORA_RANK; j += 256) {
+        const float v = __bfloat162float(src[j]);
+        sum += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    __shared__ float ws[8];
+    __shared__ __align__(16) __nv_bfloat16 s_bf[Q_LORA_RANK];
+    __shared__ __align__(16) uint8_t s_fp8[Q_LORA_RANK];
+    __shared__ __align__(4) uint8_t s_sc[Q_LORA_RANK / 32];
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) ws[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? ws[lane] : 0.f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) t += __shfl_down_sync(0xffffffffu, t, off);
+        if (lane == 0) ws[0] = rsqrtf(t / (float)Q_LORA_RANK + 1e-20f);
+    }
+    __syncthreads();
+    const float inv = ws[0];
+    if constexpr (!EmitQrLt) {
+        __nv_bfloat16* dst = qr_out + (size_t)row * Q_LORA_RANK;
+        #pragma unroll
+        for (int j = tid; j < Q_LORA_RANK; j += 256) {
+            dst[j] = __float2bfloat16(__bfloat162float(src[j]) * inv * __bfloat162float(q_norm[j]));
+        }
+    } else {
+        #pragma unroll
+        for (int j = tid; j < Q_LORA_RANK; j += 256) {
+            s_bf[j] = __float2bfloat16(__bfloat162float(src[j]) * inv * __bfloat162float(q_norm[j]));
+        }
+        __syncthreads();
+        if (qr_out && tid < (Q_LORA_RANK * 2) / 16) {
+            const uint4 v = reinterpret_cast<const uint4*>(s_bf)[tid];
+            uint4* o = reinterpret_cast<uint4*>(qr_out + (size_t)row * Q_LORA_RANK);
+            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                         :: "l"(o + tid), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+        }
+        #pragma unroll
+        for (int pass = 0; pass < 5; ++pass) {
+            const int kb = pass * 8 + wid;
+            const float val = __bfloat162float(s_bf[kb * 32 + lane]);
+            float mag = fabsf(val);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mag = fmaxf(mag, __shfl_xor_sync(0xffffffffu, mag, o));
+            const uint8_t ue = w73_prep_float_to_ue8m0_ceil(fmaxf(mag, 1e-4f), 1.f / 448.f);
+            const float inv_s = 1.f / w73_prep_ue8m0_to_f(ue);
+            const float qv = fminf(fmaxf(val * inv_s, -448.f), 448.f);
+            s_fp8[kb * 32 + lane] =
+                static_cast<uint8_t>(__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3));
+            if (lane == 0) s_sc[kb] = ue;
+        }
+        __syncthreads();
+        if (tid < Q_LORA_RANK / 16) {
+            reinterpret_cast<uint4*>(qr_fp8 + (size_t)row * Q_LORA_RANK)[tid] =
+                reinterpret_cast<const uint4*>(s_fp8)[tid];
+        }
+        if (tid < 10) {
+            const uint32_t sc4 = reinterpret_cast<const uint32_t*>(s_sc)[tid];
+            reinterpret_cast<uint32_t*>(qr_sc + (size_t)row * 40)[tid] = sc4;
+            const size_t lt_off = ((size_t)(row >> 7) * 10u + (size_t)tid) * 512u
+                                + (size_t)(row & 31) * 16u
+                                + (size_t)((row >> 5) & 3) * 4u;
+            *reinterpret_cast<uint32_t*>(qr_lt + lt_off) = sc4;
+        }
+    }
+}
+
+// Wave 73 (r32 Cut D): Compact 0-BIT fused v2_attn_state kernels (11 -> 4 launches,
+// 2x fewer rows & 2x smaller idx_wk GEMM on ratio==2 compressor layers L2/L8/L14!).
+__global__ __launch_bounds__(256)
+void k_w73_pool_comp_rmsnorm(const float* __restrict__ cval,
+                             const float* __restrict__ cgate,
+                             const __nv_bfloat16* __restrict__ comp_norm,
+                             __nv_bfloat16* __restrict__ latent_compact,
+                             const float* __restrict__ kv_tail,
+                             const float* __restrict__ sc_tail,
+                             int start_pos, int n_out, int g0, int ratio, int bank) {
+    const int gl = blockIdx.x;
+    if (gl >= n_out) return;
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const int g = g0 + gl;
+    const int r = (ratio == 2) ? (2 * g + 1 - start_pos) : gl;
+    const int b = (bank >= 0 && bank < 3) ? bank : 0;
+    __shared__ __nv_bfloat16 s_lat[HEAD_DIM];
+    __shared__ float ws[8];
+    float sum = 0.f;
+    #pragma unroll
+    for (int d = tid; d < HEAD_DIM; d += 256) {
+        __nv_bfloat16 bv;
+        if (ratio == 2) {
+            const float v0 = (r > 0) ? cval[(size_t)(r - 1) * HEAD_DIM + d]
+                                     : kv_tail[(size_t)b * 2 * HEAD_DIM + d];
+            const float s0 = (r > 0) ? (cgate ? cgate[(size_t)(r - 1) * HEAD_DIM + d] : 0.f)
+                                     : sc_tail[(size_t)b * 2 * HEAD_DIM + d];
+            const float v1 = cval[(size_t)r * HEAD_DIM + d];
+            const float s1 = cgate ? cgate[(size_t)r * HEAD_DIM + d] : 0.f;
+            const float mx = fmaxf(s0, s1);
+            float w0 = s0 <= -1e29f ? 0.f : expf(s0 - mx);
+            float w1 = s1 <= -1e29f ? 0.f : expf(s1 - mx);
+            float den = w0 + w1;
+            if (den <= 0.f) { w0 = 1.f; w1 = 0.f; den = 1.f; }
+            bv = __float2bfloat16((w0 * v0 + w1 * v1) / den);
+        } else {
+            bv = __float2bfloat16(cval[(size_t)r * HEAD_DIM + d]);
+        }
+        s_lat[d] = bv;
+        const float vf = __bfloat162float(bv);
+        sum += vf * vf;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0) ws[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < 8) ? ws[lane] : 0.f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off);
+        if (lane == 0) ws[0] = tot;
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(ws[0] / (float)HEAD_DIM + 1e-20f);
+    __nv_bfloat16* dst = latent_compact + (size_t)gl * HEAD_DIM;
+    #pragma unroll
+    for (int d = tid; d < HEAD_DIM; d += 256) {
+        dst[d] = __float2bfloat16((__bfloat162float(s_lat[d]) * inv_rms) * __bfloat162float(comp_norm[d]));
+    }
+}
+
+// Wave 73 (r37 Cut 2): Direct packed ag_full reader for FUSE_STATE=2.
+// Reads cval/cgate straight from nv.ag_full (stride = 1024 floats for ratio==2,
+// 512 floats for ratio==1), deleting v2_comp_unpack4 (470 MB/16K DRAM + 4 launches)
+// at literal 0-BIT exactness.
+__global__ __launch_bounds__(256)
+void k_w73_pool_comp_rmsnorm_packed(const float* __restrict__ packed_f,
+                                    bool has_gate,
+                                    const __nv_bfloat16* __restrict__ comp_norm,
+                                    __nv_bfloat16* __restrict__ latent_compact,
+                                    const float* __restrict__ kv_tail,
+                                    const float* __restrict__ sc_tail,
+                                    int start_pos, int n_out, int g0, int ratio, int bank) {
+    const int gl = blockIdx.x;
+    if (gl >= n_out) return;
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const int g = g0 + gl;
+    const int r = (ratio == 2) ? (2 * g + 1 - start_pos) : gl;
+    const int b = (bank >= 0 && bank < 3) ? bank : 0;
+    const size_t rstride = (ratio == 2) ? 1024u : 512u;
+    __shared__ __nv_bfloat16 s_lat[HEAD_DIM];
+    __shared__ float ws[8];
+    float sum = 0.f;
+    #pragma unroll
+    for (int d = tid; d < HEAD_DIM; d += 256) {
+        __nv_bfloat16 bv;
+        if (ratio == 2) {
+            const float v0 = (r > 0) ? packed_f[(size_t)(r - 1) * rstride + d]
+                                     : kv_tail[(size_t)b * 2 * HEAD_DIM + d];
+            const float s0 = (r > 0) ? (has_gate ? packed_f[(size_t)(r - 1) * rstride + HEAD_DIM + d] : 0.f)
+                                     : sc_tail[(size_t)b * 2 * HEAD_DIM + d];
+            const float v1 = packed_f[(size_t)r * rstride + d];
+            const float s1 = has_gate ? packed_f[(size_t)r * rstride + HEAD_DIM + d] : 0.f;
+            const float mx = fmaxf(s0, s1);
+            float w0 = s0 <= -1e29f ? 0.f : expf(s0 - mx);
+            float w1 = s1 <= -1e29f ? 0.f : expf(s1 - mx);
+            float den = w0 + w1;
+            if (den <= 0.f) { w0 = 1.f; w1 = 0.f; den = 1.f; }
+            bv = __float2bfloat16((w0 * v0 + w1 * v1) / den);
+        } else {
+            bv = __float2bfloat16(packed_f[(size_t)r * rstride + d]);
+        }
+        s_lat[d] = bv;
+        const float vf = __bfloat162float(bv);
+        sum += vf * vf;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0) ws[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < 8) ? ws[lane] : 0.f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off);
+        if (lane == 0) ws[0] = tot;
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(ws[0] / (float)HEAD_DIM + 1e-20f);
+    __nv_bfloat16* dst = latent_compact + (size_t)gl * HEAD_DIM;
+    #pragma unroll
+    for (int d = tid; d < HEAD_DIM; d += 256) {
+        dst[d] = __float2bfloat16((__bfloat162float(s_lat[d]) * inv_rms) * __bfloat162float(comp_norm[d]));
+    }
+}
+
+__global__ __launch_bounds__(128)
+void k_w73_pool_comp_update_tail_packed(const float* __restrict__ packed_f,
+                                        bool has_gate,
+                                        float* __restrict__ kv_tail,
+                                        float* __restrict__ sc_tail,
+                                        int start_pos, int M, int bank) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= HEAD_DIM || M <= 0 || bank >= 3) return;
+    float* kt = kv_tail + (size_t)bank * 2 * HEAD_DIM;
+    float* st = sc_tail + (size_t)bank * 2 * HEAD_DIM;
+    const int last_pos = start_pos + M - 1;
+    if ((last_pos & 1) == 0) {
+        kt[d] = packed_f[(size_t)(M - 1) * 1024u + d];
+        st[d] = has_gate ? packed_f[(size_t)(M - 1) * 1024u + HEAD_DIM + d] : 0.f;
+        kt[HEAD_DIM + d] = 0.f;
+        st[HEAD_DIM + d] = -1e30f;
+    } else {
+        if (M >= 2) {
+            kt[HEAD_DIM + d] = packed_f[(size_t)(M - 2) * 1024u + d];
+            st[HEAD_DIM + d] = has_gate ? packed_f[(size_t)(M - 2) * 1024u + HEAD_DIM + d] : 0.f;
+        } else {
+            kt[HEAD_DIM + d] = kt[d];
+            st[HEAD_DIM + d] = st[d];
+        }
+        kt[d] = 0.f;
+        st[d] = -1e30f;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void k_w73_ik_norm_rope_fp4_store(const __nv_bfloat16* __restrict__ ik_compact,
+                                  const __nv_bfloat16* __restrict__ ik_norm,
+                                  const float* __restrict__ freq,
+                                  __nv_bfloat16* __restrict__ dst_ik,
+                                  uint8_t* __restrict__ dst_nib,
+                                  uint8_t* __restrict__ dst_sc,
+                                  int n_out, int g0, int ratio) {
+    const int gl = blockIdx.x;
+    if (gl >= n_out) return;
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const int g = g0 + gl;
+    const __nv_bfloat16* src = ik_compact + (size_t)gl * INDEX_HEAD_DIM;
+    __shared__ __nv_bfloat16 s_ik[INDEX_HEAD_DIM];
+    __shared__ float ws[4];
+    const float v0 = __bfloat162float(src[tid]);
+    float sum = v0 * v0;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0) ws[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < 4) ? ws[lane] : 0.f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off);
+        if (lane == 0) ws[0] = tot;
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(ws[0] / (float)INDEX_HEAD_DIM + 1e-20f);
+    s_ik[tid] = __float2bfloat16((v0 * inv_rms) * __bfloat162float(ik_norm[tid]));
+    __syncthreads();
+    if (tid < 32) {
+        const float* t = freq + (size_t)(g * ratio) * 64;
+        const auto z = nsa_detail::rope_pair(
+            __bfloat162float(s_ik[64 + 2 * tid]),
+            __bfloat162float(s_ik[64 + 2 * tid + 1]),
+            t[2 * tid], t[2 * tid + 1], false);
+        s_ik[64 + 2 * tid] = z.x;
+        s_ik[64 + 2 * tid + 1] = z.y;
+    }
+    __syncthreads();
+    const float vr = __bfloat162float(s_ik[tid]);
+    float amax = fabsf(vr);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 32));
+    amax = fmaxf(amax, 6.0f * ldexpf(1.0f, -126));
+    const float scale = nsa_detail::nsa_ue8m0_ceil_scale(amax);
+    const __nv_bfloat16 q = __float2bfloat16(nsa_detail::nsa_e2m1_round(vr / scale) * scale);
+    s_ik[tid] = q;
+    dst_ik[(size_t)g * INDEX_HEAD_DIM + tid] = q;
+    __syncthreads();
+    if (tid < 32 && dst_nib && dst_sc) {
+        w43kv::pack_index_row_fp4_warp(s_ik, dst_nib + (size_t)g * 64, dst_sc + (size_t)g * 4, tid);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_w73_latent_rope_fp4_store(const __nv_bfloat16* __restrict__ latent_compact,
+                                 const float* __restrict__ freq,
+                                 __nv_bfloat16* __restrict__ dst_comp_kv,
+                                 int n_out, int g0, int ratio) {
+    const int gl = blockIdx.x;
+    if (gl >= n_out) return;
+    const int tid = threadIdx.x;
+    const int g = g0 + gl;
+    const __nv_bfloat16* src = latent_compact + (size_t)gl * HEAD_DIM;
+    __shared__ __nv_bfloat16 s_lat[HEAD_DIM];
+    #pragma unroll
+    for (int d = tid; d < HEAD_DIM; d += 256) s_lat[d] = src[d];
+    __syncthreads();
+    if (tid < 32) {
+        const float* t = freq + (size_t)(g * ratio) * 64;
+        const auto z = nsa_detail::rope_pair(
+            __bfloat162float(s_lat[HEAD_DIM - 64 + 2 * tid]),
+            __bfloat162float(s_lat[HEAD_DIM - 64 + 2 * tid + 1]),
+            t[2 * tid], t[2 * tid + 1], false);
+        s_lat[HEAD_DIM - 64 + 2 * tid] = z.x;
+        s_lat[HEAD_DIM - 64 + 2 * tid + 1] = z.y;
+    }
+    __syncthreads();
+    __nv_bfloat16* dst = dst_comp_kv + (size_t)g * HEAD_DIM;
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int idx = pass * 256 + tid;
+        const float vr = __bfloat162float(s_lat[idx]);
+        float amax = fabsf(vr);
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 16));
+        amax = fmaxf(amax, 6.0f * ldexpf(1.0f, -9));
+        const uint8_t sb = __nv_cvt_float_to_fp8(__fdiv_rn(amax, 6.0f), __NV_SATFINITE, __NV_E4M3);
+        const __half_raw hr = __nv_cvt_fp8_to_halfraw(sb, __NV_E4M3);
+        const float scale = __half2float(*reinterpret_cast<const __half*>(&hr));
+        dst[idx] = __float2bfloat16(nsa_detail::nsa_e2m1_round(__fdiv_rn(vr, scale)) * scale);
+    }
+}
+
 // Wave 17: split v2_attn_prep into KV-ready and rest (compressor/indexer) so
 // the KV allgather RDMA can run concurrently with comp_wkv + idx_wq_b + wq_b.
 cudaError_t NsaMhcState::v2_attn_prep_kv(int layer_id, const LayerAttnWeights& attn,
@@ -5917,12 +6692,16 @@ cudaError_t NsaMhcState::v2_attn_prep_kv(int layer_id, const LayerAttnWeights& a
                                          int local_valid, int local_pad, bool keys_only,
                                          const __nv_bfloat16* x_local, cudaStream_t s,
                                          __nv_bfloat16* kv_out, int local_row_off,
-                                         const uint8_t* xq4, const uint8_t* xs4) {
+                                         const uint8_t* xq4, const uint8_t* xs4, bool x_fp8_reuse) {
     if (!impl_ || !impl_->v2.kv_full || local_valid < 0 || local_pad < local_valid ||
         local_row_off < 0 || local_row_off + local_valid > impl_->v2.local_cap ||
         (local_valid && !x_local)) return cudaErrorInvalidValue;
     if (checkpoint_prefill) return cudaErrorInvalidValue;
     Impl* im = impl_;
+    im->v2.qr_fp8_lt_rows = 0;
+    im->v2.qr_fp8_lt_gemm_m = 0;
+    im->v2.qr_norm_pending = 0;
+    im->v2.comp_ag_packed_rows = 0;
     const int rank = tp_rank;
     const int ratio = attn.compress_ratio;
     const float* freq = (ratio > 0) ? im->d_freqs_[1] : im->d_freqs_[0];
@@ -5944,17 +6723,46 @@ cudaError_t NsaMhcState::v2_attn_prep_kv(int layer_id, const LayerAttnWeights& a
         else if (local_valid > 64 && attn.pf_dense_fp4 && attn.pf_dense_fp4->active)
             e = v2_pf_dense::pf_dense_gemm_bf16(attn.pf_dense_fp4->wqkv_a, x_local, im->d_qkv_a_,
                                                 local_valid, ws.act_fp8_buf(), s);
+        else if (x_fp8_reuse)
+            e = ws.gemm_bf16_out_reuse_lt(attn.wqkv_a, im->d_qkv_a_, local_valid, s);
         else
             e = ws.gemm_bf16_out(x_local, attn.wqkv_a, im->d_qkv_a_, local_valid, s);
         if (e != cudaSuccess) return e;
+        V2RowPos kv_rp = v2_row_pos_for(im->v2.rank_map, chunk_start, rank,
+                                        chunk_start + rank, 4);
+        const int fpk_mode = w73_fuse_prep_kv_mode();
+        const bool use_fpk_split = (fpk_mode >= 2) && (fpk_mode < 4 || local_valid >= 512);
+        if (use_fpk_split && kv_pack && local_row_off == 0 && !(attn.pf_dense_fp4 && attn.pf_dense_fp4->active)) {
+            k_v2_kv_norm_rope_pack_544<<<local_pad, 256, 0, s>>>(
+                im->d_qkv_a_, attn.kv_norm, freq,
+                reinterpret_cast<uint8_t*>(kv_dst), local_valid, local_pad, kv_rp);
+            im->v2.qr_norm_pending = (!keys_only && local_valid > 0) ? 1 : 0;
+            return cudaGetLastError();
+        }
+        if ((fpk_mode == 1 || (fpk_mode >= 4 && local_valid < 512)) && kv_pack && !(attn.pf_dense_fp4 && attn.pf_dense_fp4->active)) {
+            const bool emit_qr_lt = (local_valid > 64 && (local_valid & 127) == 0 &&
+                                     local_row_off == 0 && ws.act_fp8_buf() &&
+                                     ws.act_scale_buf() && ws.act_lt_scale_buf());
+            if (emit_qr_lt) {
+                k_v2_split_norm_qkv_rope_pack_lt<true><<<dim3(local_pad, 2), 256, 0, s>>>(
+                    im->d_qkv_a_, attn.q_norm, attn.kv_norm, freq, qr_dst,
+                    ws.act_fp8_buf(), ws.act_scale_buf(), ws.act_lt_scale_buf(),
+                    reinterpret_cast<uint8_t*>(kv_dst), local_valid, local_pad, kv_rp);
+                im->v2.qr_fp8_lt_rows = local_valid;
+            } else {
+                k_v2_split_norm_qkv_rope_pack_lt<false><<<dim3(local_pad, 2), 256, 0, s>>>(
+                    im->d_qkv_a_, attn.q_norm, attn.kv_norm, freq, qr_dst,
+                    nullptr, nullptr, nullptr,
+                    reinterpret_cast<uint8_t*>(kv_dst), local_valid, local_pad, kv_rp);
+            }
+            return cudaGetLastError();
+        }
         k_split_norm_qkv<<<dim3(local_valid, 2), 256, 0, s>>>(
             im->d_qkv_a_, attn.q_norm, attn.kv_norm, qr_dst, kv_bf, nullptr,
             freq, nullptr, layer_id, local_valid, Q_LORA_RANK + HEAD_DIM,
             nullptr, nullptr, nullptr, -1);
         e = cudaGetLastError();
         if (e != cudaSuccess) return e;
-        V2RowPos kv_rp = v2_row_pos_for(im->v2.rank_map, chunk_start, rank,
-                                        chunk_start + rank, 4);
         nsa_detail::launch_rope_tail64(kv_bf, freq, local_valid, 1, HEAD_DIM,
                                        chunk_start + rank, 4, nullptr, false, s, false, &kv_rp);
         if (!kv_pack) {
@@ -5972,11 +6780,97 @@ cudaError_t NsaMhcState::v2_attn_prep_kv(int layer_id, const LayerAttnWeights& a
     return cudaGetLastError();
 }
 
+cudaError_t NsaMhcState::v2_attn_prep_qr_pending(const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
+                                                 int local_valid, bool keys_only,
+                                                 int idx_skip_local, bool need_qr_bf16,
+                                                 cudaStream_t s) {
+    if (!impl_) return cudaErrorInvalidValue;
+    Impl* im = impl_;
+    const int fpk_mode = w73_fuse_prep_kv_mode();
+    if (fpk_mode < 4 || !im->v2.qr_norm_pending) return cudaSuccess;
+    im->v2.qr_norm_pending = 0;
+    if (keys_only || local_valid <= 0) return cudaSuccess;
+    const bool clip_idx = (idx_skip_local > 0 && idx_skip_local < local_valid &&
+                           im->v2.rank_map.balanced);
+    const int gemm_m = v2_prefill_gemm_pad(local_valid);
+    const bool any_m = w73_pf_any_m_on();
+    const bool emit_qr_lt = (!clip_idx && local_valid > 64 && gemm_m <= im->v2.local_cap &&
+                             ((local_valid & 127) == 0 || any_m) &&
+                             ws.act_fp8_buf() && ws.act_scale_buf() && ws.act_lt_scale_buf());
+    if (emit_qr_lt) {
+        const bool skip_qr_bf16 = (fpk_mode == 4) && !need_qr_bf16 && !checkpoint_prefill &&
+                                  !(attn.pf_dense_fp4 && attn.pf_dense_fp4->active);
+        const int launch_m = (gemm_m + 127) & ~127;
+        k_v2_qr_norm_quant_lt<true><<<launch_m, 256, 0, s>>>(
+            im->d_qkv_a_, attn.q_norm, skip_qr_bf16 ? nullptr : im->d_qr_,
+            ws.act_fp8_buf(), ws.act_scale_buf(), ws.act_lt_scale_buf(), local_valid, gemm_m);
+        im->v2.qr_fp8_lt_rows = local_valid;
+        im->v2.qr_fp8_lt_gemm_m = gemm_m;
+    } else if (clip_idx && w73_tail_opt_on()) {
+        const int tail_n = local_valid - idx_skip_local;
+        k_v2_qr_norm_quant_lt<false><<<tail_n, 256, 0, s>>>(
+            im->d_qkv_a_ + (size_t)idx_skip_local * (Q_LORA_RANK + HEAD_DIM),
+            attn.q_norm,
+            im->d_qr_ + (size_t)idx_skip_local * Q_LORA_RANK,
+            nullptr, nullptr, nullptr, tail_n);
+    } else {
+        k_v2_qr_norm_quant_lt<false><<<local_valid, 256, 0, s>>>(
+            im->d_qkv_a_, attn.q_norm, im->d_qr_,
+            nullptr, nullptr, nullptr, local_valid);
+    }
+    return cudaGetLastError();
+}
+
+__global__ void k_w72_build_fused_prep_w(__nv_bfloat16* __restrict__ dst,
+                                         const __nv_bfloat16* __restrict__ wkv,
+                                         const __nv_bfloat16* __restrict__ wgate,
+                                         const __nv_bfloat16* __restrict__ widx,
+                                         int n_kv, int n_gate, int n_idx, int K) {
+    const int n_tot = n_kv + n_gate + n_idx;
+    const size_t total = (size_t)n_tot * (size_t)K;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)gridDim.x * blockDim.x) {
+        const int r = (int)(i / (size_t)K);
+        const int c = (int)(i - (size_t)r * (size_t)K);
+        if (r < n_kv) {
+            dst[i] = wkv[(size_t)r * (size_t)K + c];
+        } else if (r < n_kv + n_gate) {
+            dst[i] = wgate[(size_t)(r - n_kv) * (size_t)K + c];
+        } else {
+            const float v = __bfloat162float(widx[(size_t)(r - n_kv - n_gate) * (size_t)K + c]);
+            dst[i] = __float2bfloat16_rn(v * (1.f / 64.f));
+        }
+    }
+}
+
+__global__ void k_w72_split_prep_fused(const float* __restrict__ src,
+                                       float* __restrict__ cval,
+                                       float* __restrict__ cgate,
+                                       float* __restrict__ iw,
+                                       int M, int n_tot, int n_kv, int n_gate, int n_idx) {
+    const int r = blockIdx.x;
+    if (r >= M) return;
+    const float* srow = src + (size_t)r * (size_t)n_tot;
+    const int tid = threadIdx.x;
+    const float4* s4 = reinterpret_cast<const float4*>(srow);
+    float4* cv4 = reinterpret_cast<float4*>(cval + (size_t)r * (size_t)n_kv);
+    if (tid < (n_kv >> 2)) cv4[tid] = s4[tid];
+    if (cgate && n_gate > 0 && tid >= 128 && tid < 128 + (n_gate >> 2)) {
+        float4* cg4 = reinterpret_cast<float4*>(cgate + (size_t)r * (size_t)n_gate);
+        const int j = tid - 128;
+        cg4[j] = s4[(n_kv >> 2) + j];
+    }
+    if (iw && n_idx > 0 && tid < (n_idx >> 2)) {
+        float4* iw4 = reinterpret_cast<float4*>(iw + (size_t)r * (size_t)n_idx);
+        iw4[tid] = s4[((n_kv + n_gate) >> 2) + tid];
+    }
+}
+
 cudaError_t NsaMhcState::v2_attn_prep_rest(int layer_id, const LayerAttnWeights& attn,
                                            Fp8GemmWorkspace& ws, int chunk_start, int tp_rank,
                                            int local_valid, int local_pad, bool keys_only,
                                            const __nv_bfloat16* x_local, cudaStream_t s,
-                                           int local_row_off) {
+                                           int local_row_off, int idx_skip_local) {
     if (!impl_ || local_valid < 0 || local_pad < local_valid || local_row_off < 0 ||
         local_row_off + local_valid > impl_->v2.local_cap ||
         (local_valid && !x_local)) return cudaErrorInvalidValue;
@@ -5990,9 +6884,89 @@ cudaError_t NsaMhcState::v2_attn_prep_rest(int layer_id, const LayerAttnWeights&
     float* iw_dst = im->d_iw_ + (size_t)local_row_off * INDEX_HEADS;
     float* cval_dst = im->v2.cval_local + (size_t)local_row_off * HEAD_DIM;
     float* cgate_dst = im->v2.cgate_local + (size_t)local_row_off * HEAD_DIM;
+    // Wave 73: Post-state clip (e.g. L20 last_chunk) still projects comp_wkv
+    // across all local_valid rows, while indexer projections (idx_wq_b,
+    // iq RoPE/FP4, idx_weights_proj) only need the retained suffix
+    // [idx_skip_local, local_valid), packed compactly at iq_dst/iw_dst offset 0.
+    const bool clip_idx = (idx_skip_local > 0 && idx_skip_local < local_valid &&
+                           im->v2.rank_map.balanced);
+    const int idx_off = clip_idx ? idx_skip_local : 0;
+    const int idx_rows = clip_idx ? (local_valid - idx_skip_local) : local_valid;
     cudaError_t e = cudaSuccess;
     if (local_valid > 0) {
-        if (attn.has_compressor) {
+        if (im->v2.qr_norm_pending) {
+            im->v2.qr_norm_pending = 0;
+            if (!keys_only) {
+                const int fpk_mode = w73_fuse_prep_kv_mode();
+                const bool emit_qr_lt = (fpk_mode == 2 && !clip_idx && local_valid > 64 &&
+                                         (local_valid & 127) == 0 && local_row_off == 0 &&
+                                         ws.act_fp8_buf() && ws.act_scale_buf() && ws.act_lt_scale_buf());
+                if (emit_qr_lt) {
+                    k_v2_qr_norm_quant_lt<true><<<local_valid, 256, 0, s>>>(
+                        im->d_qkv_a_, attn.q_norm, qr_dst,
+                        ws.act_fp8_buf(), ws.act_scale_buf(), ws.act_lt_scale_buf(), local_valid);
+                    im->v2.qr_fp8_lt_rows = local_valid;
+                } else {
+                    k_v2_qr_norm_quant_lt<false><<<local_valid, 256, 0, s>>>(
+                        im->d_qkv_a_, attn.q_norm, qr_dst,
+                        nullptr, nullptr, nullptr, local_valid);
+                }
+                e = cudaGetLastError();
+                if (e != cudaSuccess) return e;
+            }
+        }
+        static const bool w72_fuse_prep = [] {
+            const char* v = std::getenv("DSV41_W72_FUSE_PREP_GEMM");
+            return v && v[0] == '1' && !v[1];
+        }();
+        bool fused_x_done = false;
+        const bool can_fuse = w72_fuse_prep && !clip_idx && attn.has_compressor && attn.comp_wkv &&
+                              im->d_og_ && local_valid >= 64 && layer_id >= 0 && layer_id < 40 &&
+                              ((ratio == 2 && attn.comp_wgate != nullptr) ||
+                               (attn.has_indexer && !keys_only && attn.idx_weights_proj != nullptr));
+        if (can_fuse) {
+            auto& fp = im->v2.fused_prep[layer_id];
+            const __nv_bfloat16* want_g = (ratio == 2) ? attn.comp_wgate : nullptr;
+            const __nv_bfloat16* want_i = attn.has_indexer ? attn.idx_weights_proj : nullptr;
+            const int n_kv = HEAD_DIM;
+            const int n_gate = want_g ? HEAD_DIM : 0;
+            const int n_idx = want_i ? INDEX_HEADS : 0;
+            const int n_tot = n_kv + n_gate + n_idx;
+            if (!fp.w || fp.k_ptr != attn.comp_wkv || fp.g_ptr != want_g || fp.i_ptr != want_i || fp.n_tot != n_tot) {
+                if (fp.w) { cudaFree(fp.w); fp.w = nullptr; }
+                const size_t bytes = (size_t)n_tot * (size_t)HIDDEN_DIM * sizeof(__nv_bfloat16);
+                if (cudaMalloc(&fp.w, bytes) == cudaSuccess) {
+                    k_w72_build_fused_prep_w<<<256, 256, 0, s>>>(
+                        fp.w, attn.comp_wkv, want_g, want_i, n_kv, n_gate, n_idx, HIDDEN_DIM);
+                    e = cudaGetLastError();
+                    if (e != cudaSuccess) return e;
+                    fp.k_ptr = attn.comp_wkv;
+                    fp.g_ptr = want_g;
+                    fp.i_ptr = want_i;
+                    fp.n_tot = n_tot;
+                    fp.has_gate = (n_gate > 0);
+                    fp.has_idx = (n_idx > 0);
+                }
+            }
+            if (fp.w) {
+                float* tmp_f32 = reinterpret_cast<float*>(im->d_og_);
+                e = gemm_bf16_f32_v2(ws.cublas(), x_local, fp.w, tmp_f32,
+                                     local_valid, fp.n_tot, HIDDEN_DIM, 1.f, s);
+                if (e != cudaSuccess) return e;
+                k_w72_split_prep_fused<<<local_valid, 256, 0, s>>>(
+                    tmp_f32, cval_dst,
+                    fp.has_gate ? cgate_dst : nullptr,
+                    (fp.has_idx && !keys_only) ? iw_dst : nullptr,
+                    local_valid, fp.n_tot, n_kv, n_gate, n_idx);
+                e = cudaGetLastError();
+                if (e != cudaSuccess) return e;
+                if (ratio == 2 && !fp.has_gate) {
+                    cudaMemsetAsync(cgate_dst, 0, (size_t)local_valid * HEAD_DIM * sizeof(float), s);
+                }
+                fused_x_done = true;
+            }
+        }
+        if (attn.has_compressor && !fused_x_done) {
             if (!attn.comp_wkv) return cudaErrorInvalidValue;
             e = gemm_bf16_f32_v2(ws.cublas(), x_local, attn.comp_wkv, cval_dst,
                                  local_valid, HEAD_DIM, HIDDEN_DIM, 1.f, s);
@@ -6005,18 +6979,29 @@ cudaError_t NsaMhcState::v2_attn_prep_rest(int layer_id, const LayerAttnWeights&
                 cudaMemsetAsync(cgate_dst, 0, (size_t)local_valid * HEAD_DIM * sizeof(float), s);
             }
         }
-        if (attn.has_indexer && !keys_only) {
+        if (attn.has_indexer && !keys_only && idx_rows > 0) {
             if (!attn.idx_wq_b.weight || !attn.idx_weights_proj) return cudaErrorInvalidValue;
-            e = ws.gemm_bf16_out(qr_dst, attn.idx_wq_b, iq_dst, local_valid, s);
+            const __nv_bfloat16* qr_idx = qr_dst + (size_t)idx_off * Q_LORA_RANK;
+            const __nv_bfloat16* x_idx = x_local + (size_t)idx_off * HIDDEN_DIM;
+            if (!clip_idx && local_row_off == 0 && im->v2.qr_fp8_lt_rows == idx_rows) {
+                e = ws.gemm_bf16_out_reuse_lt(attn.idx_wq_b, iq_dst, idx_rows, s);
+            } else {
+                im->v2.qr_fp8_lt_rows = 0;
+                im->v2.qr_fp8_lt_gemm_m = 0;
+                e = ws.gemm_bf16_out(qr_idx, attn.idx_wq_b, iq_dst, idx_rows, s);
+            }
             if (e != cudaSuccess) return e;
-            const long long iq_groups = (long long)local_valid * INDEX_HEADS * (INDEX_HEAD_DIM / 32);
-            V2RowPos iq_rp = v2_row_pos_for(im->v2.rank_map, chunk_start, rank,
-                                            chunk_start + rank, 4);
+            const long long iq_groups = (long long)idx_rows * INDEX_HEADS * (INDEX_HEAD_DIM / 32);
+            const int idx_chunk_start = chunk_start + 4 * idx_off;
+            V2RowPos iq_rp = v2_row_pos_for(im->v2.rank_map, idx_chunk_start, rank,
+                                            idx_chunk_start + rank, 4);
             k_iq_rope_fp4_fused<<<(int)((iq_groups + 7) / 8), 256, 0, s>>>(
-                iq_dst, freq, local_valid, chunk_start + rank, nullptr, -1, 4, iq_rp);
-            e = gemm_bf16_f32_v2(ws.cublas(), x_local, attn.idx_weights_proj, iw_dst,
-                                 local_valid, INDEX_HEADS, HIDDEN_DIM, 1.f / 64.f, s);
-            if (e != cudaSuccess) return e;
+                iq_dst, freq, idx_rows, idx_chunk_start + rank, nullptr, -1, 4, iq_rp);
+            if (!fused_x_done || !im->v2.fused_prep[layer_id].has_idx) {
+                e = gemm_bf16_f32_v2(ws.cublas(), x_idx, attn.idx_weights_proj, iw_dst,
+                                     idx_rows, INDEX_HEADS, HIDDEN_DIM, 1.f / 64.f, s);
+                if (e != cudaSuccess) return e;
+            }
         }
     }
     if (attn.has_compressor && local_pad > local_valid &&
@@ -6031,7 +7016,8 @@ cudaError_t NsaMhcState::v2_attn_prep_rest(int layer_id, const LayerAttnWeights&
 
 cudaError_t NsaMhcState::v2_attn_wq_b(int layer_id, const LayerAttnWeights& attn,
                                       Fp8GemmWorkspace& ws, int chunk_start, int tp_rank,
-                                      int local_valid, cudaStream_t s, int local_row_off) {
+                                      int local_valid, cudaStream_t s, int local_row_off,
+                                      bool qr_reuse) {
     if (!impl_ || local_valid < 0 || local_row_off < 0 ||
         local_row_off + local_valid > impl_->v2.local_cap)
         return cudaErrorInvalidValue;
@@ -6050,7 +7036,9 @@ cudaError_t NsaMhcState::v2_attn_wq_b(int layer_id, const LayerAttnWeights& attn
     if (local_row_off + gemm_m > impl_->v2.local_cap ||
         (size_t)gemm_m * NUM_HEADS * HEAD_DIM > im->attn_out_elems)
         return cudaErrorInvalidValue;
-    if (gemm_m > local_valid)
+    const bool qr_lt_hit = (local_row_off == 0 && im->v2.qr_fp8_lt_rows == local_valid &&
+                            (gemm_m == local_valid || im->v2.qr_fp8_lt_gemm_m == gemm_m));
+    if (gemm_m > local_valid && !qr_lt_hit)
         cudaMemsetAsync(const_cast<__nv_bfloat16*>(qr) + (size_t)local_valid * Q_LORA_RANK, 0,
                         (size_t)(gemm_m - local_valid) * Q_LORA_RANK * 2, s);
     V2RowPos attn_rp = v2_row_pos_for(im->v2.rank_map, chunk_start, tp_rank,
@@ -6060,15 +7048,21 @@ cudaError_t NsaMhcState::v2_attn_wq_b(int layer_id, const LayerAttnWeights& attn
                            im->cur_comp_kv_fp4(bank) && im->v2.win_fp4;
     const bool use_wqbq = use_kvfp4 && pf_wqb_nvf4_q_enabled() && attn.pf_dense_fp4 &&
                           attn.pf_dense_fp4->active && q_buf;
+    im->v2.qr_fp8_lt_rows = 0;
+    im->v2.qr_fp8_lt_gemm_m = 0;
     cudaError_t e;
     if (use_wqbq)
         e = v2_pf_dense::pf_dense_wqb_nvf4_q(attn.pf_dense_fp4->wq_b, qr,
                                              reinterpret_cast<uint8_t*>(q_buf),
                                              local_valid, ws.act_fp8_buf(), freq, attn_rp, s);
+    else if (local_valid > 64 && attn.pf_dense_fp4 && attn.pf_dense_fp4->active)
+        e = v2_pf_dense::pf_dense_gemm_bf16(attn.pf_dense_fp4->wq_b, qr, q_buf, local_valid, ws.act_fp8_buf(), s);
+    else if (qr_lt_hit && !checkpoint_prefill)
+        e = ws.gemm_bf16_out_reuse_lt(attn.wq_b_full, q_buf, gemm_m, s);
+    else if (qr_reuse && gemm_m == local_valid && !checkpoint_prefill)
+        e = ws.gemm_bf16_out_reuse(attn.wq_b_full, q_buf, gemm_m, s);
     else
-        e = (local_valid > 64 && attn.pf_dense_fp4 && attn.pf_dense_fp4->active)
-            ? v2_pf_dense::pf_dense_gemm_bf16(attn.pf_dense_fp4->wq_b, qr, q_buf, local_valid, ws.act_fp8_buf(), s)
-            : ws.gemm_bf16_out(qr, attn.wq_b_full, q_buf, gemm_m, s);
+        e = ws.gemm_bf16_out(qr, attn.wq_b_full, q_buf, gemm_m, s);
     if (e != cudaSuccess) return e;
     return cudaGetLastError();
 }
@@ -6108,6 +7102,16 @@ cudaError_t NsaMhcState::v2_comp_unpack4(int ratio, int M, int M_pad, cudaStream
         dst_row_off < 0 || src_row_off < 0 || src_row_off + M > impl_->v2.max_rows_pad ||
         (ratio != 1 && ratio != 2))
         return cudaErrorInvalidValue;
+    Impl* im = impl_;
+    if (w73_fuse_state_mode() >= 2 && !im->v2_verify_save_kv && !w72_nvfp4_kv_enabled() &&
+        !pf_attn_kvfp4_enabled() && dst_row_off == 0 && src_row_off == 0 &&
+        M <= im->v2.max_rows_pad) {
+        im->v2.comp_ag_packed_rows = M;
+        im->v2.comp_ag_packed_ratio = ratio;
+        return cudaSuccess;
+    }
+    im->v2.comp_ag_packed_rows = 0;
+    im->v2.comp_ag_packed_ratio = 0;
     if (src_row_off == 0) {
         k_v2_comp_unpack4<<<M, 128, 0, s>>>(static_cast<const uint8_t*>(impl_->v2.ag_full),
             impl_->d_cval_, ratio == 2 ? impl_->d_cgate_ : nullptr, M, ratio, dst_row_off);
@@ -6197,6 +7201,73 @@ cudaError_t NsaMhcState::v2_attn_state(int layer_id, const LayerAttnWeights& att
     // 2. Compressor / compressed KV and index K persistence.
     if (attn.has_compressor) {
         const int bank = layer_kv_bank(layer_id);
+        const int pending_rows = im->v2.comp_ag_packed_rows;
+        const int pending_ratio = im->v2.comp_ag_packed_ratio;
+        const bool use_packed_ag = (pending_rows == M &&
+                                    pending_ratio == ratio &&
+                                    cval_row_off == 0 && im->v2.ag_full != nullptr);
+        im->v2.comp_ag_packed_rows = 0;
+        im->v2.comp_ag_packed_ratio = 0;
+        if (pending_rows > 0 && !use_packed_ag) return cudaErrorInvalidValue;
+        if (w73_fuse_state_mode() >= 1 && !w72_nvfp4_kv_enabled() && !kvfp4_layer &&
+            bank >= 0 && (ratio == 1 || ratio == 2)) {
+            const int g0 = (ratio == 2) ? (chunk_start / 2) : chunk_start;
+            const int n_out = (ratio == 2) ? (((chunk_start + M) / 2) - (chunk_start / 2)) : M;
+            if (n_out > 0) {
+                if (use_packed_ag) {
+                    k_w73_pool_comp_rmsnorm_packed<<<n_out, 256, 0, s>>>(
+                        static_cast<const float*>(im->v2.ag_full),
+                        ratio == 2 && (attn.comp_wgate != nullptr),
+                        attn.comp_norm, im->d_latent_, im->cur_kv_tail(), im->cur_score_tail(),
+                        chunk_start, n_out, g0, ratio, bank);
+                } else {
+                    k_w73_pool_comp_rmsnorm<<<n_out, 256, 0, s>>>(
+                        cval, ratio == 2 ? cgate : nullptr, attn.comp_norm,
+                        im->d_latent_, im->cur_kv_tail(), im->cur_score_tail(),
+                        chunk_start, n_out, g0, ratio, bank);
+                }
+                e = cudaGetLastError();
+                if (e != cudaSuccess) return e;
+            }
+            if (ratio == 2 && bank < 3) {
+                if (use_packed_ag) {
+                    k_w73_pool_comp_update_tail_packed<<<(HEAD_DIM + 127) / 128, 128, 0, s>>>(
+                        static_cast<const float*>(im->v2.ag_full),
+                        attn.comp_wgate != nullptr,
+                        im->cur_kv_tail(), im->cur_score_tail(), chunk_start, M, bank);
+                } else {
+                    k_pool_comp_update_tail<<<(HEAD_DIM + 127) / 128, 128, 0, s>>>(
+                        cval, attn.comp_wgate ? cgate : nullptr,
+                        im->cur_kv_tail(), im->cur_score_tail(), chunk_start, M, bank);
+                }
+                e = cudaGetLastError();
+                if (e != cudaSuccess) return e;
+            }
+            if (n_out > 0) {
+                if (attn.has_indexer && attn.owns_index_k) {
+                    e = gemm_bf16_bf16_v2(ws.cublas(), im->d_latent_, attn.idx_wk, im->d_ik_,
+                                          n_out, INDEX_HEAD_DIM, HEAD_DIM, s);
+                    if (e != cudaSuccess) return e;
+                    k_w73_ik_norm_rope_fp4_store<<<n_out, 128, 0, s>>>(
+                        im->d_ik_, attn.idx_k_norm, im->d_freqs_[1],
+                        im->cur_index_k(bank), im->cur_index_nib(bank), im->cur_index_scale(bank),
+                        n_out, g0, ratio);
+                    e = cudaGetLastError();
+                    if (e != cudaSuccess) return e;
+                }
+                k_w73_latent_rope_fp4_store<<<n_out, 256, 0, s>>>(
+                    im->d_latent_, im->d_freqs_[1], im->cur_comp_kv(bank), n_out, g0, ratio);
+                e = cudaGetLastError();
+                if (e != cudaSuccess) return e;
+            }
+            return cudaGetLastError();
+        }
+        if (use_packed_ag) {
+            k_v2_comp_unpack4<<<M, 128, 0, s>>>(static_cast<const uint8_t*>(im->v2.ag_full),
+                im->d_cval_, ratio == 2 ? im->d_cgate_ : nullptr, M, ratio, 0);
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
+        }
         int32_t* grp_pos = reinterpret_cast<int32_t*>(im->d_og_);
         k_group_positions<<<(M + 127) / 128, 128, 0, s>>>(grp_pos, M, ratio, chunk_start, nullptr);
         k_pool_comp_prefill_rows<<<dim3(M, (HEAD_DIM + 127) / 128), 128, 0, s>>>(
@@ -6223,9 +7294,13 @@ cudaError_t NsaMhcState::v2_attn_state(int layer_id, const LayerAttnWeights& att
         }
         nsa_detail::launch_rope_tail64(im->d_latent_, im->d_freqs_[1], M, 1, HEAD_DIM,
                                        0, 1, grp_pos, false, s, false);
-        // Wave 15: build the 288 B/row NVFP4 shadow before in-place FP4 rounding so the
+        // Wave 15 / Wave 72: build the 288 B/row NVFP4 shadow before in-place FP4 rounding so the
         // shadow nibbles/scales match d_comp_kv_[bank] bit-for-bit.
-        if (kvfp4_layer && bank >= 0 && im->cur_comp_kv_fp4(bank)) {
+        if (w72_nvfp4_kv_enabled() && !im->v2_verify_save_kv && bank >= 0 && im->cur_comp_kv_fp4(bank)) {
+            e = w72_kv::launch_pack_kv_comp_nvfp4_288(im->d_latent_, im->cur_comp_kv_fp4(bank),
+                                                      M, s, HEAD_DIM, ratio, chunk_start);
+            if (e != cudaSuccess) return e;
+        } else if (kvfp4_layer && bank >= 0 && im->cur_comp_kv_fp4(bank)) {
             e = sp64::kvfp4::quantize_comp_kv_fp4(im->d_latent_, im->cur_comp_kv_fp4(bank),
                                                   M, ratio, chunk_start, s);
             if (e != cudaSuccess) return e;
@@ -6263,7 +7338,8 @@ NsaMhcState::V2IndexView NsaMhcState::v2_index_view(int layer_id) const {
 cudaError_t NsaMhcState::v2_index_legacy(int layer_id, const LayerAttnWeights& attn,
                                          int chunk_start, int tp_rank, int M, int local_valid,
                                          bool keys_only, bool index_bound, cudaStream_t s,
-                                         int row_skip, int full_end, int local_row_off) {
+                                         int row_skip, int full_end, int local_row_off,
+                                         int topk_row_off) {
     if (!impl_) return cudaErrorInvalidValue;
     if (checkpoint_prefill) return cudaErrorInvalidValue;
     if (!attn.has_indexer || keys_only || local_valid <= 0) return cudaSuccess;
@@ -6271,7 +7347,9 @@ cudaError_t NsaMhcState::v2_index_legacy(int layer_id, const LayerAttnWeights& a
     const int ratio = attn.compress_ratio;
     const int bank = layer_kv_bank(layer_id);
     if (bank < 0 || !im->cur_index_k(bank)) return cudaErrorInvalidValue;
-    if (local_row_off < 0 || local_row_off + local_valid > im->v2.local_cap)
+    const int topk_off = (topk_row_off >= 0) ? topk_row_off : local_row_off;
+    if (local_row_off < 0 || local_row_off + local_valid > im->v2.local_cap ||
+        topk_off < 0 || topk_off + local_valid > im->v2.local_cap)
         return cudaErrorInvalidValue;
     const int mask_bytes = sp_mask_bytes(full_end >= 0 ? full_end : chunk_start + M);
     const bool source = (layer_id == CANDIDATE_SOURCE_L);
@@ -6282,7 +7360,7 @@ cudaError_t NsaMhcState::v2_index_legacy(int layer_id, const LayerAttnWeights& a
                            : im->d_cand_mask_ + (size_t)row_skip * mask_bytes;
     const __nv_bfloat16* iq = im->d_iq_ + (size_t)local_row_off * INDEX_HEADS * INDEX_HEAD_DIM;
     const float* iw = im->d_iw_ + (size_t)local_row_off * INDEX_HEADS;
-    int32_t* topk = im->d_topk_idxs_ + (size_t)local_row_off * INDEX_TOPK;
+    int32_t* topk = im->d_topk_idxs_ + (size_t)topk_off * INDEX_TOPK;
     const size_t scratch_bytes = im->attn_out_elems * sizeof(__nv_bfloat16);
     cudaError_t e = select_index_rows(panel, layer_id, ratio, im->max_seq_len, nullptr,
                                       iq, iw, im->cur_index_k(bank), nullptr,
@@ -6302,9 +7380,11 @@ cudaError_t NsaMhcState::v2_index_legacy(int layer_id, const LayerAttnWeights& a
 cudaError_t NsaMhcState::v2_attn_apply(int layer_id, const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
                                        int chunk_start, int tp_rank, int local_valid,
                                        __nv_bfloat16* out_local, cudaStream_t s, int local_row_off,
-                                       bool q_precomputed) {
+                                       bool q_precomputed, int topk_row_off) {
+    const int ids_off = (topk_row_off >= 0) ? topk_row_off : local_row_off;
     if (!impl_ || local_valid < 0 || local_row_off < 0 ||
-        local_row_off + local_valid > impl_->v2.local_cap)
+        local_row_off + local_valid > impl_->v2.local_cap ||
+        ids_off < 0 || ids_off + local_valid > impl_->v2.local_cap)
         return cudaErrorInvalidValue;
     if (local_valid == 0) return cudaSuccess;
     if (!out_local || !attn.wq_b_full.weight || !attn.wo_a_full.weight || !attn.wo_b_full.weight)
@@ -6314,18 +7394,28 @@ cudaError_t NsaMhcState::v2_attn_apply(int layer_id, const LayerAttnWeights& att
     const int ratio = attn.compress_ratio;
     const int bank = layer_kv_bank(layer_id);
     const float* freq = (ratio > 0) ? im->d_freqs_[1] : im->d_freqs_[0];
-    __nv_bfloat16* q_buf = im->d_attn_out_;
+    __nv_bfloat16* q_buf = q_precomputed
+        ? (im->d_attn_out_ + (size_t)local_row_off * NUM_HEADS * HEAD_DIM)
+        : im->d_attn_out_;
     const __nv_bfloat16* qr = im->d_qr_ + (size_t)local_row_off * Q_LORA_RANK;
-    if ((size_t)local_valid * NUM_HEADS * HEAD_DIM > im->attn_out_elems)
-        return cudaErrorInvalidValue;
     const int gemm_m = v2_prefill_gemm_pad(local_valid);
-    if (local_row_off + gemm_m > impl_->v2.local_cap ||
-        (size_t)gemm_m * NUM_HEADS * HEAD_DIM > im->attn_out_elems)
-        return cudaErrorInvalidValue;
-    if (!q_precomputed && gemm_m > local_valid)
+    if (q_precomputed) {
+        if ((size_t)(local_row_off + local_valid) * NUM_HEADS * HEAD_DIM > im->attn_out_elems)
+            return cudaErrorInvalidValue;
+    } else {
+        if ((size_t)local_valid * NUM_HEADS * HEAD_DIM > im->attn_out_elems)
+            return cudaErrorInvalidValue;
+        if (local_row_off + gemm_m > impl_->v2.local_cap ||
+            (size_t)gemm_m * NUM_HEADS * HEAD_DIM > im->attn_out_elems)
+            return cudaErrorInvalidValue;
+    }
+    const bool qr_lt_hit_app = (!q_precomputed && local_row_off == 0 &&
+                                im->v2.qr_fp8_lt_rows == local_valid &&
+                                (gemm_m == local_valid || im->v2.qr_fp8_lt_gemm_m == gemm_m));
+    if (!q_precomputed && gemm_m > local_valid && !qr_lt_hit_app)
         cudaMemsetAsync(const_cast<__nv_bfloat16*>(qr) + (size_t)local_valid * Q_LORA_RANK, 0,
                         (size_t)(gemm_m - local_valid) * Q_LORA_RANK * 2, s);
-    const int32_t* ids = (ratio > 0) ? im->d_topk_idxs_ + (size_t)local_row_off * INDEX_TOPK : nullptr;
+    const int32_t* ids = (ratio > 0) ? im->d_topk_idxs_ + (size_t)ids_off * INDEX_TOPK : nullptr;
     V2RowPos attn_rp = v2_row_pos_for(im->v2.rank_map, chunk_start, tp_rank,
                                       chunk_start + tp_rank, 4);
     static const int pf_woa_fp4_max_l = [] {
@@ -6339,18 +7429,43 @@ cudaError_t NsaMhcState::v2_attn_apply(int layer_id, const LayerAttnWeights& att
                            im->cur_comp_kv_fp4(bank) && im->v2.win_fp4;
     const bool use_wqbq = use_kvfp4 && pf_wqb_nvf4_q_enabled() && attn.pf_dense_fp4 &&
                           attn.pf_dense_fp4->active && q_buf;
+    static const bool apply_prof = [] {
+        const char* v = std::getenv("DSV41_W72_APPLY_PROF");
+        return v && v[0] == '1' && !v[1];
+    }();
+    static cudaEvent_t ap_ev[5] = {};
+    static bool ap_init = false;
+    static double ap_wqb = 0.0, ap_sp64 = 0.0, ap_woa = 0.0, ap_wob = 0.0;
+    static int ap_cnt = 0;
+    const bool do_ap = apply_prof && tp_rank == 0 && local_valid >= 2048;
+    if (do_ap && !ap_init) {
+        for (int i = 0; i < 5; ++i) cudaEventCreate(&ap_ev[i]);
+        ap_init = true;
+    }
+    if (do_ap) cudaEventRecord(ap_ev[0], s);
     cudaError_t e = cudaSuccess;
     if (!q_precomputed) {
+        const bool qr_lt_hit = qr_lt_hit_app;
+        im->v2.qr_fp8_lt_rows = 0;
+        im->v2.qr_fp8_lt_gemm_m = 0;
         if (use_wqbq)
             e = v2_pf_dense::pf_dense_wqb_nvf4_q(attn.pf_dense_fp4->wq_b, qr,
                                                  reinterpret_cast<uint8_t*>(q_buf),
                                                  local_valid, ws.act_fp8_buf(), freq, attn_rp, s);
+        else if (local_valid > 64 && attn.pf_dense_fp4 && attn.pf_dense_fp4->active)
+            e = v2_pf_dense::pf_dense_gemm_bf16(attn.pf_dense_fp4->wq_b, qr, q_buf, local_valid, ws.act_fp8_buf(), s);
+        else if (qr_lt_hit && !checkpoint_prefill)
+            e = ws.gemm_bf16_out_reuse_lt(attn.wq_b_full, q_buf, gemm_m, s);
         else
-            e = (local_valid > 64 && attn.pf_dense_fp4 && attn.pf_dense_fp4->active)
-                ? v2_pf_dense::pf_dense_gemm_bf16(attn.pf_dense_fp4->wq_b, qr, q_buf, local_valid, ws.act_fp8_buf(), s)
-                : ws.gemm_bf16_out(qr, attn.wq_b_full, q_buf, gemm_m, s);
+            e = ws.gemm_bf16_out(qr, attn.wq_b_full, q_buf, gemm_m, s);
         if (e != cudaSuccess) return e;
+    } else {
+        im->v2.qr_fp8_lt_rows = 0;
+        im->v2.qr_fp8_lt_gemm_m = 0;
     }
+    if (do_ap) cudaEventRecord(ap_ev[1], s);
+    const bool use_w72_nvfp4 = w72_nvfp4_kv_enabled() && !im->v2_verify_save_kv &&
+                               ratio > 0 && bank >= 0 && im->cur_comp_kv_fp4(bank) != nullptr;
     const __nv_bfloat16* cache = (ratio > 0 && bank >= 0) ? im->cur_comp_kv(bank) : im->v2.kv_full;
     const float* sink = attn.attn_sink_full ? attn.attn_sink_full : attn.attn_sink;
     bool wo_b_done = false;
@@ -6371,6 +7486,7 @@ cudaError_t NsaMhcState::v2_attn_apply(int layer_id, const LayerAttnWeights& att
                 q_buf, im->v2.win, cache, ids, sink, freq,
                 local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
         if (e != cudaSuccess) return e;
+        if (do_ap) cudaEventRecord(ap_ev[2], s);
         // Wave 21: wo_a directly emits quantized MXFP4 og into the (otherwise
         // unused 67 MB BF16) d_og_ scratch, feeding wo_b MXFP4 with zero
         // BF16 og round trip and no separate activation quantization kernel.
@@ -6380,6 +7496,7 @@ cudaError_t NsaMhcState::v2_attn_apply(int layer_id, const LayerAttnWeights& att
                                                       ws.act_fp8_buf(), ws.act_scale_buf(),
                                                       og_q4, og_s4, local_valid, O_GROUPS, s);
         if (e != cudaSuccess) return e;
+        if (do_ap) cudaEventRecord(ap_ev[3], s);
         e = v2_pf_dense::pf_dense_mxfp4_gemm(og_q4, og_s4,
                                              (O_GROUPS * O_LORA_RANK) / 2,
                                              (O_GROUPS * O_LORA_RANK) / 32,
@@ -6395,29 +7512,209 @@ cudaError_t NsaMhcState::v2_attn_apply(int layer_id, const LayerAttnWeights& att
             e = sp64::kvfp4::sparse_attn_p64_fused_kvfp4_map<true, true, false>(
                 q_buf, im->v2.win_fp4, im->cur_comp_kv_fp4(bank), ids, sink, freq,
                 local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
+        else if (use_w72_nvfp4)
+            e = sp64::sparse_attn_p64_fused_fp8_map<true, true, true, true>(
+                q_buf, im->v2.win, reinterpret_cast<const __nv_bfloat16*>(im->cur_comp_kv_fp4(bank)),
+                ids, sink, freq, local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
         else
-            e = sp64::sparse_attn_p64_fused_fp8_map<true, true>(
+            e = sp64::sparse_attn_p64_fused_fp8_map<true, true, true>(
                 q_buf, im->v2.win, cache, ids, sink, freq,
                 local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
         if (e != cudaSuccess) return e;
-        e = ws.grouped_woa_prequant_lt_bf16(attn.wo_a_full, ws.act_scale_buf(), im->d_og_,
-                                            local_valid, O_GROUPS, s);
+        if (do_ap) cudaEventRecord(ap_ev[2], s);
+        static const bool w72_woa_fp8_out = [] {
+            const char* v = std::getenv("DSV41_W72_WOA_FP8_OUT");
+            return !v || !*v || std::atoi(v) != 0;
+        }();
+        const int woa_min_m = (w73_tail_opt_on() && w73_pf_any_m_on()) ? 96 : 128;
+        const bool try_woa_fp8 = w72_woa_fp8_out && !checkpoint_prefill &&
+                                 ((local_valid & 127) == 0 || (w73_pf_any_m_on() && local_valid >= woa_min_m)) &&
+                                 O_GROUPS == 8 && !(attn.pf_dense_fp4 && attn.pf_dense_fp4->active);
+        if (try_woa_fp8) {
+            uint8_t* og_fp8 = reinterpret_cast<uint8_t*>(im->d_og_);
+            uint8_t* sd_tmp = og_fp8 + (size_t)local_valid * (O_GROUPS * O_LORA_RANK);
+            e = ws.grouped_woa_prequant_lt_fp8(attn.wo_a_full, ws.act_scale_buf(),
+                                               og_fp8, sd_tmp, local_valid, O_GROUPS, s);
+            if (e == cudaSuccess) {
+                if (do_ap) cudaEventRecord(ap_ev[3], s);
+                e = ws.gemm_prequant_lt_bf16_out(og_fp8, nullptr, attn.wo_b_full,
+                                                 out_local, local_valid, s);
+                if (e != cudaSuccess) return e;
+                wo_b_done = true;
+            } else {
+                e = ws.grouped_woa_prequant_lt_bf16(attn.wo_a_full, ws.act_scale_buf(), im->d_og_,
+                                                    local_valid, O_GROUPS, s);
+            }
+        } else {
+            e = ws.grouped_woa_prequant_lt_bf16(attn.wo_a_full, ws.act_scale_buf(), im->d_og_,
+                                                local_valid, O_GROUPS, s);
+        }
     } else {
-        e = sp64::sparse_attn_p64_fused_fp8_map<false, true>(
-            q_buf, im->v2.win, cache, ids, sink, freq,
-            local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
+        if (use_w72_nvfp4)
+            e = sp64::sparse_attn_p64_fused_fp8_map<false, true, true, true>(
+                q_buf, im->v2.win, reinterpret_cast<const __nv_bfloat16*>(im->cur_comp_kv_fp4(bank)),
+                ids, sink, freq, local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
+        else
+            e = sp64::sparse_attn_p64_fused_fp8_map<false, true, true>(
+                q_buf, im->v2.win, cache, ids, sink, freq,
+                local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
         if (e != cudaSuccess) return e;
+        if (do_ap) cudaEventRecord(ap_ev[2], s);
         e = ws.grouped_woa_prequant_bf16(attn.wo_a_full, im->d_og_, local_valid, O_GROUPS, s);
     }
     if (e != cudaSuccess) return e;
     if (!wo_b_done) {
+        if (do_ap) cudaEventRecord(ap_ev[3], s);
         if (local_valid > 64 && attn.pf_dense_fp4 && attn.pf_dense_fp4->active)
             e = v2_pf_dense::pf_dense_gemm_bf16(attn.pf_dense_fp4->wo_b, im->d_og_, out_local, local_valid, ws.act_fp8_buf(), s);
         else
             e = ws.gemm_bf16_out(im->d_og_, attn.wo_b_full, out_local, local_valid, s);
         if (e != cudaSuccess) return e;
     }
+    if (do_ap) {
+        cudaEventRecord(ap_ev[4], s);
+        cudaEventSynchronize(ap_ev[4]);
+        float t0 = 0.f, t1 = 0.f, t2 = 0.f, t3 = 0.f;
+        cudaEventElapsedTime(&t0, ap_ev[0], ap_ev[1]);
+        cudaEventElapsedTime(&t1, ap_ev[1], ap_ev[2]);
+        cudaEventElapsedTime(&t2, ap_ev[2], ap_ev[3]);
+        cudaEventElapsedTime(&t3, ap_ev[3], ap_ev[4]);
+        ap_wqb += t0; ap_sp64 += t1; ap_woa += t2; ap_wob += t3; ++ap_cnt;
+        if (layer_id == 20 || layer_id == 39) {
+            fprintf(stderr, "[W72_APPLY_PROF] L=%d cnt=%d lv=%d wq_b=%.2f sp64=%.2f wo_a=%.2f wo_b=%.2f sum=%.2f ms\n",
+                    layer_id, ap_cnt, local_valid, ap_wqb, ap_sp64, ap_woa, ap_wob,
+                    ap_wqb + ap_sp64 + ap_woa + ap_wob);
+            ap_wqb = ap_sp64 = ap_woa = ap_wob = 0.0; ap_cnt = 0;
+        }
+    }
     return cudaGetLastError();
+}
+
+// Wave 73: Split-wo_b attention apply for 2-half / 4-slice wo_b + mHC-A + route -> streaming FP8-AG.
+// Runs wq_b (if needed) + sp64 + wo_a ONCE across all local_valid rows (zero sp64/wo_a weight re-reads,
+// preserves WOA_FP8_OUT=1 in d_og_ + ws.act_lt_scale_buf()). Caller then invokes v2_attn_apply_wob_slice
+// per slice interleaved with mHC-A + route_sp + patch_route + publish_gather_band.
+cudaError_t NsaMhcState::v2_attn_apply_to_woa(int layer_id, const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
+                                              int chunk_start, int tp_rank, int local_valid,
+                                              cudaStream_t s, int local_row_off,
+                                              bool q_precomputed, int topk_row_off,
+                                              bool* out_og_fp8) {
+    if (out_og_fp8) *out_og_fp8 = false;
+    const int ids_off = (topk_row_off >= 0) ? topk_row_off : local_row_off;
+    if (!impl_ || local_valid <= 64 || local_row_off < 0 ||
+        local_row_off + local_valid > impl_->v2.local_cap ||
+        ids_off < 0 || ids_off + local_valid > impl_->v2.local_cap || !out_og_fp8)
+        return cudaErrorInvalidValue;
+    if (!attn.wq_b_full.weight || !attn.wo_a_full.weight || !attn.wo_b_full.weight)
+        return cudaErrorInvalidValue;
+    if (checkpoint_prefill || (attn.pf_dense_fp4 && attn.pf_dense_fp4->active))
+        return cudaErrorInvalidValue;
+    Impl* im = impl_;
+    const int ratio = attn.compress_ratio;
+    const int bank = layer_kv_bank(layer_id);
+    const float* freq = (ratio > 0) ? im->d_freqs_[1] : im->d_freqs_[0];
+    __nv_bfloat16* q_buf = q_precomputed
+        ? (im->d_attn_out_ + (size_t)local_row_off * NUM_HEADS * HEAD_DIM)
+        : im->d_attn_out_;
+    const __nv_bfloat16* qr = im->d_qr_ + (size_t)local_row_off * Q_LORA_RANK;
+    const int gemm_m = v2_prefill_gemm_pad(local_valid);
+    if (q_precomputed) {
+        if ((size_t)(local_row_off + local_valid) * NUM_HEADS * HEAD_DIM > im->attn_out_elems)
+            return cudaErrorInvalidValue;
+    } else {
+        if ((size_t)local_valid * NUM_HEADS * HEAD_DIM > im->attn_out_elems)
+            return cudaErrorInvalidValue;
+        if (local_row_off + gemm_m > impl_->v2.local_cap ||
+            (size_t)gemm_m * NUM_HEADS * HEAD_DIM > im->attn_out_elems)
+            return cudaErrorInvalidValue;
+    }
+    const bool qr_lt_hit_woa = (!q_precomputed && local_row_off == 0 &&
+                                im->v2.qr_fp8_lt_rows == local_valid &&
+                                (gemm_m == local_valid || im->v2.qr_fp8_lt_gemm_m == gemm_m));
+    if (!q_precomputed && gemm_m > local_valid && !qr_lt_hit_woa)
+        cudaMemsetAsync(const_cast<__nv_bfloat16*>(qr) + (size_t)local_valid * Q_LORA_RANK, 0,
+                        (size_t)(gemm_m - local_valid) * Q_LORA_RANK * 2, s);
+    const int32_t* ids = (ratio > 0) ? im->d_topk_idxs_ + (size_t)ids_off * INDEX_TOPK : nullptr;
+    V2RowPos attn_rp = v2_row_pos_for(im->v2.rank_map, chunk_start, tp_rank,
+                                      chunk_start + tp_rank, 4);
+    const bool use_kvfp4 = pf_attn_kvfp4_enabled() && !im->v2_verify_save_kv && ratio > 0 && bank >= 0 &&
+                           layer_id >= 2 && layer_id <= pf_attn_kvfp4_max_l() &&
+                           im->cur_comp_kv_fp4(bank) && im->v2.win_fp4;
+    cudaError_t e = cudaSuccess;
+    if (!q_precomputed) {
+        const bool qr_lt_hit = qr_lt_hit_woa;
+        im->v2.qr_fp8_lt_rows = 0;
+        im->v2.qr_fp8_lt_gemm_m = 0;
+        e = qr_lt_hit
+            ? ws.gemm_bf16_out_reuse_lt(attn.wq_b_full, q_buf, gemm_m, s)
+            : ws.gemm_bf16_out(qr, attn.wq_b_full, q_buf, gemm_m, s);
+        if (e != cudaSuccess) return e;
+    } else {
+        im->v2.qr_fp8_lt_rows = 0;
+        im->v2.qr_fp8_lt_gemm_m = 0;
+    }
+    const bool use_w72_nvfp4 = w72_nvfp4_kv_enabled() && !im->v2_verify_save_kv &&
+                               ratio > 0 && bank >= 0 && im->cur_comp_kv_fp4(bank) != nullptr;
+    const __nv_bfloat16* cache = (ratio > 0 && bank >= 0) ? im->cur_comp_kv(bank) : im->v2.kv_full;
+    const float* sink = attn.attn_sink_full ? attn.attn_sink_full : attn.attn_sink;
+    if (use_kvfp4)
+        e = sp64::kvfp4::sparse_attn_p64_fused_kvfp4_map<true, true, false>(
+            q_buf, im->v2.win_fp4, im->cur_comp_kv_fp4(bank), ids, sink, freq,
+            local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
+    else if (use_w72_nvfp4)
+        e = sp64::sparse_attn_p64_fused_fp8_map<true, true, true, true>(
+            q_buf, im->v2.win, reinterpret_cast<const __nv_bfloat16*>(im->cur_comp_kv_fp4(bank)),
+            ids, sink, freq, local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
+    else
+        e = sp64::sparse_attn_p64_fused_fp8_map<true, true, true>(
+            q_buf, im->v2.win, cache, ids, sink, freq,
+            local_valid, attn_rp, ws.act_fp8_buf(), ws.act_scale_buf(), s, im->v2.win_lo);
+    if (e != cudaSuccess) return e;
+
+    static const bool w72_woa_fp8_out = [] {
+        const char* v = std::getenv("DSV41_W72_WOA_FP8_OUT");
+        return !v || !*v || std::atoi(v) != 0;
+    }();
+    const int woa_min_m = (w73_tail_opt_on() && w73_pf_any_m_on()) ? 96 : 128;
+    const bool try_woa_fp8 = w72_woa_fp8_out &&
+                             ((local_valid & 127) == 0 || (w73_pf_any_m_on() && local_valid >= woa_min_m)) &&
+                             O_GROUPS == 8;
+    if (try_woa_fp8) {
+        uint8_t* og_fp8 = reinterpret_cast<uint8_t*>(im->d_og_);
+        uint8_t* sd_tmp = og_fp8 + (size_t)local_valid * (O_GROUPS * O_LORA_RANK);
+        e = ws.grouped_woa_prequant_lt_fp8(attn.wo_a_full, ws.act_scale_buf(),
+                                           og_fp8, sd_tmp, local_valid, O_GROUPS, s);
+        if (e == cudaSuccess) {
+            *out_og_fp8 = true;
+            return cudaGetLastError();
+        }
+    }
+    e = ws.grouped_woa_prequant_lt_bf16(attn.wo_a_full, ws.act_scale_buf(), im->d_og_,
+                                        local_valid, O_GROUPS, s);
+    if (e != cudaSuccess) return e;
+    *out_og_fp8 = false;
+    return cudaGetLastError();
+}
+
+cudaError_t NsaMhcState::v2_attn_apply_wob_slice(const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
+                                                 int row_off, int slice_rows, bool og_fp8,
+                                                 __nv_bfloat16* out_local, cudaStream_t s) {
+    if (!impl_ || row_off < 0 || slice_rows <= 0 || row_off + slice_rows > impl_->v2.local_cap ||
+        !out_local || !attn.wo_b_full.weight)
+        return cudaErrorInvalidValue;
+    if (checkpoint_prefill) return cudaErrorInvalidValue;
+    Impl* im = impl_;
+    constexpr int kOgCols = O_GROUPS * O_LORA_RANK;
+    __nv_bfloat16* dst = out_local + (size_t)row_off * HIDDEN_DIM;
+    if (og_fp8) {
+        if ((row_off & 127) != 0 || slice_rows <= 64 || !ws.act_lt_scale_buf())
+            return cudaErrorInvalidValue;
+        const uint8_t* x_fp8 = reinterpret_cast<const uint8_t*>(im->d_og_) + (size_t)row_off * kOgCols;
+        const uint8_t* x_lt = ws.act_lt_scale_buf() +
+                              Fp8GemmWorkspace::lt_packed_scale_bytes(row_off, kOgCols);
+        return ws.gemm_prequant_lt_bf16_out(x_fp8, x_lt, attn.wo_b_full, dst, slice_rows, s);
+    }
+    return ws.gemm_bf16_out(im->d_og_ + (size_t)row_off * kOgCols, attn.wo_b_full, dst, slice_rows, s);
 }
 
 
@@ -6434,6 +7731,10 @@ cudaError_t NsaMhcState::v2_packed_attn_dense(int layer_id, const LayerAttnWeigh
         nslots <= 0 || nslots > 8 || !slot_J || !slot_lv) return cudaErrorInvalidValue;
     if (checkpoint_prefill) return cudaErrorInvalidValue;
     Impl* im = impl_;
+    im->v2.qr_fp8_lt_rows = 0;
+    im->v2.qr_fp8_lt_gemm_m = 0;
+    im->v2.qr_norm_pending = 0;
+    im->v2.comp_ag_packed_rows = 0;
     const int ratio = attn.compress_ratio;
     const float* freq = (ratio > 0) ? im->d_freqs_[1] : im->d_freqs_[0];
     cudaError_t e = cudaSuccess;
@@ -7031,6 +8332,11 @@ cudaError_t w70_v2_packed_attn_dense_off(NsaMhcState& st, int layer_id, const La
         nslots <= 0 || nslots > 8 || !slot_J || !slot_lv || !slot_start)
         return cudaErrorInvalidValue;
     if (checkpoint_prefill) return cudaErrorInvalidValue;
+    im->v2.qr_fp8_lt_rows = 0;
+    im->v2.qr_fp8_lt_gemm_m = 0;
+    im->v2.qr_norm_pending = 0;
+    im->v2.comp_ag_packed_rows = 0;
+    im->v2.comp_ag_packed_ratio = 0;
     const int ratio = attn.compress_ratio;
     const float* freq = (ratio > 0) ? im->d_freqs_[1] : im->d_freqs_[0];
     cudaError_t e = cudaSuccess;
@@ -7152,8 +8458,81 @@ cudaError_t w70_v2_packed_comp_state_only(NsaMhcState& st, int layer_id, const L
     if (!im || !attn.has_compressor) return cudaSuccess;
     const int ratio = attn.compress_ratio;
     const int bank = layer_kv_bank(layer_id);
+    const int pending_rows = im->v2.comp_ag_packed_rows;
+    const int pending_ratio = im->v2.comp_ag_packed_ratio;
+    const bool use_packed_ag = (pending_rows == M &&
+                                pending_ratio == ratio &&
+                                im->v2.ag_full != nullptr);
+    im->v2.comp_ag_packed_rows = 0;
+    im->v2.comp_ag_packed_ratio = 0;
+    if (M <= 0) return cudaSuccess;
+    if (pending_rows > 0 && !use_packed_ag) return cudaErrorInvalidValue;
+
     const float* cval = im->d_cval_;
     const float* cgate = im->d_cgate_;
+    const bool kvfp4_layer = pf_attn_kvfp4_enabled() && !im->v2_verify_save_kv && ratio > 0 && layer_id >= 2 &&
+                             layer_id <= pf_attn_kvfp4_max_l() && bank >= 0;
+    cudaError_t e = cudaSuccess;
+    // Mirror v2_attn_state's 0-BIT fused compressor path so FUSE_STATE=1|2 consumes
+    // ag_full directly for Slot 0 (src_row_off == 0) and cval/cgate for Slots 1..7.
+    if (w73_fuse_state_mode() >= 1 && !w72_nvfp4_kv_enabled() && !kvfp4_layer &&
+        bank >= 0 && (ratio == 1 || ratio == 2)) {
+        const int n_out = (ratio == 2) ? (M / 2) : M;
+        if (n_out > 0) {
+            if (use_packed_ag) {
+                k_w73_pool_comp_rmsnorm_packed<<<n_out, 256, 0, s>>>(
+                    static_cast<const float*>(im->v2.ag_full),
+                    ratio == 2 && (attn.comp_wgate != nullptr),
+                    attn.comp_norm, im->d_latent_, im->cur_kv_tail(), im->cur_score_tail(),
+                    0, n_out, 0, ratio, bank);
+            } else {
+                k_w73_pool_comp_rmsnorm<<<n_out, 256, 0, s>>>(
+                    cval, ratio == 2 ? cgate : nullptr, attn.comp_norm,
+                    im->d_latent_, im->cur_kv_tail(), im->cur_score_tail(),
+                    0, n_out, 0, ratio, bank);
+            }
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
+        }
+        if (ratio == 2 && bank < 3) {
+            if (use_packed_ag) {
+                k_w73_pool_comp_update_tail_packed<<<(HEAD_DIM + 127) / 128, 128, 0, s>>>(
+                    static_cast<const float*>(im->v2.ag_full),
+                    attn.comp_wgate != nullptr,
+                    im->cur_kv_tail(), im->cur_score_tail(), 0, M, bank);
+            } else {
+                k_pool_comp_update_tail<<<(HEAD_DIM + 127) / 128, 128, 0, s>>>(
+                    cval, attn.comp_wgate ? cgate : nullptr,
+                    im->cur_kv_tail(), im->cur_score_tail(), 0, M, bank);
+            }
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
+        }
+        if (n_out > 0) {
+            if (attn.has_indexer && attn.owns_index_k) {
+                e = gemm_bf16_bf16_v2(ws.cublas(), im->d_latent_, attn.idx_wk, im->d_ik_,
+                                      n_out, INDEX_HEAD_DIM, HEAD_DIM, s);
+                if (e != cudaSuccess) return e;
+                k_w73_ik_norm_rope_fp4_store<<<n_out, 128, 0, s>>>(
+                    im->d_ik_, attn.idx_k_norm, im->d_freqs_[1],
+                    im->cur_index_k(bank), im->cur_index_nib(bank), im->cur_index_scale(bank),
+                    n_out, 0, ratio);
+                e = cudaGetLastError();
+                if (e != cudaSuccess) return e;
+            }
+            k_w73_latent_rope_fp4_store<<<n_out, 256, 0, s>>>(
+                im->d_latent_, im->d_freqs_[1], im->cur_comp_kv(bank), n_out, 0, ratio);
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
+        }
+        return cudaGetLastError();
+    }
+    if (use_packed_ag) {
+        k_v2_comp_unpack4<<<M, 128, 0, s>>>(static_cast<const uint8_t*>(im->v2.ag_full),
+            im->d_cval_, ratio == 2 ? im->d_cgate_ : nullptr, M, ratio, 0);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+    }
     int32_t* grp_pos = reinterpret_cast<int32_t*>(im->d_og_);
     k_group_positions<<<(M + 127) / 128, 128, 0, s>>>(grp_pos, M, ratio, 0, nullptr);
     k_pool_comp_prefill_rows<<<dim3(M, (HEAD_DIM + 127) / 128), 128, 0, s>>>(
@@ -7164,7 +8543,6 @@ cudaError_t w70_v2_packed_comp_state_only(NsaMhcState& st, int layer_id, const L
             cval, attn.comp_wgate ? cgate : nullptr,
             im->cur_kv_tail(), im->cur_score_tail(), 0, M, bank);
     nsa_detail::launch_rmsnorm_inplace(im->d_latent_, attn.comp_norm, M, HEAD_DIM, s);
-    cudaError_t e = cudaSuccess;
     if (attn.has_indexer && attn.owns_index_k && bank >= 0) {
         e = gemm_bf16_bf16_v2(ws.cublas(), im->d_latent_, attn.idx_wk, im->d_ik_,
                               M, INDEX_HEAD_DIM, HEAD_DIM, s);
@@ -7180,9 +8558,11 @@ cudaError_t w70_v2_packed_comp_state_only(NsaMhcState& st, int layer_id, const L
     }
     nsa_detail::launch_rope_tail64(im->d_latent_, im->d_freqs_[1], M, 1, HEAD_DIM,
                                    0, 1, grp_pos, false, s, false);
-    const bool kvfp4_layer = pf_attn_kvfp4_enabled() && !im->v2_verify_save_kv && ratio > 0 && layer_id >= 2 &&
-                             layer_id <= pf_attn_kvfp4_max_l() && bank >= 0;
-    if (kvfp4_layer && im->cur_comp_kv_fp4(bank)) {
+    if (w72_nvfp4_kv_enabled() && !im->v2_verify_save_kv && bank >= 0 && im->cur_comp_kv_fp4(bank)) {
+        e = w72_kv::launch_pack_kv_comp_nvfp4_288(im->d_latent_, im->cur_comp_kv_fp4(bank),
+                                                  M, s, HEAD_DIM, ratio, 0);
+        if (e != cudaSuccess) return e;
+    } else if (kvfp4_layer && im->cur_comp_kv_fp4(bank)) {
         e = sp64::kvfp4::quantize_comp_kv_fp4(im->d_latent_, im->cur_comp_kv_fp4(bank),
                                               M, ratio, 0, s);
         if (e != cudaSuccess) return e;
@@ -7274,7 +8654,7 @@ cudaError_t NsaMhcState::init(int tp_rank, int max_seq_len, int max_rows, int tp
     if (n_banks == 1) {
         e = alloc((void **)&impl_->d_window_rings_, (size_t)TOTAL_LAYERS * WINDOW_SIZE * HEAD_DIM * 2);
         if (e != cudaSuccess) return e;
-        const bool alloc_kvfp4 = pf_attn_kvfp4_enabled();
+        const bool alloc_kvfp4 = pf_attn_kvfp4_enabled() || w72_nvfp4_kv_enabled();
         for (int i = 0; i < 4; ++i) {
             e = alloc((void **)&impl_->d_comp_kv_[i], (size_t)max_seq_len * HEAD_DIM * 2);
             if (e != cudaSuccess) return e;
@@ -7338,7 +8718,7 @@ cudaError_t NsaMhcState::init(int tp_rank, int max_seq_len, int max_rows, int tp
               + (size_t)3 * MAX_VERIFY_ROWS * 2 * HEAD_DIM * sizeof(float)
               + (size_t)2 * 3 * 2 * HEAD_DIM * sizeof(float)
               + (size_t)NUM_LAYERS * MAX_VERIFY_ROWS * HEAD_DIM * 2;
-            const bool alloc_kvfp4 = pf_attn_kvfp4_enabled();
+            const bool alloc_kvfp4 = pf_attn_kvfp4_enabled() || w72_nvfp4_kv_enabled();
             const size_t per_bank_bytes = per_bank_fixed +
                 total_rows * (HEAD_DIM * 2 + (alloc_kvfp4 ? sp64::kvfp4::ROW_BYTES : 0) + INDEX_HEAD_DIM * 2 + 68);
             if (b == 0) bank_bytes = per_bank_bytes;
@@ -7609,14 +8989,20 @@ cudaError_t NsaMhcState::reset_slot(int slot, cudaStream_t s) {
     auto &sb = impl_->banks[size_t(slot)];
     const size_t n = (size_t)(sb.cap > 0 ? sb.cap : impl_->max_seq_len);
     cudaMemsetAsync(sb.window_rings, 0, (size_t)TOTAL_LAYERS * WINDOW_SIZE * HEAD_DIM * 2, s);
-    for (int i = 0; i < 4; ++i) {
-        const size_t rows = (i == 3) ? n : ((n + 1) / 2);
-        cudaMemsetAsync(sb.comp_kv[i], 0, rows * HEAD_DIM * 2, s);
-        if (sb.comp_kv_fp4[i])
-            cudaMemsetAsync(sb.comp_kv_fp4[i], 0, rows * sp64::kvfp4::ROW_BYTES, s);
-        cudaMemsetAsync(sb.index_k[i], 0, rows * INDEX_HEAD_DIM * 2, s);
-        cudaMemsetAsync(sb.index_nib[i], 0, rows * 64, s);
-        cudaMemsetAsync(sb.index_scale[i], 0, rows * 4, s);
+    static const bool fast_reset_slot = [] {
+        const char* v = std::getenv("DSV41_W73_FAST_RESET_SLOT");
+        return v && v[0] && std::atoi(v) != 0;
+    }();
+    if (!fast_reset_slot) {
+        for (int i = 0; i < 4; ++i) {
+            const size_t rows = (i == 3) ? n : ((n + 1) / 2);
+            cudaMemsetAsync(sb.comp_kv[i], 0, rows * HEAD_DIM * 2, s);
+            if (sb.comp_kv_fp4[i])
+                cudaMemsetAsync(sb.comp_kv_fp4[i], 0, rows * sp64::kvfp4::ROW_BYTES, s);
+            cudaMemsetAsync(sb.index_k[i], 0, rows * INDEX_HEAD_DIM * 2, s);
+            cudaMemsetAsync(sb.index_nib[i], 0, rows * 64, s);
+            cudaMemsetAsync(sb.index_scale[i], 0, rows * 4, s);
+        }
     }
     cudaMemsetAsync(sb.comp_kv_tail, 0, (size_t)3 * 2 * HEAD_DIM * sizeof(float), s);
     k_fill_f32<<<12, 256, 0, s>>>(sb.comp_score_tail, (size_t)3 * 2 * HEAD_DIM, -1e30f);
@@ -7721,17 +9107,19 @@ cudaError_t NsaMhcState::mhc_post_and_next_collapse(const __nv_bfloat16 *branch,
                                                     const __nv_bfloat16 *addend,
                                                     uint8_t* out_fp8, uint8_t* out_scale,
                                                     uint8_t* out_mx4, uint8_t* out_mxs,
-                                                    int mx_pack_stride) {
+                                                    int mx_pack_stride,
+                                                    uint8_t* out_lt_scale, bool skip_write_x) {
     if (out_fp8 != nullptr || out_scale != nullptr) {
         if (!out_fp8 || !out_scale) return cudaErrorInvalidValue;
     }
+    if (out_lt_scale != nullptr && (!out_fp8 || !out_scale)) return cudaErrorInvalidValue;
     if (mx_pack_stride > 0) {
         if (!out_mx4 || out_mxs) return cudaErrorInvalidValue;
     } else if (out_mx4 != nullptr || out_mxs != nullptr) {
         if (!out_mx4 || !out_mxs) return cudaErrorInvalidValue;
     }
     if (checkpoint_prefill) {
-        if (addend || out_fp8 || out_mx4) return cudaErrorInvalidValue;
+        if (addend || out_fp8 || out_mx4 || out_lt_scale) return cudaErrorInvalidValue;
         mhc_detail::launch_mhc_post_expand(branch,residual,post,comb,out_h,rows,s);
         if (opt_tap_15360)
             mhc_detail::launch_extract_dspark_tap(out_h,opt_tap_15360,opt_tap_slot,rows,s);
@@ -7740,7 +9128,7 @@ cudaError_t NsaMhcState::mhc_post_and_next_collapse(const __nv_bfloat16 *branch,
     mhc_detail::launch_mhc_post_and_next_collapse(
         branch, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
         out_next_x_norm, opt_tap_15360, opt_tap_slot, rows, s, addend, out_fp8, out_scale,
-        out_mx4, out_mxs, mx_pack_stride);
+        out_mx4, out_mxs, mx_pack_stride, out_lt_scale, skip_write_x);
     return cudaGetLastError();
 }
 cudaError_t NsaMhcState::mhc_post_and_next_coeffs(
@@ -7809,7 +9197,8 @@ static constexpr size_t kDecodeAttnScratchOffset =
 template <class ImplT>
 static cudaError_t run_attention_decode_qkv_batch(ImplT* im, int layer_id,
         const __nv_bfloat16* x, const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
-        const DeviceStepState* packed_step, int T, cudaStream_t s) {
+        const DeviceStepState* packed_step, int T, cudaStream_t s,
+        const uint8_t* qkv_fp8 = nullptr, const uint8_t* qkv_scale = nullptr) {
     if (!im || !x || T <= 0 || T > im->max_rows) return cudaErrorInvalidValue;
     if (!attn.wqkv_a.weight) return cudaErrorInvalidValue;
     const int ratio = attn.compress_ratio;
@@ -7836,6 +9225,8 @@ static cudaError_t run_attention_decode_qkv_batch(ImplT* im, int layer_id,
     // 1. wqkv_a dense projection ONCE for all packed rows.
     if (dec_fp4_t) {
         e = dec_fp4_chunked(attn.dec_fp4->wqkv_a, x, im->d_qkv_a_, T, HIDDEN_DIM);
+    } else if (qkv_fp8 && qkv_scale && !checkpoint_prefill) {
+        e = ws.gemm_prequant_bf16_out(qkv_fp8, qkv_scale, attn.wqkv_a, im->d_qkv_a_, T, s);
     } else {
         e = ws.gemm_bf16_out(x, attn.wqkv_a, im->d_qkv_a_, T, s);
     }
@@ -8490,8 +9881,10 @@ static cudaError_t run_attention_decode_core_multi(ImplT* im, int layer_id,
             ngroups += (rt[i].M + 3) / 4;
             if (rt[i].M >= 2) any_multi = true;
         }
+        const int u_max = w73_sparse_union_max_m();
         const bool use_union = w65_sparse_union_on() && decode_fuse && w54_attn_fast() &&
-            any_multi && im->union_scratch_.ready() && !std::getenv("DSV41_W49_MMA_SPLIT");
+            any_multi && (u_max == 0 || total <= u_max) &&
+            im->union_scratch_.ready() && !std::getenv("DSV41_W49_MMA_SPLIT");
         int split;
         if (use_union) {
             split = w65_union::union_split_policy(ngroups, total, heads);
@@ -8685,7 +10078,8 @@ static cudaError_t run_attention_decode_core_dyn(ImplT* im, int layer_id,
                     ? w51::index_dyn(im->d_iq_, im->d_iw_, idx, im->d_scores_, im->d_cand_mask_,
                         im->d_topk_idxs_, steps, row_slot, row_local, total_rows, im->max_seq_len,
                         layer_id, ratio, mask_bytes, s,
-                        im->d_par_topk_scratch_, im->par_topk_max_rows_, allow_par)
+                        im->d_par_topk_scratch_, im->par_topk_max_rows_, allow_par,
+                        im->union_scratch_.d_descs, im->union_scratch_.d_ngroups)
                     : w43kv::launch_index_scores_fp4_decode_dyn(
                     im->d_iq_, im->d_iw_, idx, im->d_scores_, im->d_cand_mask_,
                     im->d_topk_idxs_, steps, row_slot, row_local, total_rows,
@@ -8745,8 +10139,10 @@ static cudaError_t run_attention_decode_core_dyn(ImplT* im, int layer_id,
     // 5. Sparse attention.
     if (w44_sparse_mma_on() && heads > 0 && heads <= 16 && attn.attn_sink) {
         w43sa::MmaSparseTable mm{};
+        const int u_max = w73_sparse_union_max_m();
         const bool use_union = w65_sparse_union_on() && decode_fuse && w54_attn_fast() &&
-            total_rows >= 2 && im->union_scratch_.ready() && !std::getenv("DSV41_W49_MMA_SPLIT");
+            total_rows >= 2 && (u_max == 0 || total_rows <= u_max) &&
+            im->union_scratch_.ready() && !std::getenv("DSV41_W49_MMA_SPLIT");
         int split;
         if (use_union) {
             const int est_ng = std::min(w65_union::kUnionMaxGroups, std::max(1, (total_rows + 2) / 3));
@@ -8847,8 +10243,14 @@ template <class ImplT>
 static cudaError_t run_attention_decode_out_batch(ImplT* im, int layer_id,
         const LayerAttnWeights& attn, Fp8GemmWorkspace& ws,
         const DeviceStepState* packed_step, int T, __nv_bfloat16* out_partial,
-        cudaStream_t s) {
-    if (!im || !out_partial || T <= 0 || T > im->max_rows) return cudaErrorInvalidValue;
+        cudaStream_t s, const DecodeDirectTx* wo_b_dtx = nullptr,
+        const DecodeBandTx* wo_b_btx = nullptr) {
+    const bool use_btx = (wo_b_btx != nullptr && wo_b_btx->active() &&
+                          !checkpoint_prefill && T <= 64);
+    const bool use_dtx = (!use_btx && wo_b_dtx != nullptr && wo_b_dtx->active() &&
+                          !checkpoint_prefill && T <= 32);
+    if (!im || (!out_partial && !use_dtx && !use_btx) || T <= 0 || T > im->max_rows)
+        return cudaErrorInvalidValue;
     const int ratio = attn.compress_ratio;
     const int heads = tp_heads_count(im->tp_rank, im->tp_size);
     const int groups = tp_o_groups_count(im->tp_rank, im->tp_size);
@@ -8891,11 +10293,46 @@ static cudaError_t run_attention_decode_out_batch(ImplT* im, int layer_id,
             if (e != cudaSuccess) return e;
         }
     } else {
-        e = ws.grouped_woa_prequant_bf16(attn.wo_a, im->d_og_, T, groups, s);
-        if (e != cudaSuccess) return e;
-        if (wr45) w45core::mark(22, s);
-        e = ws.gemm_bf16_out(im->d_og_, attn.wo_b, out_partial, T, s);
-        if (e != cudaSuccess) return e;
+        static const int w73_woa_fuse_q_min = []() {
+            const char* v = std::getenv("DSV41_W73_WOA_FUSE_Q");
+            if (!v || !*v) return 0;
+            const int m = std::atoi(v);
+            return (m <= 0) ? 0 : m;
+        }();
+        bool woa_q_done = false;
+        if (w73_woa_fuse_q_min > 0 && !checkpoint_prefill && T >= w73_woa_fuse_q_min && T <= 64) {
+            uint8_t* og_fp8 = reinterpret_cast<uint8_t*>(im->d_og_);
+            uint8_t* og_sc  = og_fp8 + size_t(T) * size_t(attn.wo_a.rows);
+            if (ws.grouped_woa_prequant_fp8(attn.wo_a, og_fp8, og_sc, T, groups, s) == cudaSuccess) {
+                if (wr45) w45core::mark(22, s);
+                if (use_btx) {
+                    DecodeBandTx btx_eff = *wo_b_btx;
+                    if (!btx_eff.out_buf) btx_eff.out_buf = out_partial;
+                    e = ws.gemm_prequant_bf16_out_band_tx(og_fp8, og_sc, attn.wo_b, T, btx_eff, s);
+                } else if (use_dtx) {
+                    e = ws.gemm_prequant_bf16_out_direct_tx(og_fp8, og_sc, attn.wo_b, T, *wo_b_dtx, s);
+                } else {
+                    e = ws.gemm_prequant_bf16_out(og_fp8, og_sc, attn.wo_b, out_partial, T, s);
+                }
+                if (e != cudaSuccess) return e;
+                woa_q_done = true;
+            }
+        }
+        if (!woa_q_done) {
+            e = ws.grouped_woa_prequant_bf16(attn.wo_a, im->d_og_, T, groups, s);
+            if (e != cudaSuccess) return e;
+            if (wr45) w45core::mark(22, s);
+            if (use_btx) {
+                DecodeBandTx btx_eff = *wo_b_btx;
+                if (!btx_eff.out_buf) btx_eff.out_buf = out_partial;
+                e = ws.gemm_bf16_out_band_tx(im->d_og_, attn.wo_b, T, btx_eff, s);
+            } else if (use_dtx) {
+                e = ws.gemm_bf16_out_direct_tx(im->d_og_, attn.wo_b, T, *wo_b_dtx, s);
+            } else {
+                e = ws.gemm_bf16_out(im->d_og_, attn.wo_b, out_partial, T, s);
+            }
+            if (e != cudaSuccess) return e;
+        }
     }
     if (wr45) w45core::mark(23, s);
     return cudaSuccess;
@@ -8912,15 +10349,16 @@ cudaError_t NsaMhcState::attention_prefill(int layer_id, const __nv_bfloat16 *x,
 cudaError_t NsaMhcState::attention_decode_graph(int layer_id, const __nv_bfloat16 *x, const LayerAttnWeights &attn,
                                                 Fp8GemmWorkspace &ws, const DeviceStepState *d_step, int M,
                                                 __nv_bfloat16 *out_partial, cudaStream_t s,
-                                                const uint8_t *qkv_fp8, const uint8_t *qkv_scale) {
+                                                const uint8_t *qkv_fp8, const uint8_t *qkv_scale,
+                                                const DecodeDirectTx *wo_b_dtx) {
     return run_attention(impl_, layer_id, x, attn, ws, 0, M, d_step, out_partial, s,
-                         nullptr, 0, false, qkv_fp8, qkv_scale);
+                         nullptr, 0, false, qkv_fp8, qkv_scale, false, nullptr, wo_b_dtx);
 }
 cudaError_t NsaMhcState::attention_decode_qkv_batch(int layer_id, const __nv_bfloat16 *x_packed,
         const LayerAttnWeights &attn, Fp8GemmWorkspace &ws, const DeviceStepState *packed_step,
-        int total_rows, cudaStream_t s) {
+        int total_rows, cudaStream_t s, const uint8_t *qkv_fp8, const uint8_t *qkv_scale) {
     return run_attention_decode_qkv_batch(impl_, layer_id, x_packed, attn, ws, packed_step,
-                                          total_rows, s);
+                                          total_rows, s, qkv_fp8, qkv_scale);
 }
 cudaError_t NsaMhcState::attention_decode_core_slot(int layer_id, const LayerAttnWeights &attn,
         Fp8GemmWorkspace &ws, const DeviceStepState *d_step_slot, int row_offset, int slot_rows,
@@ -8960,9 +10398,10 @@ cudaError_t NsaMhcState::attention_decode_save_rings_batch(int layer_id,
 }
 cudaError_t NsaMhcState::attention_decode_out_batch(int layer_id, const LayerAttnWeights &attn,
         Fp8GemmWorkspace &ws, const DeviceStepState *packed_step, int total_rows,
-        __nv_bfloat16 *out_partial, cudaStream_t s) {
+        __nv_bfloat16 *out_partial, cudaStream_t s, const DecodeDirectTx *wo_b_dtx,
+        const DecodeBandTx *wo_b_btx) {
     return run_attention_decode_out_batch(impl_, layer_id, attn, ws, packed_step,
-                                          total_rows, out_partial, s);
+                                          total_rows, out_partial, s, wo_b_dtx, wo_b_btx);
 }
 cudaError_t NsaMhcState::commit_verified_tree(int start_pos, const int32_t *accepted_row_ids,
                                               int accepted_count, cudaStream_t s) {

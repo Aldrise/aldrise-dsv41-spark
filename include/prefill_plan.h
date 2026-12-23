@@ -6,7 +6,7 @@
 namespace aldrise_dsv41::prefill_plan {
 
 constexpr int standard = 4096;
-constexpr int tp4_max = 16384;
+constexpr int tp4_max = 32768;
 constexpr int min_tail = 128;
 constexpr uint64_t row_bytes = 6144u * 2u;
 
@@ -28,6 +28,12 @@ constexpr int next(int cap, int total, int at, bool prefix_cache = true) {
     const int remaining = total - at;
     if (cap <= standard || remaining < min_tail) return std::min(cap, remaining);
     if (!prefix_cache && remaining <= cap) return remaining;
+    // Wave 72 (P9a): avoid starved 40-layer tail chunks on cold prompts (e.g.
+    // 36,765 -> 16,384 + 10,240 + 10,141 instead of 16,384 + 16,384 + 3,997).
+    if (!prefix_cache && remaining > cap && remaining <= 2 * cap && (remaining - cap) < 8192) {
+        const int half = ((remaining / 2 + 255) & ~255);
+        if (half >= min_tail && half <= cap && remaining - half >= min_tail) return half;
+    }
     const int tail = total % standard;
     const int bulk = remaining - (tail < min_tail ? tail : 0);
     if (bulk <= cap) return bulk;

@@ -116,7 +116,8 @@ struct CfMlpW12 {
                 std::snprintf(buf, sizeof(buf), "%s/cfmlp_1214_w1g.bin", home);
                 if (load_file(buf)) return true;
             }
-            return load_file("assets/cfmlp_1214_w1g.bin");
+            if (load_file("assets/cfmlp_1214_w1g.bin")) return true;
+            return false;
         }
         return load_file(path);
     }

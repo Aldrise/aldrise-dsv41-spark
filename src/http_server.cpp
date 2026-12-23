@@ -245,10 +245,33 @@ static bool send_sse_headers(int fd) {
     const char* hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
+        "Cache-Control: no-cache, no-transform\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "Transfer-Encoding: chunked\r\n"
         "Connection: close\r\n"
         "Access-Control-Allow-Origin: *\r\n\r\n";
     return send_str(fd, hdr);
+}
+
+static bool send_sse_chunk(int fd, const char* data, size_t len) {
+    if (len == 0) return true;
+    char hdr[32];
+    int n = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
+    if (n <= 0) return false;
+    std::string frame;
+    frame.reserve((size_t)n + len + 2);
+    frame.append(hdr, (size_t)n);
+    frame.append(data, len);
+    frame.append("\r\n", 2);
+    return send_all(fd, frame.data(), frame.size());
+}
+
+static bool send_sse_chunk(int fd, const std::string& s) {
+    return send_sse_chunk(fd, s.data(), s.size());
+}
+
+static bool send_sse_end(int fd) {
+    return send_all(fd, "0\r\n\r\n", 5);
 }
 
 static std::string lower_ascii(std::string s) {
@@ -300,6 +323,8 @@ static bool parse_http_request(int fd, HttpRequest& req) {
     }
 
     size_t content_length = 0;
+    bool expect_100 = false;
+    bool is_chunked = false;
     size_t pos = (line_end == std::string::npos) ? head.size() : line_end + 2;
     while (pos < head.size()) {
         size_t next = head.find("\r\n", pos);
@@ -308,16 +333,93 @@ static bool parse_http_request(int fd, HttpRequest& req) {
         if (colon != std::string::npos) {
             std::string key = lower_ascii(line.substr(0, colon));
             std::string val = line.substr(colon + 1);
-            while (!val.empty() && (val[0] == ' ' || val[0] == '\t')) val.erase(val.begin());
+            while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
             if (key == "content-length") {
                 content_length = (size_t)std::strtoull(val.c_str(), nullptr, 10);
+            } else if (key == "expect") {
+                if (lower_ascii(val).find("100-continue") != std::string::npos)
+                    expect_100 = true;
+            } else if (key == "transfer-encoding") {
+                if (lower_ascii(val).find("chunked") != std::string::npos)
+                    is_chunked = true;
             }
         }
         if (next == std::string::npos) break;
         pos = next + 2;
     }
     // 64 MiB body cap so full 1M-context JSON payloads are never rejected.
-    if (content_length > (64u << 20)) return false;
+    constexpr size_t kMaxBody = 64u << 20;
+    if (!is_chunked && content_length > kMaxBody) return false;
+
+    if (expect_100 && (is_chunked ? body.empty() : body.size() < content_length)) {
+        if (!send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n", 25)) return false;
+    }
+
+    if (is_chunked) {
+        std::string decoded;
+        size_t cursor = 0;
+        auto recv_more = [&]() -> bool {
+            if (cursor > 65536) {
+                body.erase(0, cursor);
+                cursor = 0;
+            }
+            while (true) {
+                ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (n == 0) return false;
+                body.append(tmp, (size_t)n);
+                return true;
+            }
+        };
+        while (true) {
+            size_t crlf = std::string::npos;
+            while ((crlf = body.find("\r\n", cursor)) == std::string::npos) {
+                if (body.size() - cursor > 1024) return false;
+                if (!recv_more()) return false;
+            }
+            std::string sz_line = body.substr(cursor, crlf - cursor);
+            cursor = crlf + 2;
+            size_t semi = sz_line.find(';');
+            if (semi != std::string::npos) sz_line.resize(semi);
+            while (!sz_line.empty() && (sz_line.front() == ' ' || sz_line.front() == '\t')) sz_line.erase(sz_line.begin());
+            while (!sz_line.empty() && (sz_line.back() == ' ' || sz_line.back() == '\t')) sz_line.pop_back();
+            if (sz_line.empty()) return false;
+            char* endp = nullptr;
+            unsigned long long chunk_len = std::strtoull(sz_line.c_str(), &endp, 16);
+            if (endp != sz_line.c_str() + sz_line.size()) return false;
+            if (chunk_len == 0) {
+                // Consume optional trailer headers terminated by CRLF
+                while (true) {
+                    size_t tcrlf = std::string::npos;
+                    while ((tcrlf = body.find("\r\n", cursor)) == std::string::npos) {
+                        if (body.size() - cursor > 65536) return false;
+                        if (!recv_more()) return false;
+                    }
+                    if (tcrlf == cursor) {
+                        cursor = tcrlf + 2;
+                        break;
+                    }
+                    cursor = tcrlf + 2;
+                }
+                break;
+            }
+            if (chunk_len > kMaxBody || decoded.size() + (size_t)chunk_len > kMaxBody) return false;
+            while (body.size() - cursor < (size_t)chunk_len + 2) {
+                if (!recv_more()) return false;
+            }
+            decoded.append(body.data() + cursor, (size_t)chunk_len);
+            cursor += (size_t)chunk_len;
+            if (body[cursor] != '\r' || body[cursor + 1] != '\n') return false;
+            cursor += 2;
+        }
+        req.body = std::move(decoded);
+        return true;
+    }
+
     while (body.size() < content_length) {
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n < 0) {
@@ -379,13 +481,21 @@ static void log_req_start(const std::string& id, const char* path, bool stream,
     std::fflush(stderr);
 }
 
-static void log_req_done(const std::string& id, const char* fin, const GenerationMetrics& gm) {
+static void log_req_done(const std::string& id, const char* fin, const GenerationMetrics& gm,
+                         double ttft_ms = -1.0) {
     if (!req_log_enabled()) return;
     const double tps = gm.decode_ms > 1e-6 ? (gm.output_tokens * 1000.0 / gm.decode_ms) : 0.0;
-    std::fprintf(stderr,
-                 "[dsv41-done] id=%s fin=%s ptok=%d cached=%d ctok=%d pf=%.1fms dec=%.1fms tok/s=%.1f\n",
-                 id.c_str(), fin ? fin : "done", gm.prompt_tokens, gm.prefix_cached_tokens,
-                 gm.output_tokens, gm.prefill_ms, gm.decode_ms, tps);
+    if (ttft_ms >= 0.0) {
+        std::fprintf(stderr,
+                     "[dsv41-done] id=%s fin=%s ptok=%d cached=%d ctok=%d tok_ms=%.1f pf=%.1fms ttft=%.1fms dec=%.1fms tok/s=%.1f\n",
+                     id.c_str(), fin ? fin : "done", gm.prompt_tokens, gm.prefix_cached_tokens,
+                     gm.output_tokens, gm.tokenize_ms, gm.prefill_ms, ttft_ms, gm.decode_ms, tps);
+    } else {
+        std::fprintf(stderr,
+                     "[dsv41-done] id=%s fin=%s ptok=%d cached=%d ctok=%d tok_ms=%.1f pf=%.1fms dec=%.1fms tok/s=%.1f\n",
+                     id.c_str(), fin ? fin : "done", gm.prompt_tokens, gm.prefix_cached_tokens,
+                     gm.output_tokens, gm.tokenize_ms, gm.prefill_ms, gm.decode_ms, tps);
+    }
     std::fflush(stderr);
 }
 
@@ -437,6 +547,9 @@ struct SseContext {
     long long created = 0;
     const BpeTokenizer* tok = nullptr;
     std::string pending;
+    std::chrono::steady_clock::time_point req_start{};
+    bool has_first_wire = false;
+    double first_wire_ttft_ms = -1.0;
 
     // Optional first-token chat logprobs (Wave 61-B)
     const FirstTokenLogprobs* first_lp = nullptr;
@@ -545,8 +658,65 @@ static bool sse_emit_openai_chunk(SseContext& ctx,
     } else {
         obj += "}]}\n\n";
     }
-    ctx.ok = send_str(ctx.fd, obj);
+    ctx.ok = send_sse_chunk(ctx.fd, obj);
+    if (ctx.ok && !ctx.has_first_wire && !finish_reason) {
+        ctx.has_first_wire = true;
+        ctx.first_wire_ttft_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - ctx.req_start).count();
+    }
     return ctx.ok;
+}
+
+static void sse_emit_dsml_events(SseContext& ctx, const std::vector<serving::DsmlStreamEvent>& evs) {
+    for (const auto& ev : evs) {
+        if (!ctx.ok) break;
+        if (ev.kind == serving::DsmlStreamEvent::Kind::Text) {
+            if (ev.text.empty()) continue;
+            if (ctx.anthropic && ctx.anth_writer) {
+                std::string s = ctx.anth_writer->emit_text_delta(ev.text);
+                if (!s.empty()) {
+                    ctx.ok = send_sse_chunk(ctx.fd, s);
+                    if (ctx.ok && !ctx.has_first_wire) {
+                        ctx.has_first_wire = true;
+                        ctx.first_wire_ttft_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - ctx.req_start).count();
+                    }
+                }
+            } else {
+                sse_emit_openai_chunk(ctx, ev.text, false, nullptr, nullptr, nullptr);
+            }
+        } else if (ev.kind == serving::DsmlStreamEvent::Kind::ToolStart) {
+            ctx.saw_tool_calls = true;
+            if (ctx.anthropic && ctx.anth_writer) {
+                std::string s = ctx.anth_writer->emit_tool_use_start(ev.id, ev.name);
+                if (!s.empty()) {
+                    ctx.ok = send_sse_chunk(ctx.fd, s);
+                    if (ctx.ok && !ctx.has_first_wire) {
+                        ctx.has_first_wire = true;
+                        ctx.first_wire_ttft_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - ctx.req_start).count();
+                    }
+                }
+            } else {
+                std::string d = serving::format_openai_tool_call_start_delta_json(ev.index, ev.id, ev.name);
+                sse_emit_openai_chunk(ctx, "", false, &d, nullptr, nullptr);
+            }
+        } else if (ev.kind == serving::DsmlStreamEvent::Kind::ToolArgsDelta) {
+            if (ev.text.empty()) continue;
+            if (ctx.anthropic && ctx.anth_writer) {
+                std::string s = ctx.anth_writer->emit_tool_use_input_delta(ev.text);
+                if (!s.empty()) ctx.ok = send_sse_chunk(ctx.fd, s);
+            } else {
+                std::string d = serving::format_openai_tool_call_args_delta_json(ev.index, ev.text);
+                sse_emit_openai_chunk(ctx, "", false, &d, nullptr, nullptr);
+            }
+        } else if (ev.kind == serving::DsmlStreamEvent::Kind::ToolEnd) {
+            if (ctx.anthropic && ctx.anth_writer) {
+                std::string s = ctx.anth_writer->close_open_block();
+                if (!s.empty()) ctx.ok = send_sse_chunk(ctx.fd, s);
+            }
+        }
+    }
 }
 
 static void sse_emit_visible_piece(SseContext& ctx, const std::string& vis) {
@@ -561,12 +731,19 @@ static void sse_emit_visible_piece(SseContext& ctx, const std::string& vis) {
     }
     if (safe.empty()) return;
     if (ctx.has_tools && ctx.dsml_filter) {
-        safe = ctx.dsml_filter->feed(safe);
+        sse_emit_dsml_events(ctx, ctx.dsml_filter->feed_events(safe));
+        return;
     }
-    if (safe.empty()) return;
     if (ctx.anthropic && ctx.anth_writer) {
         std::string ev = ctx.anth_writer->emit_text_delta(safe);
-        if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
+        if (!ev.empty()) {
+            ctx.ok = send_sse_chunk(ctx.fd, ev);
+            if (ctx.ok && !ctx.has_first_wire) {
+                ctx.has_first_wire = true;
+                ctx.first_wire_ttft_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - ctx.req_start).count();
+            }
+        }
     } else {
         sse_emit_openai_chunk(ctx, safe, /*is_reasoning=*/false, nullptr, nullptr, nullptr);
     }
@@ -576,7 +753,14 @@ static void sse_emit_reasoning_piece(SseContext& ctx, const std::string& piece) 
     if (!ctx.ok || piece.empty()) return;
     if (ctx.anthropic && ctx.anth_writer) {
         std::string ev = ctx.anth_writer->emit_thinking_delta(piece);
-        if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
+        if (!ev.empty()) {
+            ctx.ok = send_sse_chunk(ctx.fd, ev);
+            if (ctx.ok && !ctx.has_first_wire) {
+                ctx.has_first_wire = true;
+                ctx.first_wire_ttft_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - ctx.req_start).count();
+            }
+        }
     } else {
         sse_emit_openai_chunk(ctx, piece, /*is_reasoning=*/true, nullptr, nullptr, nullptr);
     }
@@ -619,41 +803,17 @@ static void sse_flush_filters(SseContext& ctx) {
         }
         if (!tail.empty() && ctx.ok) {
             if (ctx.has_tools && ctx.dsml_filter) {
-                tail = ctx.dsml_filter->feed(tail);
-            }
-            if (!tail.empty() && ctx.ok) {
-                if (ctx.anthropic && ctx.anth_writer) {
-                    std::string ev = ctx.anth_writer->emit_text_delta(tail);
-                    if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
-                } else {
-                    sse_emit_openai_chunk(ctx, tail, false, nullptr, nullptr, nullptr);
-                }
+                sse_emit_dsml_events(ctx, ctx.dsml_filter->feed_events(tail));
+            } else if (ctx.anthropic && ctx.anth_writer) {
+                std::string ev = ctx.anth_writer->emit_text_delta(tail);
+                if (!ev.empty()) ctx.ok = send_sse_chunk(ctx.fd, ev);
+            } else {
+                sse_emit_openai_chunk(ctx, tail, false, nullptr, nullptr, nullptr);
             }
         }
     }
     if (ctx.has_tools && ctx.dsml_filter && ctx.ok) {
-        auto fr = ctx.dsml_filter->flush();
-        if (!fr.trailing_text.empty() && ctx.ok) {
-            if (ctx.anthropic && ctx.anth_writer) {
-                std::string ev = ctx.anth_writer->emit_text_delta(fr.trailing_text);
-                if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
-            } else {
-                sse_emit_openai_chunk(ctx, fr.trailing_text, false, nullptr, nullptr, nullptr);
-            }
-        }
-        if (!fr.tool_calls.empty() && ctx.ok) {
-            ctx.saw_tool_calls = true;
-            if (ctx.anthropic && ctx.anth_writer) {
-                for (const auto& tc : fr.tool_calls) {
-                    std::string ev = ctx.anth_writer->emit_tool_use_complete(tc);
-                    if (!ev.empty()) ctx.ok = send_str(ctx.fd, ev);
-                    if (!ctx.ok) break;
-                }
-            } else {
-                std::string tc_delta = serving::format_openai_tool_calls_delta_json(fr.tool_calls);
-                sse_emit_openai_chunk(ctx, "", false, &tc_delta, nullptr, nullptr);
-            }
-        }
+        sse_emit_dsml_events(ctx, ctx.dsml_filter->flush_events());
     }
 }
 
@@ -1030,6 +1190,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             ctx.starts_in_think = conv.rendered.starts_in_think;
             ctx.has_tools = conv.has_tools;
             ctx.has_stops = !conv.stop_sequences.empty();
+            ctx.req_start = tokenize_start;
             if (conv.stream) {
                 ctx.think_split = std::make_unique<serving::ThinkStreamSplitter>(ctx.starts_in_think);
                 if (ctx.has_stops)
@@ -1039,7 +1200,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 ctx.anth_writer = std::make_unique<serving::AnthropicSseWriter>(
                     msg_id, model, prompt_len, conv.want_thinking);
                 ctx.ok = send_sse_headers(cfd);
-                if (ctx.ok) ctx.ok = send_str(cfd, ctx.anth_writer->emit_message_start(0, 0));
+                if (ctx.ok) ctx.ok = send_sse_chunk(cfd, ctx.anth_writer->emit_message_start(0, 0));
             }
 
             if (engine.batch_service_enabled()) {
@@ -1072,9 +1233,14 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 breq->prompt_len = prompt_len;
                 breq->enqueue_ms = steady_ms_now();
                 if (!engine.batch_submit(breq)) {
-                    if (!conv.stream)
+                    if (conv.stream) {
+                        if (send_sse_chunk(cfd, "event: error\ndata: " +
+                                           serving::format_anthropic_error_json("api_error", "batch submit failed") + "\n\n"))
+                            send_sse_end(cfd);
+                    } else {
                         send_json(cfd, 500, "Internal Server Error",
                                   serving::format_anthropic_error_json("api_error", "batch submit failed"));
+                    }
                     ::close(cfd);
                     continue;
                 }
@@ -1110,11 +1276,12 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                         else if (ctx.stopped_by_seq) stop_reason = "stop_sequence";
                         else if (breq->finish_reason == "length") stop_reason = "max_tokens";
                         if (ctx.ok) {
-                            send_str(cfd, ctx.anth_writer->emit_finish(
+                            if (send_sse_chunk(cfd, ctx.anth_writer->emit_finish(
                                 stop_reason, ctx.stopped_by_seq, ctx.matched_stop,
-                                gm.output_tokens, std::min(gm.prompt_tokens, std::max(0, gm.prefix_cached_tokens))));
+                                gm.output_tokens, std::min(gm.prompt_tokens, std::max(0, gm.prefix_cached_tokens)))))
+                                send_sse_end(cfd);
                         }
-                        log_req_done(msg_id, stop_reason.c_str(), gm);
+                        log_req_done(msg_id, stop_reason.c_str(), gm, ctx.first_wire_ttft_ms);
                     } else {
                         while (!breq->is_finished()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         GenerationMetrics gm;
@@ -1156,18 +1323,24 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 gm.tokenize_ms = tokenize_ms;
                 g_metrics.record(gm, active_guard.saw_concurrent);
                 if (!ok && !ctx.stopped_by_seq) {
-                    if (!conv.stream)
+                    if (conv.stream) {
+                        if (send_sse_chunk(cfd, "event: error\ndata: " +
+                                           serving::format_anthropic_error_json("api_error", "generation failed") + "\n\n"))
+                            send_sse_end(cfd);
+                    } else {
                         send_json(cfd, 500, "Internal Server Error",
                                   serving::format_anthropic_error_json("api_error", "generation failed"));
+                    }
                 } else if (conv.stream && ctx.ok) {
                     sse_flush_filters(ctx);
                     std::string stop_reason = "end_turn";
                     if (ctx.saw_tool_calls) stop_reason = "tool_use";
                     else if (ctx.stopped_by_seq) stop_reason = "stop_sequence";
                     else if (gm.output_tokens >= gp.max_tokens && gp.max_tokens > 0) stop_reason = "max_tokens";
-                    send_str(cfd, ctx.anth_writer->emit_finish(
+                    if (send_sse_chunk(cfd, ctx.anth_writer->emit_finish(
                         stop_reason, ctx.stopped_by_seq, ctx.matched_stop,
-                        gm.output_tokens, std::min(gm.prompt_tokens, std::max(0, gm.prefix_cached_tokens))));
+                        gm.output_tokens, std::min(gm.prompt_tokens, std::max(0, gm.prefix_cached_tokens)))))
+                        send_sse_end(cfd);
                 } else if (!conv.stream && ctx.ok) {
                     std::string raw = tokenizer.decode(out_ids);
                     send_json(cfd, 200, "OK",
@@ -1418,6 +1591,7 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
             ctx.starts_in_think = starts_in_think;
             ctx.has_tools = has_tools;
             ctx.has_stops = !stop_seqs.empty();
+            ctx.req_start = tokenize_start;
             if (stream) {
                 if (is_chat)
                     ctx.think_split = std::make_unique<serving::ThinkStreamSplitter>(starts_in_think);
@@ -1468,11 +1642,13 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 if (gp.chat_top_logprobs >= 0) ctx.first_lp = &breq->first_logprobs;
 
                 if (!engine.batch_submit(breq)) {
-                    if (stream)
-                        send_str(cfd, R"(data: {"error":{"message":"batch submit failed","type":"server_error"}})" "\n\n");
-                    else
+                    if (stream) {
+                        if (send_sse_chunk(cfd, R"(data: {"error":{"message":"batch submit failed","type":"server_error"}})" "\n\n"))
+                            send_sse_end(cfd);
+                    } else {
                         send_json(cfd, 500, "Internal Server Error",
                                   R"({"error":{"message":"batch submit failed","type":"server_error"}})");
+                    }
                     ::close(cfd);
                     continue;
                 }
@@ -1500,7 +1676,8 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                     if (ctx.ok && (breq->is_finished() || ctx.stopped_by_seq)) {
                         while (!breq->is_finished()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         if (breq->failed && !ctx.stopped_by_seq) {
-                            send_str(cfd, R"(data: {"error":{"message":"generation failed","type":"server_error"}})" "\n\n");
+                            if (send_sse_chunk(cfd, R"(data: {"error":{"message":"generation failed","type":"server_error"}})" "\n\n"))
+                                send_sse_end(cfd);
                         } else {
                             GenerationMetrics gm;
                             batch_metrics_to_gen(breq->metrics, gm);
@@ -1512,9 +1689,11 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                             else if (ctx.stopped_by_seq) finish = "stop";
                             if (!ctx.got_first && is_chat)
                                 sse_emit_openai_chunk(ctx, "", false, nullptr, nullptr, nullptr);
-                            if (sse_emit_openai_chunk(ctx, "", false, nullptr, finish, &gm))
-                                send_str(cfd, "data: [DONE]\n\n");
-                            log_req_done(id, finish, gm);
+                            if (sse_emit_openai_chunk(ctx, "", false, nullptr, finish, &gm)) {
+                                if (send_sse_chunk(cfd, "data: [DONE]\n\n"))
+                                    send_sse_end(cfd);
+                            }
+                            log_req_done(id, finish, gm, ctx.first_wire_ttft_ms);
                         }
                     } else {
                         while (!breq->is_finished()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1645,11 +1824,13 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 continue;
             }
             if (!ok && !ctx.stopped_by_seq) {
-                if (stream)
-                    send_str(cfd, R"(data: {"error":{"message":"generation failed","type":"server_error"}})" "\n\n");
-                else
+                if (stream) {
+                    if (send_sse_chunk(cfd, R"(data: {"error":{"message":"generation failed","type":"server_error"}})" "\n\n"))
+                        send_sse_end(cfd);
+                } else {
                     send_json(cfd, 500, "Internal Server Error",
                               R"({"error":{"message":"generation failed","type":"server_error"}})");
+                }
                 ::close(cfd);
                 continue;
             }
@@ -1661,8 +1842,11 @@ static void serve_connections(int listen_fd, AldriseDsv41Engine& engine,
                 else if (ctx.stopped_by_seq) finish = "stop";
                 if (!ctx.got_first && is_chat)
                     sse_emit_openai_chunk(ctx, "", false, nullptr, nullptr, nullptr);
-                if (sse_emit_openai_chunk(ctx, "", false, nullptr, finish, &metrics))
-                    send_str(cfd, "data: [DONE]\n\n");
+                if (sse_emit_openai_chunk(ctx, "", false, nullptr, finish, &metrics)) {
+                    if (send_sse_chunk(cfd, "data: [DONE]\n\n"))
+                        send_sse_end(cfd);
+                }
+                log_req_done(id, finish, metrics, ctx.first_wire_ttft_ms);
             } else {
                 std::string text = tokenizer.decode(out_ids);
                 const char* finish = (metrics.output_tokens >= gp.max_tokens &&

@@ -19,8 +19,9 @@ __device__ __forceinline__ void wait() {
 }
 
 __device__ __forceinline__ void trigger() {
-    __threadfence();
-    asm volatile("griddepcontrol.launch_dependents;" :::);
+    // Wave 72: hardware griddepcontrol.wait enforces global visibility after
+    // producer grid exit; dropping __threadfence() removes a full L2 flush stall.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
 template <typename... KArgs, typename... Args>

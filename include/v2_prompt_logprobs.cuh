@@ -12,7 +12,7 @@
 //       rows 1024..1279 : local rank staging  [S/4, 5120] BF16
 //       rows 2048..2063 : local stats        [S, 4] FP32  (16 KB)
 //       rows 2064..2070 : gathered stats     [4*S, 4] FP32 (64 KB)
-//       rows 2304..     : chunk row logprobs [max_rows] FP32 (<=64 KB)
+//       rows 2304..     : chunk row logprobs [max_rows] FP32 (<=128 KB)
 //   * Logits reuse the existing wide_logits [1024, vocab_shard] FP32 buffer.
 //
 // Partitioned log-softmax (exact, no cross-shard approximation):
@@ -49,8 +49,8 @@ static_assert(kPromptLpNormLocalRow + kPromptLpSlice / 4 <= kPromptLpStatsLocalR
 static_assert((size_t)kPromptLpStatsFullRow * HIDDEN_DIM * sizeof(__nv_bfloat16) >=
                   (size_t)4 * kPromptLpSlice * 4 * sizeof(float) + 64,
               "wide_normed stats layout overflow");
-static_assert((size_t)kPromptLpOutRow * HIDDEN_DIM * sizeof(__nv_bfloat16) >=
-                  (size_t)16384 * sizeof(float) + 64,
+static_assert((size_t)(4096 - kPromptLpOutRow) * HIDDEN_DIM * sizeof(__nv_bfloat16) >=
+                  (size_t)32768 * sizeof(float) + 64,
               "wide_normed logprob output layout overflow");
 
 __host__ __device__ inline __nv_bfloat16* prompt_lp_norm_full(__nv_bfloat16* wide_normed) {

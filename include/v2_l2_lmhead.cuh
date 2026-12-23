@@ -1464,9 +1464,20 @@ class L2LmHead {
         if (e != cudaSuccess) return e;
         k_token_metrics<<<m, 256, 0, s>>>(P->tokScal, P->u, P->eu, x, m, R);
         e = cudaGetLastError(); if (e != cudaSuccess) return e;
-        k_screen<R><<<(V + 255) / 256, 256, 0, s>>>(P->P16, P->R16, P->rowScal, P->u,
-                                                    P->xseg, P->tokScal, P->ukey,
-                                                    P->seed_top, V, valid, m, S);
+        static const bool w72_wide = [] {
+            const char* v = std::getenv("DSV41_W72_LMHEAD_WIDE");
+            return v && v[0] == '1' && !v[1];
+        }();
+        if (w72_wide && m > 8) {
+            aldrise_dsv41::w72_dec::w72_l2_screen_wide_kernel<R, 16, false>
+                <<<(V + 255) / 256, 256, 0, s>>>(
+                    P->P16, P->R16, P->rowScal, P->u, P->xseg, P->tokScal, nullptr,
+                    P->ukey, nullptr, P->seed_top, V, valid, m, S, P->offset);
+        } else {
+            k_screen<R><<<(V + 255) / 256, 256, 0, s>>>(P->P16, P->R16, P->rowScal, P->u,
+                                                        P->xseg, P->tokScal, P->ukey,
+                                                        P->seed_top, V, valid, m, S);
+        }
         e = cudaGetLastError(); if (e != cudaSuccess) return e;
         const int mt = (m + 15) / 16;
         switch (mt) {
@@ -1491,23 +1502,44 @@ class L2LmHead {
         k_collect<<<(valid + 255) / 256, 256, 0, s>>>(P->ukey, P->tau_key, P->seed_row,
                                                       P->ids, P->count, V, valid, m);
         e = cudaGetLastError(); if (e != cudaSuccess) return e;
-        switch (mt) {
-            case 1:
-                k_verify<1><<<nb, 256, 0, s>>>(x, P->W, P->partials, m, V, valid, nb,
-                                               P->offset, P->ids, P->count);
-                break;
-            case 2:
-                k_verify<2><<<nb, 256, 0, s>>>(x, P->W, P->partials, m, V, valid, nb,
-                                               P->offset, P->ids, P->count);
-                break;
-            case 3:
-                k_verify<3><<<nb, 256, 0, s>>>(x, P->W, P->partials, m, V, valid, nb,
-                                               P->offset, P->ids, P->count);
-                break;
-            default:
-                k_verify<4><<<nb, 256, 0, s>>>(x, P->W, P->partials, m, V, valid, nb,
-                                               P->offset, P->ids, P->count);
-                break;
+        if (w72_wide) {
+            switch (mt) {
+                case 1:
+                    aldrise_dsv41::w72_dec::w72_l2_verify_mma_ef_kernel<1><<<nb, 256, 0, s>>>(
+                        x, P->W, P->partials, m, V, valid, nb, P->offset, P->ids, P->count);
+                    break;
+                case 2:
+                    aldrise_dsv41::w72_dec::w72_l2_verify_mma_ef_kernel<2><<<nb, 256, 0, s>>>(
+                        x, P->W, P->partials, m, V, valid, nb, P->offset, P->ids, P->count);
+                    break;
+                case 3:
+                    aldrise_dsv41::w72_dec::w72_l2_verify_mma_ef_kernel<3><<<nb, 256, 0, s>>>(
+                        x, P->W, P->partials, m, V, valid, nb, P->offset, P->ids, P->count);
+                    break;
+                default:
+                    aldrise_dsv41::w72_dec::w72_l2_verify_mma_ef_kernel<4><<<nb, 256, 0, s>>>(
+                        x, P->W, P->partials, m, V, valid, nb, P->offset, P->ids, P->count);
+                    break;
+            }
+        } else {
+            switch (mt) {
+                case 1:
+                    k_verify<1><<<nb, 256, 0, s>>>(x, P->W, P->partials, m, V, valid, nb,
+                                                   P->offset, P->ids, P->count);
+                    break;
+                case 2:
+                    k_verify<2><<<nb, 256, 0, s>>>(x, P->W, P->partials, m, V, valid, nb,
+                                                   P->offset, P->ids, P->count);
+                    break;
+                case 3:
+                    k_verify<3><<<nb, 256, 0, s>>>(x, P->W, P->partials, m, V, valid, nb,
+                                                   P->offset, P->ids, P->count);
+                    break;
+                default:
+                    k_verify<4><<<nb, 256, 0, s>>>(x, P->W, P->partials, m, V, valid, nb,
+                                                   P->offset, P->ids, P->count);
+                    break;
+            }
         }
         e = cudaGetLastError(); if (e != cudaSuccess) return e;
         k_top1_reduce<<<m, 256, 0, s>>>(P->partials, nb, out, m, P->offset);

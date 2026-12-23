@@ -43,6 +43,7 @@
 // ============================================================================
 
 #include <cuda_runtime.h>
+#include "v2_direct_tx.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
@@ -84,6 +85,96 @@ inline bool fp8h_evict_enabled() {
     static const bool on = []() {
         const char* e = std::getenv("DSV41_W69_FP8H_EVICT");
         return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
+}
+
+// Wave 73-r19/r21 (Cut A): Multi-column 1-barrier triple-buffered SMEM-A + ldmatrix.x4
+// dense attention GEMMs (0 = off [default], 1 = FP8H SMEM-A BN=64, 2 = Raw FP8 SMEM-A BN=64).
+inline int w73_dense_smema_mode() {
+    static const int mode = []() {
+        const char* e = std::getenv("DSV41_W73_DENSE_SMEMA");
+        return (e && *e) ? std::max(0, std::min(2, std::atoi(e))) : 0;
+    }();
+    return mode;
+}
+
+inline int w73_dense_smema_min_m() {
+    static const int lim = []() {
+        const char* e = std::getenv("DSV41_W73_DENSE_SMEMA_MIN_M");
+        return (e && *e) ? std::max(1, std::min(64, std::atoi(e))) : 17;
+    }();
+    return lim;
+}
+
+// Wave 73-r27: optional lower M threshold for large-K dense projections (K>=4096:
+// wqkv_a K=5120 & wo_a K=4096) where raw SMEM-A + WOA_FUSE_Q beats FP8H even at M=1..8
+// while wq_b (K=1280) & wo_b (K=2048) keep 6.73 b/w FP8H below SMEMA_MIN_M=9. 0-ULP exact.
+inline int w73_dense_smema_largek_min_m() {
+    static const int lim = []() {
+        const char* e = std::getenv("DSV41_W73_DENSE_SMEMA_LARGEK_MIN_M");
+        return (e && *e) ? std::max(0, std::min(64, std::atoi(e))) : 0;
+    }();
+    return lim;
+}
+
+inline int w73_dense_smema_gsk() {
+    static const int g = []() {
+        const char* e = std::getenv("DSV41_W73_DENSE_SMEMA_GSK");
+        return (e && *e) ? std::max(0, std::min(8, std::atoi(e))) : 0;
+    }();
+    return g;
+}
+
+// Wave 73-r30 (Cut 2): 48-SM wave-balanced 2-phase Stream-K for Raw FP8 SMEM-A
+// (wqkv_a, wq_b, wo_a, wo_b at M=1..64; eliminates 1.33x-1.71x tail wave stalls!).
+// 0 = off (default), 1 = 3*SMs (144 CTAs on GB10), 2 = 2*SMs (96 CTAs), 3 = 4*SMs (192 CTAs),
+// 4..1024 = explicit CTA count G.
+inline int w73_dense_smema_streamk_mode() {
+    static const int m = []() {
+        const char* e = std::getenv("DSV41_W73_DENSE_SMEMA_STREAMK");
+        return (e && *e) ? std::max(0, std::min(1024, std::atoi(e))) : 0;
+    }();
+    return m;
+}
+// Wave 73-r34 (Cut B): Stream-K extensions bitmask (default 0):
+//   bit 0 (1): unlock shallow-K wq_b (K=1280, n_tiles_k>=8; kills 128-on-48 1.33x tail on GB10)
+//   bit 1 (2): unlock OutT=float single-group (shared_w13 1152x5120 -> kills 18-CTA gsk=4 1.50x tail)
+//   bit 2 (4): prefer MaxShared carveout on Stream-K SMEM-A (locks 3 CTAs/SM at BM=48 19.5 KiB!)
+inline int w73_dense_smema_streamk_ext() {
+    static const int m = []() {
+        const char* e = std::getenv("DSV41_W73_STREAMK_EXT");
+        return (e && *e) ? std::max(0, std::atoi(e)) : 0;
+    }();
+    return m;
+}
+// Wave 73-r36 (Cut 1): High-SK FP8H-P2144 schedules for M=9..16 (HI=true):
+//   wo_b (K=2048): SK=4,NS=4 -> SK=16,NS=1 (+15.3%, 0 spills, 0-ULP)
+//   wo_a (K=4096): SK=8,NS=4 -> SK=16,NS=2 (+16.2%, 0 spills, 0-ULP)
+//   wqkv_a/wq_b:   honor evict_first W_HINT=2 on HI=true.
+inline bool w73_fp8h_hi_sk16_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W73_FP8H_HI_SK16");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+// Wave 73-r36 (Cut 1b): Optional per-matrix max M to keep wq_b (K=1280, NSTEPS=1)
+// on 6.6 b/w FP8H even when DENSE_SMEMA=2 is active for other projections (default 0 = off).
+inline int w73_wqb_fp8h_max_m() {
+    static const int lim = []() {
+        const char* e = std::getenv("DSV41_W73_WQB_FP8H_MAX_M");
+        return (e && *e) ? std::max(0, std::min(64, std::atoi(e))) : 0;
+    }();
+    return lim;
+}
+// Wave 73-r42: Fast FP8H P2144 path inside fp8h_grouped_woa_fp8_out for K==4096, M<=16
+// (default 0 = off; 1.72x faster than FP8H SMEM-A at M=1..8 and unlocks LARGEK_MIN_M=9
+// to recover 6.6 b/w FP8H DRAM savings on wqkv_a + wo_a + shared_w13; 0-BIT exact).
+inline bool w73_fp8h_woa_p2144_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DSV41_W73_FP8H_WOA_P2144");
+        return e && *e && std::atoi(e) != 0;
     }();
     return on;
 }
@@ -949,7 +1040,7 @@ static __global__ void decode_p2144_k64_kernel(
 // ZERO tile SMEM, ZERO __syncwarp(), 0 spills (LOCAL:0, STACK:0), 0-ULP!
 // NO-PIPE + occupancy-tuned __launch_bounds__ keeps REG=39..61 (30-48 warps/SM)!
 // ----------------------------------------------------------------------------
-template <typename OutT, int SK, int NSTEPS, int W_HINT, bool HI>
+template <typename OutT, int SK, int NSTEPS, int W_HINT, bool HI, bool DirectTx = false>
 __global__ __launch_bounds__(SK * 32,
     (SK >= 20) ? 2 :
     (SK >= 16) ? (HI ? 2 : (NSTEPS == 1 ? 3 : 2)) :
@@ -967,7 +1058,8 @@ void fp8h_p2144_gemv_kernel(
         const uint8_t* __restrict__ sB,
         OutT* __restrict__ C,
         int M, int Ng, int K, int groups, int ldsb,
-        const int32_t* __restrict__ skip_start_pos, int skip_max_sp) {
+        const int32_t* __restrict__ skip_start_pos, int skip_max_sp,
+        aldrise_dsv41::DecodeDirectTx dtx = {}) {
     if (skip_start_pos && *skip_start_pos <= skip_max_sp) return;
     constexpr int KT = 128;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -1054,6 +1146,21 @@ void fp8h_p2144_gemv_kernel(
             c0 += p.x; c1 += p.y;
             if constexpr (HI) { c2 += p.z; c3 += p.w; }
         }
+    }
+    if constexpr (DirectTx) {
+        static_assert(std::is_same_v<OutT, __nv_bfloat16>, "DirectTx requires BF16 output");
+        uint32_t dtx_seq = 0u;
+        if (lane == 0) dtx_seq = aldrise_dsv41::dtx_next_seq(dtx);
+        dtx_seq = __shfl_sync(0xffffffffu, dtx_seq, 0);
+        __nv_bfloat16* tx_dst = aldrise_dsv41::dtx_tx_for_seq(dtx, dtx_seq);
+        __nv_bfloat16* Cbase = tx_dst + size_t(g) * Ng + col + t * 2;
+        if (r < M) aldrise_dsv41::dtx_store_bf16x2_cs(Cbase + size_t(r) * ldc, c0, c1);
+        if constexpr (HI) {
+            if (r + 8 < M) aldrise_dsv41::dtx_store_bf16x2_cs(Cbase + size_t(r + 8) * ldc, c2, c3);
+        }
+        __syncwarp();
+        if (lane == 0) aldrise_dsv41::dtx_last_cta_doorbell(dtx, dtx_seq);
+        return;
     }
     OutT* Cbase = C + size_t(g) * Ng + col + t * 2;
     if (r < M) store_pair(Cbase + size_t(r) * ldc, c0, c1);
@@ -1611,6 +1718,300 @@ __global__ void fp8h_reduce_splitk_kernel(
     else dst[i] = __float2bfloat16_rn(acc);
 }
 
+// ----------------------------------------------------------------------------
+// Wave 73-r19 (Cut A): Multi-Column SMEM-A + ldmatrix.x4 FP8H GEMM (BN = WN*8)
+// Eliminates the 4x-8x L2 activation reload & transpose4x4/SMEM-bounce ALU
+// bottleneck of BN=8 m64_sa_kernel (0-ULP exact, STACK:0, LOCAL:0 on sm_121a).
+// ----------------------------------------------------------------------------
+__device__ __forceinline__ int smema_swz128(int r, int c16) {
+    return r * 128 + ((c16 ^ (r & 7)) << 4);
+}
+__device__ __forceinline__ uint32_t smema_smem_u32(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void smema_cp_async_16(uint32_t dst_smem, const void* src_gmem) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst_smem), "l"(src_gmem) : "memory");
+}
+__device__ __forceinline__ void smema_ldmatrix_x4(
+        uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3, uint32_t smem_addr) {
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(smem_addr));
+}
+
+template <typename OutT, int WN, int TILES, bool HALF_LAST, bool SINGLE_GRP,
+          int W_HINT, int MIN_BLK, bool DirectTx = false>
+__global__ __launch_bounds__(WN * 32, MIN_BLK)
+void fp8h_w73_smema_kernel(
+        const uint8_t* __restrict__ A, const uint8_t* __restrict__ sA,
+        const uint32_t* __restrict__ base_u32,
+        const uint2* __restrict__ grp_u2,
+        const uint32_t* __restrict__ tail_u32,
+        uint32_t lut7,
+        const uint8_t* __restrict__ sB,
+        OutT* __restrict__ C,
+        int M, int Ng, int K, int groups_arg, int ldsb,
+        int grid_sk, size_t split_stride,
+        const int32_t* __restrict__ skip_start_pos, int skip_max_sp,
+        aldrise_dsv41::DecodeDirectTx dtx = {}) {
+    if (skip_start_pos && *skip_start_pos <= skip_max_sp) return;
+    constexpr int KT = 128;
+    constexpr int BM = TILES * 16 - (HALF_LAST ? 8 : 0);
+    constexpr int NT_THREADS = WN * 32;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int r = lane >> 2, t = lane & 3;
+    const int g = SINGLE_GRP ? 0 : int(blockIdx.y);
+    const int groups = SINGLE_GRP ? 1 : groups_arg;
+    const int sk = DirectTx ? 0 : int(blockIdx.z);
+
+    const int col_blk = int(blockIdx.x) * WN + warp;
+    const int col = col_blk * 8;
+    const bool col_valid = (col < Ng);
+
+    const int n_tiles_k = K >> 7;
+    const int kt_begin = (!DirectTx && grid_sk > 1) ? ((sk * n_tiles_k) / grid_sk) : 0;
+    const int kt_end   = (!DirectTx && grid_sk > 1) ? (((sk + 1) * n_tiles_k) / grid_sk) : n_tiles_k;
+    const int n_steps  = kt_end - kt_begin;
+    if (n_steps <= 0) return;
+
+    const int lda = SINGLE_GRP ? K : (K * groups);
+    const int ldc = SINGLE_GRP ? Ng : (Ng * groups);
+    const int ldsa = lda >> 5;
+    const int a_gk0 = SINGLE_GRP ? 0 : (g * K);
+    const int s_gk0 = a_gk0 >> 5;
+
+    __shared__ __align__(128) uint8_t sA_buf[3][BM * 128];
+    __shared__ __align__(16)  uint32_t sAs_buf[3][BM];
+    __shared__ uint32_t sh_dtx_seq;
+
+    auto stage_a = [&](int s_step, int buf) {
+        const int k_off = a_gk0 + (kt_begin + s_step) * KT;
+        const int sk_off = s_gk0 + (kt_begin + s_step) * 4;
+        constexpr int TOTAL_CHUNKS = BM * 8;
+        #pragma unroll
+        for (int idx = tid; idx < TOTAL_CHUNKS; idx += NT_THREADS) {
+            const int row = idx >> 3;
+            const int c16 = idx & 7;
+            const int row_safe = (row < M) ? row : 0;
+            smema_cp_async_16(smema_smem_u32(&sA_buf[buf][smema_swz128(row, c16)]),
+                              A + size_t(row_safe) * lda + k_off + (c16 << 4));
+        }
+        if (tid < BM) {
+            const int row_safe = (tid < M) ? tid : 0;
+            sAs_buf[buf][tid] = __ldg(reinterpret_cast<const uint32_t*>(
+                sA + size_t(row_safe) * ldsa + sk_off));
+        }
+    };
+
+    const uint32_t tile0 = uint32_t(SINGLE_GRP ? col_blk : (g * (Ng >> 3) + col_blk)) * uint32_t(n_tiles_k) + uint32_t(kt_begin);
+    const int sb_col = SINGLE_GRP ? col : (g * Ng + col);
+    uint32_t lut_lo, lut_hi;
+    make_lut_words(lut7, lut_lo, lut_hi);
+
+    // Wave 73-r21: 1-barrier triple-buffered SMEM-A + 1-step software-pipelined
+    // base/grp/scale prefetch + pre-barrier decode_tile_k128 (0-ULP exact, STACK:0).
+    stage_a(0, 0);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+
+    uint4 sm_cur{}; uint2 p_cur{}, gd_cur{}; unsigned swc_cur = 0u;
+    if (col_valid) {
+        sm_cur  = load_v4_stream<W_HINT>(base_u32 + size_t(tile0) * size_t(BASE128_U32) + lane * 4);
+        p_cur   = load_v2_stream<W_HINT>(base_u32 + size_t(tile0) * size_t(BASE128_U32) + 128 + lane * 2);
+        gd_cur  = __ldg(grp_u2 + (tile0 >> 2));
+        swc_cur = __ldg(reinterpret_cast<const unsigned*>(sB + size_t(sb_col >> 5) * ldsb + kt_begin * 4));
+    }
+
+    float c0[TILES], c1[TILES], c2[TILES], c3[TILES];
+    #pragma unroll
+    for (int q = 0; q < TILES; ++q) { c0[q] = 0.f; c1[q] = 0.f; c2[q] = 0.f; c3[q] = 0.f; }
+
+    const int ld_row_in16 = lane & 15;
+    const int ld_k16_half = (lane >> 4) & 1;
+
+    int buf = 0;
+    #pragma unroll 1
+    for (int s = 0; s < n_steps; ++s) {
+        const int nxt_buf = (buf == 2) ? 0 : (buf + 1);
+        const uint32_t ti = tile0 + uint32_t(s);
+        uint4 sm_nxt{}; uint2 p_nxt{}, gd_nxt{}; unsigned swc_nxt = 0u;
+        if (s + 1 < n_steps) {
+            stage_a(s + 1, nxt_buf);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+            if (col_valid) {
+                const uint32_t tin = ti + 1u;
+                sm_nxt  = load_v4_stream<W_HINT>(base_u32 + size_t(tin) * size_t(BASE128_U32) + lane * 4);
+                p_nxt   = load_v2_stream<W_HINT>(base_u32 + size_t(tin) * size_t(BASE128_U32) + 128 + lane * 2);
+                gd_nxt  = __ldg(grp_u2 + (tin >> 2));
+                swc_nxt = __ldg(reinterpret_cast<const unsigned*>(sB + size_t(sb_col >> 5) * ldsb + (kt_begin + s + 1) * 4));
+            }
+        }
+
+        uint32_t b0[4], b4[4];
+        if (col_valid) {
+            decode_tile_k128(sm_cur, p_cur, gd_cur, int(ti & 3u), tail_u32, lut_lo, lut_hi, lane, b0, b4);
+        }
+
+        if (s + 1 < n_steps) asm volatile("cp.async.wait_group 1;" ::: "memory");
+        else                 asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+
+        if (col_valid) {
+            #pragma unroll
+            for (int q = 0; q < TILES; ++q) {
+                const bool has_hi = !(HALF_LAST && (q + 1 == TILES));
+                const int rq = q * 16 + r;
+                const int row_sc = (has_hi && (t & 1)) ? (rq + 8) : rq;
+                const unsigned sx_row = sAs_buf[buf][row_sc];
+                const int sm_r = q * 16 + (has_hi ? ld_row_in16 : (ld_row_in16 & 7));
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c16 = j * 2 + ld_k16_half;
+                    uint32_t a0, a1, a2, a3;
+                    smema_ldmatrix_x4(a0, a1, a2, a3, smema_smem_u32(&sA_buf[buf][smema_swz128(sm_r, c16)]));
+                    mma_mxfp8_m16n8k32(
+                        c0[q], c1[q], c2[q], c3[q],
+                        a0, has_hi ? a1 : 0u, a2, has_hi ? a3 : 0u,
+                        b0[j], b4[j],
+                        unsigned(uint8_t(sx_row >> (8 * j))),
+                        unsigned(uint8_t(swc_cur >> (8 * j))));
+                }
+            }
+        }
+        sm_cur = sm_nxt; p_cur = p_nxt; gd_cur = gd_nxt; swc_cur = swc_nxt;
+        buf = nxt_buf;
+    }
+
+    if constexpr (DirectTx) {
+        static_assert(std::is_same_v<OutT, __nv_bfloat16>, "DirectTx requires BF16 output");
+        if (tid == 0) sh_dtx_seq = aldrise_dsv41::dtx_next_seq(dtx);
+        __syncthreads();
+        const uint32_t dtx_seq = sh_dtx_seq;
+        if (col_valid) {
+            __nv_bfloat16* tx_dst = aldrise_dsv41::dtx_tx_for_seq(dtx, dtx_seq);
+            __nv_bfloat16* Cbase = tx_dst + size_t(g) * Ng + col + t * 2;
+            #pragma unroll
+            for (int q = 0; q < TILES; ++q) {
+                const bool has_hi = !(HALF_LAST && (q + 1 == TILES));
+                const int rq = q * 16 + r;
+                if (rq < M) aldrise_dsv41::dtx_store_bf16x2_cs(Cbase + size_t(rq) * ldc, c0[q], c1[q]);
+                if (has_hi && (rq + 8 < M))
+                    aldrise_dsv41::dtx_store_bf16x2_cs(Cbase + size_t(rq + 8) * ldc, c2[q], c3[q]);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) aldrise_dsv41::dtx_last_cta_doorbell(dtx, dtx_seq);
+        return;
+    }
+
+    if (!col_valid) return;
+    OutT* Cbase = C + size_t(sk) * split_stride + size_t(g) * Ng + col + t * 2;
+    #pragma unroll
+    for (int q = 0; q < TILES; ++q) {
+        const bool has_hi = !(HALF_LAST && (q + 1 == TILES));
+        const int rq = q * 16 + r;
+        if (rq < M) store_pair(Cbase + size_t(rq) * ldc, c0[q], c1[q]);
+        if (has_hi && (rq + 8 < M)) store_pair(Cbase + size_t(rq + 8) * ldc, c2[q], c3[q]);
+    }
+}
+
+// 0-ULP fused split-K FP32 reduction + BF16 rounding + block-32 MXFP8 quant
+// (exact bit-for-bit match to fp8h_reduce_splitk_kernel<bf16> + quantize_act_kernel).
+static __global__ void fp8h_reduce_splitk_to_fp8_kernel(
+        const float* __restrict__ partials,
+        uint8_t* __restrict__ out_fp8,
+        uint8_t* __restrict__ out_scale,
+        int M, int totalN, int grid_sk) {
+    const int ng = totalN >> 5;
+    const size_t total_wg = size_t(M) * size_t(ng);
+    const size_t wg = size_t(blockIdx.x) * size_t(blockDim.x >> 5) + size_t(threadIdx.x >> 5);
+    if (wg >= total_wg) return;
+    const int lane = threadIdx.x & 31;
+    const int row = int(wg / size_t(ng));
+    const int kb  = int(wg - size_t(row) * size_t(ng));
+    const int col = (kb << 5) + lane;
+    const size_t stride = size_t(M) * size_t(totalN);
+    const size_t idx = size_t(row) * size_t(totalN) + size_t(col);
+
+    float acc = partials[idx];
+    for (int sk = 1; sk < grid_sk; ++sk) acc += partials[size_t(sk) * stride + idx];
+    // Preserve exact BF16 grid rounding between wo_a and wo_b
+    const float val = __bfloat162float(__float2bfloat16_rn(acc));
+
+    float m = fabsf(val);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float s = fmaxf(fmaxf(m, 1e-4f), 1e-30f) * (1.0f / 448.0f);
+    const uint32_t bits = __float_as_uint(s);
+    int exp_u = int((bits >> 23) & 0xffu) + ((bits & 0x7fffffu) != 0u ? 1 : 0);
+    if (exp_u < 0) exp_u = 0;
+    if (exp_u > 254) exp_u = 254;
+    const uint8_t ue = static_cast<uint8_t>(exp_u);
+    const float sf = (ue == 0u) ? 5.877471754111438e-39f : __uint_as_float(uint32_t(ue) << 23);
+    const float inv_s = 1.0f / sf;
+    const float qv = fminf(fmaxf(val * inv_s, -448.f), 448.f);
+    out_fp8[idx] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3));
+    if (lane == 0) out_scale[size_t(row) * size_t(ng) + size_t(kb)] = ue;
+}
+
+inline int choose_smema_gsk(int n_cta_n, int n_tiles_k, int M, size_t stride,
+                            float* f32_scratch, size_t f32_cap) {
+    if (!f32_scratch || stride == 0 || f32_cap < stride) return 1;
+    const int forced = w73_dense_smema_gsk();
+    if (forced == 1) return 1;
+    if (forced > 1) {
+        for (int g = forced; g >= 2; --g) {
+            if ((n_tiles_k % g) == 0 && (n_tiles_k / g) >= 2 && size_t(g) * stride <= f32_cap)
+                return g;
+        }
+        return 1;
+    }
+    // Wave 73-r21: For M<=16 (B=1/C=4), F32 split-K partials are tiny (<26 MB/step),
+    // so target 128 CTAs to saturate 48 SMs x 3 CTAs/SM. For M>=17 (C=8 M=20..64),
+    // F32 partial bounce scales as 2*g*M*N*4B (up to 420 MB/step!), while >=56 CTAs
+    // already saturate GB10's 48 SMs / 245 GB/s DRAM -> gsk=1 on wo_b(80) & wq_b(128),
+    // gsk=2 on wo_a(64) & wqkv_a(56), cutting ~303 MB DRAM traffic + 40 reduce launches!
+    const int target_ctas = (M <= 16) ? 128 : 56;
+    if (n_cta_n >= target_ctas) return 1;
+    for (int g : {2, 4, 5, 8}) {
+        if (n_cta_n * g >= target_ctas && (n_tiles_k % g) == 0 && (n_tiles_k / g) >= 4 &&
+            size_t(g) * stride <= f32_cap)
+            return g;
+    }
+    for (int g : {4, 2}) {
+        if ((n_tiles_k % g) == 0 && (n_tiles_k / g) >= 4 && size_t(g) * stride <= f32_cap)
+            return g;
+    }
+    return 1;
+}
+
+template <typename OutT, bool SingleGrp, int W_HINT>
+inline cudaError_t launch_fp8h_w73_smema_shape(
+        const uint8_t* act_fp8, const uint8_t* act_scale,
+        const Fp8hMat& w, OutT* y, int M, int Ng, int K, int groups, int ldsb,
+        int gsk, size_t stride, cudaStream_t s,
+        const int32_t* skip_start_pos, int skip_max_sp) {
+    constexpr int WN = 8;
+    const dim3 grid(Ng / (WN * 8), groups, gsk);
+    auto run = [&](auto ttag, auto htag) -> cudaError_t {
+        constexpr int T = decltype(ttag)::value;
+        constexpr bool H = decltype(htag)::value;
+        constexpr int MIN_BLK = (T == 1) ? 4 : ((T <= 3) ? 3 : 2);
+        fp8h_w73_smema_kernel<OutT, WN, T, H, SingleGrp, W_HINT, MIN_BLK, false>
+            <<<grid, WN * 32, 0, s>>>(
+                act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                M, Ng, K, groups, ldsb, gsk, stride, skip_start_pos, skip_max_sp);
+        return cudaGetLastError();
+    };
+    if (M <= 8)       return run(std::integral_constant<int, 1>{}, std::true_type{});
+    else if (M <= 16) return run(std::integral_constant<int, 1>{}, std::false_type{});
+    else if (M <= 24) return run(std::integral_constant<int, 2>{}, std::true_type{});
+    else if (M <= 32) return run(std::integral_constant<int, 2>{}, std::false_type{});
+    else if (M <= 40) return run(std::integral_constant<int, 3>{}, std::true_type{});
+    else if (M <= 48) return run(std::integral_constant<int, 3>{}, std::false_type{});
+    else if (M <= 56) return run(std::integral_constant<int, 4>{}, std::true_type{});
+    else              return run(std::integral_constant<int, 4>{}, std::false_type{});
+}
+
 inline cudaError_t launch_encode_raw(
         const uint8_t* raw_w, int rows, int cols, int ld,
         uint32_t* d_lut7, uint32_t* dst_base, uint2* dst_grp,
@@ -1664,6 +2065,43 @@ inline cudaError_t dispatch_gemm_impl(
     }
 
     const int ldsb = w.ld_scale > 0 ? w.ld_scale : (K / 32);
+
+    // Wave 73-r19/r21 (Cut A): opt-in 1-barrier triple-buffered WN=8 SMEM-A + ldmatrix.x4 FP8H path
+    if (w73_dense_smema_mode() == 1 && M >= w73_dense_smema_min_m() && M <= 64 &&
+        force_grid_sk == 0 && w.kt == 128 && (Ng & 63) == 0) {
+        const size_t stride = size_t(M) * size_t(w.rows);
+        const int n_cta_n = (Ng >> 6) * groups;
+        const int gsk = choose_smema_gsk(n_cta_n, w.n_tiles_k, M, stride, f32_scratch, f32_cap);
+        const bool ef = fp8h_evict_enabled();
+        if (gsk == 1) {
+            if (groups == 1) {
+                return ef
+                    ? launch_fp8h_w73_smema_shape<OutT, true, 2>(
+                          act_fp8, act_scale, w, y, M, Ng, K, 1, ldsb, 1, 0, s, skip_start_pos, skip_max_sp)
+                    : launch_fp8h_w73_smema_shape<OutT, true, 1>(
+                          act_fp8, act_scale, w, y, M, Ng, K, 1, ldsb, 1, 0, s, skip_start_pos, skip_max_sp);
+            } else {
+                return ef
+                    ? launch_fp8h_w73_smema_shape<OutT, false, 2>(
+                          act_fp8, act_scale, w, y, M, Ng, K, groups, ldsb, 1, 0, s, skip_start_pos, skip_max_sp)
+                    : launch_fp8h_w73_smema_shape<OutT, false, 1>(
+                          act_fp8, act_scale, w, y, M, Ng, K, groups, ldsb, 1, 0, s, skip_start_pos, skip_max_sp);
+            }
+        }
+        cudaError_t e = (groups == 1)
+            ? (ef ? launch_fp8h_w73_smema_shape<float, true, 2>(
+                        act_fp8, act_scale, w, f32_scratch, M, Ng, K, 1, ldsb, gsk, stride, s, skip_start_pos, skip_max_sp)
+                  : launch_fp8h_w73_smema_shape<float, true, 1>(
+                        act_fp8, act_scale, w, f32_scratch, M, Ng, K, 1, ldsb, gsk, stride, s, skip_start_pos, skip_max_sp))
+            : (ef ? launch_fp8h_w73_smema_shape<float, false, 2>(
+                        act_fp8, act_scale, w, f32_scratch, M, Ng, K, groups, ldsb, gsk, stride, s, skip_start_pos, skip_max_sp)
+                  : launch_fp8h_w73_smema_shape<float, false, 1>(
+                        act_fp8, act_scale, w, f32_scratch, M, Ng, K, groups, ldsb, gsk, stride, s, skip_start_pos, skip_max_sp));
+        if (e != cudaSuccess) return e;
+        fp8h_reduce_splitk_kernel<OutT><<<int((stride + 255) / 256), 256, 0, s>>>(
+            f32_scratch, y, stride, gsk, skip_start_pos, skip_max_sp);
+        return cudaGetLastError();
+    }
 
     // Multi-panel M = 17..64 (0-ULP exact with W54 SK schedules!)
     if (M > 16) {
@@ -1841,13 +2279,15 @@ inline cudaError_t dispatch_gemm_impl(
         return run_inter_cta_splitk(std::min(force_grid_sk, w.n_tiles_k));
     }
 
-    // Wave 66: W55 high-SK schedules unified for M<=8 and M=9..16 (HI=true)
-    // except K=5120 (SK=10 avoids register spill) and K=1280 (W_HINT=1).
+    // Wave 66 / Wave 73-r36: W55 high-SK schedules unified for M<=8 and M=9..16 (HI=true);
+    // DSV41_W73_FP8H_HI_SK16=1 upgrades HI=true wo_b (SK=4->16,NS=1) & wo_a (SK=8->16,NS=2).
     const dim3 grid(Ng / 8, groups);
+    const bool hi_sk16 = w73_fp8h_hi_sk16_enabled();
+    const bool ef_on   = fp8h_evict_enabled();
     if (groups == 1) {
         if (K == 5120) {
             if (!is_hi) {
-                if (fp8h_evict_enabled())
+                if (ef_on)
                     fp8h_p2144_gemv_kernel<OutT, 20, 2, 2, false><<<grid, 20 * 32, 0, s>>>(
                         act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                         M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
@@ -1855,15 +2295,24 @@ inline cudaError_t dispatch_gemm_impl(
                     fp8h_p2144_gemv_kernel<OutT, 20, 2, 1, false><<<grid, 20 * 32, 0, s>>>(
                         act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                         M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
-            } else
+            } else if (hi_sk16 && ef_on) {
+                fp8h_p2144_gemv_kernel<OutT, 10, 4, 2, true><<<grid, 10 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                    M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+            } else {
                 fp8h_p2144_gemv_kernel<OutT, 10, 4, 1, true><<<grid, 10 * 32, 0, s>>>(
                     act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                     M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+            }
             return cudaGetLastError();
         }
         if (K == 1280) {
             if (!is_hi)
                 fp8h_p2144_gemv_kernel<OutT, 10, 1, 0, false><<<grid, 10 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                    M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+            else if (hi_sk16 && ef_on)
+                fp8h_p2144_gemv_kernel<OutT, 10, 1, 2, true><<<grid, 10 * 32, 0, s>>>(
                     act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                     M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
             else
@@ -1877,7 +2326,16 @@ inline cudaError_t dispatch_gemm_impl(
                 fp8h_p2144_gemv_kernel<OutT, 16, 1, 1, false><<<grid, 16 * 32, 0, s>>>(
                     act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                     M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
-            else
+            else if (hi_sk16) {
+                if (ef_on)
+                    fp8h_p2144_gemv_kernel<OutT, 16, 1, 2, true><<<grid, 16 * 32, 0, s>>>(
+                        act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                        M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+                else
+                    fp8h_p2144_gemv_kernel<OutT, 16, 1, 1, true><<<grid, 16 * 32, 0, s>>>(
+                        act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                        M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
+            } else
                 fp8h_p2144_gemv_kernel<OutT, 4, 4, 1, true><<<grid, 4 * 32, 0, s>>>(
                     act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                     M, Ng, K, 1, ldsb, skip_start_pos, skip_max_sp);
@@ -1918,7 +2376,7 @@ inline cudaError_t dispatch_gemm_impl(
         }
     } else if (K == 4096) {
         if (!is_hi) {
-            if (fp8h_evict_enabled())
+            if (ef_on)
                 fp8h_p2144_gemv_kernel<OutT, 16, 2, 2, false><<<grid, 16 * 32, 0, s>>>(
                     act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                     M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
@@ -1926,10 +2384,20 @@ inline cudaError_t dispatch_gemm_impl(
                 fp8h_p2144_gemv_kernel<OutT, 16, 2, 1, false><<<grid, 16 * 32, 0, s>>>(
                     act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                     M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
-        } else
+        } else if (hi_sk16) {
+            if (ef_on)
+                fp8h_p2144_gemv_kernel<OutT, 16, 2, 2, true><<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                    M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
+            else
+                fp8h_p2144_gemv_kernel<OutT, 16, 2, 1, true><<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
+                    M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
+        } else {
             fp8h_p2144_gemv_kernel<OutT, 8, 4, 1, true><<<grid, 8 * 32, 0, s>>>(
                 act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, y,
                 M, Ng, K, groups, ldsb, skip_start_pos, skip_max_sp);
+        }
         return cudaGetLastError();
     }
 
@@ -2194,6 +2662,142 @@ inline cudaError_t fp8h_gemm_bf16_out(
     return detail::dispatch_gemm_impl<__nv_bfloat16>(
         act_fp8, act_scale, w, y, M, f32_scratch, f32_cap, s,
         0, 0, skip_start_pos, skip_max_sp);
+}
+
+// Wave 73-r15 / r19 (Cut 2 + Cut A): Parity-Known Direct-TX + Last-CTA Doorbell for wo_b
+// (M = 1..16 via BN=8 640 CTAs; or M >= SMEMA_MIN_M && M <= 32 via SMEM-A BN=32 160 CTAs).
+inline cudaError_t fp8h_gemm_bf16_direct_tx(
+        const uint8_t* act_fp8, const uint8_t* act_scale,
+        const Fp8hMat& w, int M,
+        const aldrise_dsv41::DecodeDirectTx& dtx, cudaStream_t s) {
+    if (!act_fp8 || !act_scale || !w.valid() || !dtx.active() ||
+        M < 1 || M > 32 || w.groups != 1 || w.cols != 2048 ||
+        w.rows != 5120 || w.kt != 128)
+        return cudaErrorInvalidValue;
+    if ((reinterpret_cast<uintptr_t>(act_fp8) & 31u) != 0 ||
+        (reinterpret_cast<uintptr_t>(act_scale) & 3u) != 0)
+        return cudaErrorInvalidValue;
+    const int ldsb = w.ld_scale > 0 ? w.ld_scale : (w.cols / 32);
+    if (w73_dense_smema_mode() == 1 && M >= w73_dense_smema_min_m()) {
+        if (dtx.total_ctas != uint32_t(w.rows / 64)) return cudaErrorInvalidValue;
+        const dim3 grid(w.rows / 64, 1, 1);
+        auto run_dtx = [&](auto ttag, auto htag) -> cudaError_t {
+            constexpr int T = decltype(ttag)::value;
+            constexpr bool H = decltype(htag)::value;
+            constexpr int MIN_BLK = (T == 1) ? 4 : 3;
+            if (fp8h_evict_enabled())
+                detail::fp8h_w73_smema_kernel<__nv_bfloat16, 8, T, H, true, 2, MIN_BLK, true>
+                    <<<grid, 8 * 32, 0, s>>>(
+                        act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, nullptr,
+                        M, w.rows, w.cols, 1, ldsb, 1, 0, nullptr, -1, dtx);
+            else
+                detail::fp8h_w73_smema_kernel<__nv_bfloat16, 8, T, H, true, 1, MIN_BLK, true>
+                    <<<grid, 8 * 32, 0, s>>>(
+                        act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, nullptr,
+                        M, w.rows, w.cols, 1, ldsb, 1, 0, nullptr, -1, dtx);
+            return cudaGetLastError();
+        };
+        if (M <= 8)       return run_dtx(std::integral_constant<int, 1>{}, std::true_type{});
+        else if (M <= 16) return run_dtx(std::integral_constant<int, 1>{}, std::false_type{});
+        else if (M <= 24) return run_dtx(std::integral_constant<int, 2>{}, std::true_type{});
+        else              return run_dtx(std::integral_constant<int, 2>{}, std::false_type{});
+    }
+    if (M > 16 || dtx.total_ctas != uint32_t(w.rows / 8)) return cudaErrorInvalidValue;
+    const dim3 grid(w.rows / 8, 1);
+    if (M <= 8) {
+        detail::fp8h_p2144_gemv_kernel<__nv_bfloat16, 16, 1, 1, false, true>
+            <<<grid, 16 * 32, 0, s>>>(
+                act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, nullptr,
+                M, w.rows, w.cols, 1, ldsb, nullptr, -1, dtx);
+    } else if (w73_fp8h_hi_sk16_enabled()) {
+        if (fp8h_evict_enabled())
+            detail::fp8h_p2144_gemv_kernel<__nv_bfloat16, 16, 1, 2, true, true>
+                <<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, nullptr,
+                    M, w.rows, w.cols, 1, ldsb, nullptr, -1, dtx);
+        else
+            detail::fp8h_p2144_gemv_kernel<__nv_bfloat16, 16, 1, 1, true, true>
+                <<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, nullptr,
+                    M, w.rows, w.cols, 1, ldsb, nullptr, -1, dtx);
+    } else {
+        detail::fp8h_p2144_gemv_kernel<__nv_bfloat16, 4, 4, 1, true, true>
+            <<<grid, 4 * 32, 0, s>>>(
+                act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, nullptr,
+                M, w.rows, w.cols, 1, ldsb, nullptr, -1, dtx);
+    }
+    return cudaGetLastError();
+}
+
+// Wave 73-r19 (Cut A): Fused FP8H SMEM-A grouped wo_a -> direct MXFP8 (fp8 + UE8M0)
+// via L2-resident split-K partial reduction + BF16-rounded block-32 quant epilogue.
+inline cudaError_t fp8h_grouped_woa_fp8_out(
+        const uint8_t* act_fp8, const uint8_t* act_scale,
+        const Fp8hMat& w, uint8_t* out_fp8, uint8_t* out_scale,
+        int M, int g_local, float* f32_scratch, size_t f32_cap, cudaStream_t s) {
+    if (!act_fp8 || !act_scale || !out_fp8 || !out_scale || !f32_scratch ||
+        !w.valid() || M < 1 || M > 64 || g_local <= 0 || (w.rows % g_local) != 0 ||
+        w.kt != 128)
+        return cudaErrorInvalidValue;
+    const int Ng = w.rows / g_local;
+    const int K  = w.cols;
+    if ((Ng & 63) != 0 || (reinterpret_cast<uintptr_t>(act_fp8) & 31u) != 0 ||
+        (reinterpret_cast<uintptr_t>(act_scale) & 3u) != 0)
+        return cudaErrorInvalidValue;
+    const size_t stride = size_t(M) * size_t(w.rows);
+    if (f32_cap < stride) return cudaErrorInvalidValue;
+    const int ldsb = w.ld_scale > 0 ? w.ld_scale : (K / 32);
+    const bool ef = fp8h_evict_enabled();
+    if (w73_fp8h_woa_p2144_enabled() && K == 4096 && g_local >= 2 && g_local <= 8 && M <= 16) {
+        const dim3 grid(Ng / 8, g_local);
+        const bool is_hi   = (M > 8);
+        const bool hi_sk16 = w73_fp8h_hi_sk16_enabled();
+        if (!is_hi) {
+            if (ef)
+                detail::fp8h_p2144_gemv_kernel<float, 16, 2, 2, false><<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, f32_scratch,
+                    M, Ng, K, g_local, ldsb, nullptr, -1);
+            else
+                detail::fp8h_p2144_gemv_kernel<float, 16, 2, 1, false><<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, f32_scratch,
+                    M, Ng, K, g_local, ldsb, nullptr, -1);
+        } else if (hi_sk16) {
+            if (ef)
+                detail::fp8h_p2144_gemv_kernel<float, 16, 2, 2, true><<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, f32_scratch,
+                    M, Ng, K, g_local, ldsb, nullptr, -1);
+            else
+                detail::fp8h_p2144_gemv_kernel<float, 16, 2, 1, true><<<grid, 16 * 32, 0, s>>>(
+                    act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, f32_scratch,
+                    M, Ng, K, g_local, ldsb, nullptr, -1);
+        } else {
+            detail::fp8h_p2144_gemv_kernel<float, 8, 4, 1, true><<<grid, 8 * 32, 0, s>>>(
+                act_fp8, act_scale, w.base, w.grp, w.tail, w.lut7, w.scale, f32_scratch,
+                M, Ng, K, g_local, ldsb, nullptr, -1);
+        }
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+        const size_t total_wg = size_t(M) * size_t(w.rows >> 5);
+        detail::fp8h_reduce_splitk_to_fp8_kernel<<<int((total_wg + 7) / 8), 256, 0, s>>>(
+            f32_scratch, out_fp8, out_scale, M, w.rows, 1);
+        return cudaGetLastError();
+    }
+    const int n_cta_n = (Ng >> 6) * g_local;
+    const int gsk = detail::choose_smema_gsk(n_cta_n, w.n_tiles_k, M, stride, f32_scratch, f32_cap);
+    cudaError_t e = (g_local == 1)
+        ? (ef ? detail::launch_fp8h_w73_smema_shape<float, true, 2>(
+                    act_fp8, act_scale, w, f32_scratch, M, Ng, K, 1, ldsb, gsk, stride, s, nullptr, -1)
+              : detail::launch_fp8h_w73_smema_shape<float, true, 1>(
+                    act_fp8, act_scale, w, f32_scratch, M, Ng, K, 1, ldsb, gsk, stride, s, nullptr, -1))
+        : (ef ? detail::launch_fp8h_w73_smema_shape<float, false, 2>(
+                    act_fp8, act_scale, w, f32_scratch, M, Ng, K, g_local, ldsb, gsk, stride, s, nullptr, -1)
+              : detail::launch_fp8h_w73_smema_shape<float, false, 1>(
+                    act_fp8, act_scale, w, f32_scratch, M, Ng, K, g_local, ldsb, gsk, stride, s, nullptr, -1));
+    if (e != cudaSuccess) return e;
+    const size_t total_wg = size_t(M) * size_t(w.rows >> 5);
+    detail::fp8h_reduce_splitk_to_fp8_kernel<<<int((total_wg + 7) / 8), 256, 0, s>>>(
+        f32_scratch, out_fp8, out_scale, M, w.rows, gsk);
+    return cudaGetLastError();
 }
 
 inline cudaError_t fp8h_gemm_f32_out(

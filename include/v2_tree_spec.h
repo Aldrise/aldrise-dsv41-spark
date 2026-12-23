@@ -29,8 +29,8 @@
 namespace aldrise_dsv41 {
 namespace tree_spec {
 
-constexpr int kMaxTreeNodes = 16; // MAX_VERIFY_ROWS (DSV41)
-constexpr int kMaxMtpSlots = 16;  // DSPARK_MAX_BLOCK
+constexpr int kMaxTreeNodes = 32; // <= MAX_VERIFY_ROWS (DSV41; anc_mask is 64-bit)
+constexpr int kMaxMtpSlots = 32;  // up to 2x DSPARK_MAX_BLOCK (CHAIN2)
 constexpr int kMaxForkChain = 3;  // DSpark FORK_DEPTH
 
 enum NodeKind : uint8_t {
@@ -67,8 +67,10 @@ struct CostModel {
     // verify_ms[m] = measured Spark 4 GB10 verify wall time with m tree
     // nodes (root included). Index 0 unused; <=0 entries fall back to linear.
     float verify_ms[kMaxTreeNodes + 1] = {
-        0.0f, 20.70f, 24.70f, 28.60f, 32.00f, 35.30f, 38.50f, 41.60f,
-        44.80f, 48.00f, 51.20f, 54.40f, 57.60f, 60.80f, 64.00f, 67.20f, 70.40f
+        0.0f, 19.50f, 22.50f, 25.00f, 27.30f, 29.50f, 31.70f, 33.90f,
+        36.10f, 38.30f, 40.30f, 42.30f, 44.30f, 46.20f, 48.10f, 50.00f, 51.80f,
+        53.30f, 54.80f, 56.30f, 57.80f, 59.30f, 60.80f, 62.30f, 63.80f,
+        65.30f, 66.80f, 68.30f, 69.80f, 71.30f, 72.80f, 74.30f, 75.80f
     };
     float fallback_base_ms = 20.7f;
     float fallback_row_ms = 3.25f;

@@ -32,6 +32,7 @@ NsaMhcState::FullPrefixBuffers NsaMhcState::prefix_full_buffers() {
 #include "shared_gumbel.cuh"
 #include "prefill_plan.h"
 #include "head_screen.cuh"
+#include "v2_w72_decode_opt.cuh"
 #include "v2_l2_lmhead.cuh"
 #include "draft_width.h"
 #include "copy_sam_w11.h"
@@ -39,6 +40,7 @@ NsaMhcState::FullPrefixBuffers NsaMhcState::prefix_full_buffers() {
 #include "engram_layout.h"
 #include "v2_packed_cache.h"
 #include "v2_tma_moe.cuh"
+#include "v2_w72_mega_mhc_fp8.cuh"
 #include "v2_decode_moe.cuh"
 #include "v2_decode_moe_tc.cuh"
 #include "v2_decode_plan.cuh"
@@ -55,6 +57,7 @@ NsaMhcState::FullPrefixBuffers NsaMhcState::prefix_full_buffers() {
 #include "v2_prompt_logprobs.cuh"
 #include "v2_slot_sam.h"
 #include "v2_tree_spec.h"
+#include "v2_dp_tree_spec.h"
 #include <memory>
 
 #include <sys/stat.h>
@@ -1177,6 +1180,8 @@ struct AldriseDsv41Engine::Impl {
     cudaStream_t stream = nullptr;
     cudaStream_t mhc_stream = nullptr;
     cudaStream_t shared_stream = nullptr;   // P2: side stream for replicated shared expert
+    cudaStream_t pf_shared_stream = nullptr; // Wave 73-r29: low-prio prefill shared stream (0 decode impact)
+    cudaStream_t pf_mhc_stream = nullptr;    // Wave 73-r29: low-prio prefill mHC-B stream
     cudaEvent_t ev_shared_fork = nullptr;
     cudaEvent_t ev_shared_done = nullptr;
     cudaStream_t tc_gu_stream = nullptr;    // Wave 70: side stream for 2-stream tc_gate_up
@@ -1184,6 +1189,7 @@ struct AldriseDsv41Engine::Impl {
     cudaEvent_t ev_tc_gu_done = nullptr;
     cudaEvent_t ev_mhc_fork = nullptr;
     cudaEvent_t ev_mhc_join = nullptr;
+    cudaEvent_t ev_half0_done = nullptr;    // Wave 73-r29: dedicated Early Half-0 gather completion event
     bool initialized = false;
     CheckpointWorkspace checkpoint;
     bool trace_last_row = false, first_request = true;
@@ -1612,6 +1618,8 @@ struct AldriseDsv41Engine::Impl {
         size_t saved_bytes = 0;
         uint8_t *fp8_local = nullptr, *qfp8 = nullptr, *qsc = nullptr;
         uint8_t *routes_local = nullptr, *fp8_full = nullptr;
+        CUtensorMap fp8_x_map{};
+        bool fp8_x_map_ready = false;
         // W6: contiguous 48-byte per-row compact routes (786 KiB at 16K) so
         // k_count_experts/k_scatter_pairs avoid strided 5328-byte reads.
         uint8_t *routes_full = nullptr;
@@ -1626,6 +1634,7 @@ struct AldriseDsv41Engine::Impl {
         int32_t *tokens = nullptr, *pair = nullptr;
         float *weights = nullptr;
         v2_moe::Tile *tiles = nullptr;
+        v2_moe::Tile *tiles_w13 = nullptr;
         int32_t *counts = nullptr, *offsets = nullptr, *cursor = nullptr;
         int32_t *tile_offsets = nullptr, *nt_dev = nullptr;
         __nv_bfloat16 *taps = nullptr;
@@ -1641,7 +1650,11 @@ struct AldriseDsv41Engine::Impl {
         struct ProfEv { cudaEvent_t a = nullptr, b = nullptr; int stage = 0; };
         std::vector<ProfEv> prof;
         int prof_base = 0;
-        enum ProfStage { P_ATTN = 0, P_KV, P_FP8, P_TMA, P_RS, P_ENGRAM, P_IDX, P_TOTAL };
+        enum ProfStage {
+            P_ATTN = 0, P_KV, P_FP8, P_TMA, P_RS, P_ENGRAM, P_IDX,
+            P_ATTN_PREP, P_ATTN_STATE, P_ATTN_APPLY, P_MHC_ATTN,
+            P_ROUTE_PACK, P_W13, P_W2, P_MHC_FFN, P_TOTAL
+        };
         // Indexer scratch (65536-key MXFP4 layout).
         uint8_t *idx_raw = nullptr;
         uint4 *idx_pk = nullptr;
@@ -2196,7 +2209,11 @@ struct AldriseDsv41Engine::Impl {
                     cmd.tokens[2] = 1;
                     cmd.tokens[3] = (start + cmd.rows < n) ? ids[start + cmd.rows] : -1;
                 }
-                if (!echo_lp && (cfg.bounded_prefill || cfg.bounded_rows) &&
+                static const bool w72_no_bounded_rows = [] {
+                    const char* v = std::getenv("DSV41_W72_NO_BOUNDED_ROWS");
+                    return v && v[0] == '1' && !v[1];
+                }();
+                if (!echo_lp && !w72_no_bounded_rows && (cfg.bounded_prefill || cfg.bounded_rows) &&
                     cfg.num_layers == NUM_LAYERS && !std::getenv("DSV41_DEBUG_TRACE")) {
                     cmd.tokens[0] = prefill_rows::omit(remaining);
                     cmd.tokens[1] = cfg.bounded_rows ? end : 0;
@@ -2274,7 +2291,10 @@ struct AldriseDsv41Engine::Impl {
         comm.set_prefill_rows(M);
         if (!cuda_ok(engram.prefill_record_tokens(host_tokens, chunk_start, M, stream),
                      "engram.prefill_record_tokens")) return false;
-        {
+        // Wave 73-r46: On last_chunk (identical on all TP ranks via segment_end),
+        // next_rows is always 0; skip the blocking management-LAN TCP collective
+        // and 64 KiB recv_next allocation.
+        if (!last_chunk) {
             int got_start = 0, got_rows = 0;
             std::vector<int32_t> recv_next;
             if (!next_tokens) recv_next.resize((size_t)chunk_size);
@@ -2699,10 +2719,232 @@ struct AldriseDsv41Engine::Impl {
     // decode tiles (near DRAM roof); M > 16 runs the TMA W13 + flat W2 path
     // so each expert's weights stream once for all 17..64 rows. Device-only
     // and CUDA graph capture safe: route -> Plan -> shared -> (W13 + W2).
+    // Wave 73-r30 (Cut 1 & Cut 3): 4-band Direct-TX Streaming RDMA for MoE W2 & wo_b.
+    // DSV41_W73_MOE_REDASYNC: 0=off (default), 1=legacy M=9..32, 2=C=8 M=25..48(64), 3=M=9..48(64).
+    // DSV41_W73_WOB_REDASYNC: 0=off (default), 1=C=8 M=25..64, 2=M=12..64.
+    static int w73_moe_redasync_mode() {
+        static const int mode = []() {
+            const char* v = std::getenv("DSV41_W73_MOE_REDASYNC");
+            // 0=off; 1..3=legacy Direct-TX; 4=r38 L2-Band-Copy G=96 (M=4..48);
+            // 5=r38 L2-Band-Copy G=144/160 (M=4..48); 6=r38 L2-Band-Copy G=96 (M=4..16 only);
+            // 7=r38 L2-Band-Copy G=96 (M=9..48 only).
+            return (v && *v) ? std::max(0, std::min(7, std::atoi(v))) : 0;
+        }();
+        return mode;
+    }
+    static bool w73_moe_redasync_enabled() { return w73_moe_redasync_mode() > 0; }
+    static int w73_wob_redasync_mode() {
+        static const int mode = []() {
+            const char* v = std::getenv("DSV41_W73_WOB_REDASYNC");
+            // 0=off; 1..2=legacy Direct-TX; 3=r38 L2-Band-Copy WN=8 G=48 (M=9..48);
+            // 4=r38 L2-Band-Copy WN=4 G=96 (M=9..48); 5=r38 L2-Band-Copy WN=8 G=48 (M=9..24 only).
+            return (v && *v) ? std::max(0, std::min(5, std::atoi(v))) : 0;
+        }();
+        return mode;
+    }
+    // Wave 73-r15 (Cut 2): Parity-Known Direct-TX + Last-CTA Doorbell (opt-in, default 0).
+    // 1 = M<=15 (preserves Owner-AG at M>=16); 2 = M<=16 (also bypasses Owner-AG at M=16).
+    static int w73_direct_tx_mode() {
+        static const int m = []() {
+            const char* v = std::getenv("DSV41_W73_DIRECT_TX");
+            return (v && *v) ? std::max(0, std::min(2, std::atoi(v))) : 0;
+        }();
+        return m;
+    }
+    static int w73_direct_tx_max_m() {
+        static const int lim = []() {
+            const char* v = std::getenv("DSV41_W73_DIRECT_TX_MAX_M");
+            if (v && *v) return std::max(1, std::min(32, std::atoi(v)));
+            return (w73_direct_tx_mode() >= 2) ? 16 : 15;
+        }();
+        return lim;
+    }
+    static int resolve_v2_dec_tc_t(int M) {
+        static const int tc_low_t = []() {
+            const char* v = std::getenv("DSV41_W73_TC_LOW_T");
+            int t = (v && *v) ? std::atoi(v) : 0;
+            return t <= 0 ? 0 : (t < 2 ? 2 : (t > 8 ? 8 : t));
+        }();
+        if (tc_low_t > 0 && M <= 16) return tc_low_t;
+        static const int tc_t_cfg = []() {
+            const char* v = std::getenv("DSV41_DEC_TC_MOE_T");
+            int t = (v && *v) ? std::atoi(v) : 0;
+            return t <= 0 ? 0 : (t < 2 ? 2 : (t > 8 ? 8 : t));
+        }();
+        static const int tc_t_hi = []() {
+            const char* v = std::getenv("DSV41_DEC_TC_MOE_T_HI");
+            int t = (v && *v) ? std::atoi(v) : 2;
+            return t < 2 ? 2 : (t > 8 ? 8 : t);
+        }();
+        static const int tc_t_cutoff = []() {
+            const char* v = std::getenv("DSV41_DEC_TC_MOE_T_CUTOFF");
+            int c = (v && *v) ? std::atoi(v) : 22;
+            return c < 1 ? 22 : c;
+        }();
+        return tc_t_cfg > 0 ? tc_t_cfg : ((M <= tc_t_cutoff) ? 4 : tc_t_hi);
+    }
+    bool can_w73_wo_b_direct_tx(const LayerAttnWeights& attn, int M, uint32_t* out_ctas = nullptr) const {
+        if (out_ctas) *out_ctas = 0u;
+        if (w73_direct_tx_mode() <= 0 || !v2_enabled || !v2.ring || checkpoint_prefill)
+            return false;
+        if (attn.dec_fp4 && attn.dec_fp4->active) return false;
+        if (!v2.ring->can_direct_tx(M, w73_direct_tx_max_m())) return false;
+        const uint32_t ctas = fp8_ws.direct_tx_wo_b_ctas(attn.wo_b, M);
+        if (ctas == 0u) return false;
+        if (out_ctas) *out_ctas = ctas;
+        return true;
+    }
+    bool can_w73_moe_direct_tx(int M, const __nv_bfloat16* local_out, uint32_t* out_ctas) const {
+        if (out_ctas) *out_ctas = 0u;
+        if (w73_direct_tx_mode() <= 0 || !v2_enabled || !v2.ring) return false;
+        if (!v2.ring->can_direct_tx(M, w73_direct_tx_max_m())) return false;
+        if (M >= v2.dec_tma_min_m) return false;
+        static const int tc_min_m = []() {
+            const char* v = std::getenv("DSV41_DEC_TC_MOE_MIN_M");
+            return (v && *v) ? std::atoi(v) : 17;
+        }();
+        static const bool narrow = []() {
+            const char* v = std::getenv("DSV41_W48_MOE_NARROW");
+            return v && v[0] == '1' && !v[1];
+        }();
+        const int tc_t = resolve_v2_dec_tc_t(M);
+        const bool tc_path = tc_min_m > 0 && M >= tc_min_m && M <= 64 &&
+            v2.tc_plan != nullptr && v2.tc_cold_out != nullptr && v2.tc_hot_out != nullptr;
+        if (tc_path) {
+            const bool cold3 = narrow && tc_t <= 4;
+            if (M >= 9 && M <= 16 && cold3 &&
+                v2_decode_moe_tc::w52_moe_fast() &&
+                v2_decode_moe_tc::w66_tc_moe_fused_mode() > 0 &&
+                !(uintptr_t(local_out) & 7u) &&
+                (!v2.shared || !(uintptr_t(v2.shared) & 15u))) {
+                if (out_ctas) *out_ctas = uint32_t(HIDDEN_DIM / 32); // 160 CTAs
+                return true;
+            }
+            return false;
+        }
+        const bool scalar4 = narrow && M <= 16;
+        if (v2_decode_moe::w66_mx_moe_enabled() && scalar4 &&
+            !v2_decode_moe::decode_moe_pdl_enabled() &&
+            M >= v2_decode_moe::w66_mx_moe_min_m() && M <= 16 &&
+            v2.y && v2.ys && !(uintptr_t(v2.y) & 3u) && !(uintptr_t(v2.ys) & 1u)) {
+            if (out_ctas) *out_ctas = uint32_t(HIDDEN_DIM / 16); // 320 CTAs
+            return true;
+        }
+        return false;
+    }
+    bool can_w73_wo_b_redasync(const LayerAttnWeights& attn, int M, uint32_t* out_cpb = nullptr) const {
+        if (out_cpb) *out_cpb = 0u;
+        const int mode = w73_wob_redasync_mode();
+        if (mode <= 0 || !v2_enabled || !v2.ring || checkpoint_prefill) return false;
+        const int min_m = (mode >= 3) ? 9 : ((mode == 1) ? 25 : 12);
+        const int max_m = (mode == 5) ? 24 : ((mode >= 3) ? 48 : 64);
+        if (M < min_m || M > max_m) return false;
+        if (attn.dec_fp4 && attn.dec_fp4->active) return false;
+        if (!v2.ring->can_decode_redasync(M)) return false;
+        const uint32_t cpb = fp8_ws.band_tx_wo_b_ctas_per_band(attn.wo_b, M);
+        if (cpb == 0u) return false;
+        if (out_cpb) *out_cpb = cpb;
+        return true;
+    }
+    bool can_v2_decode_moe_redasync(int M, const __nv_bfloat16* local_out) const {
+        const int mode = w73_moe_redasync_mode();
+        if (mode <= 0 || !v2_enabled || !v2.ring) return false;
+        if (!v2.ring->can_decode_redasync(M)) return false;
+        static const int tc_min_m = []() {
+            const char* v = std::getenv("DSV41_DEC_TC_MOE_MIN_M");
+            return (v && *v) ? std::atoi(v) : 17;
+        }();
+        const int tc_t = resolve_v2_dec_tc_t(M);
+        static const bool narrow = [] {
+            const char* v = std::getenv("DSV41_W48_MOE_NARROW");
+            return v && v[0] == '1' && !v[1];
+        }();
+        const int w66_mode = v2_decode_moe_tc::w66_tc_moe_fused_mode();
+        const int w66_max_m = (w66_mode >= 2) ? 64 : 48;
+        if (mode >= 4) {
+            // Wave 73-r38 L2-Band-Copy: covers BOTH scalar4 dn_w73_mx_pipe (M=4..16)
+            // and TC down_fused_w66_zs (M=17..48, unless mode==6 restricts to M<=16).
+            const int ra_min_m = (mode == 7) ? 9 : 4;
+            if (M < ra_min_m || M >= v2.dec_tma_min_m) return false;
+            const bool is_tc = tc_min_m > 0 && M >= tc_min_m && M <= 64 &&
+                v2.tc_plan != nullptr && v2.tc_cold_out != nullptr && v2.tc_hot_out != nullptr;
+            if (is_tc) {
+                if (mode == 6 || M > w66_max_m) return false;
+                return narrow && tc_t <= 4 && v2_decode_moe_tc::w52_moe_fast() &&
+                       w66_mode > 0 && !(uintptr_t(local_out) & 7u) &&
+                       (!v2.shared || !(uintptr_t(v2.shared) & 15u));
+            }
+            return narrow && M <= 16 && v2_decode_moe::w66_mx_moe_enabled() &&
+                   !v2_decode_moe::decode_moe_pdl_enabled() &&
+                   M >= v2_decode_moe::w66_mx_moe_min_m() &&
+                   v2.y != nullptr && v2.ys != nullptr &&
+                   !(uintptr_t(v2.y) & 3u) && !(uintptr_t(v2.ys) & 1u) &&
+                   !(uintptr_t(local_out) & 15u);
+        }
+        const int ra_min_m = (mode == 2) ? 25 : 9;
+        const int ra_max_m = (mode == 1) ? 32 : w66_max_m;
+        return tc_min_m > 0 && M >= tc_min_m && M >= ra_min_m && M <= ra_max_m &&
+               M < v2.dec_tma_min_m &&
+               v2.tc_plan != nullptr && v2.tc_cold_out != nullptr && v2.tc_hot_out != nullptr &&
+               narrow && tc_t <= 4 &&
+               v2_decode_moe_tc::w52_moe_fast() &&
+               w66_mode > 0 &&
+               !(uintptr_t(local_out) & 7u) &&
+               (!v2.shared || !(uintptr_t(v2.shared) & 15u));
+    }
+    bool can_w73_wo_b_owner_bandov(const LayerAttnWeights& attn, int M, uint32_t* out_cpb = nullptr) const {
+        if (out_cpb) *out_cpb = 0u;
+        const int mode = dsv41_v2::detail::w73_owner_bandov_mode();
+        const bool want_wob = (mode == 2 || mode == 4 || mode == 5 || mode == 6);
+        if (!want_wob || !v2_enabled || !v2.ring || checkpoint_prefill) return false;
+        if (!v2.ring->can_owner_banded(M)) return false;
+        if (attn.dec_fp4 && attn.dec_fp4->active) return false;
+        const uint32_t cpb = fp8_ws.band_tx_wo_b_ctas_per_band(attn.wo_b, M);
+        if (cpb == 0u) return false;
+        if (out_cpb) *out_cpb = cpb;
+        return true;
+    }
+    bool can_v2_decode_moe_owner_bandov(int M, const __nv_bfloat16* local_out) const {
+        const int mode = dsv41_v2::detail::w73_owner_bandov_mode();
+        const bool want_moe = (mode == 1 || mode == 2 || mode == 3 || mode == 4 || mode == 6);
+        if (!want_moe || !v2_enabled || !v2.ring) return false;
+        if (!v2.ring->can_owner_banded(M)) return false;
+        if (M >= v2.dec_tma_min_m) return false;
+        static const int tc_min_m = []() {
+            const char* v = std::getenv("DSV41_DEC_TC_MOE_MIN_M");
+            return (v && *v) ? std::atoi(v) : 17;
+        }();
+        const int tc_t = resolve_v2_dec_tc_t(M);
+        static const bool narrow = [] {
+            const char* v = std::getenv("DSV41_W48_MOE_NARROW");
+            return v && v[0] == '1' && !v[1];
+        }();
+        const int w66_mode = v2_decode_moe_tc::w66_tc_moe_fused_mode();
+        const int w66_max_m = (w66_mode >= 2) ? 64 : 48;
+        const bool is_tc = tc_min_m > 0 && M >= tc_min_m && M <= 64 &&
+            v2.tc_plan != nullptr && v2.tc_cold_out != nullptr && v2.tc_hot_out != nullptr;
+        if (is_tc) {
+            return M <= w66_max_m && narrow && tc_t <= 4 &&
+                   v2_decode_moe_tc::w52_moe_fast() &&
+                   w66_mode > 0 &&
+                   !(uintptr_t(local_out) & 15u) &&
+                   (!v2.shared || !(uintptr_t(v2.shared) & 15u));
+        }
+        // Wave 73-r42: scalar4 MXFP4 W2 Banded Owner-AG (M=8, 12, 16 via dn_w73_mx_pipe_bandov).
+        return narrow && M <= 16 && v2_decode_moe::w66_mx_moe_enabled() &&
+               !v2_decode_moe::decode_moe_pdl_enabled() &&
+               M >= v2_decode_moe::w66_mx_moe_min_m() &&
+               v2.y != nullptr && v2.ys != nullptr &&
+               !(uintptr_t(v2.y) & 3u) && !(uintptr_t(v2.ys) & 1u) &&
+               !(uintptr_t(local_out) & 15u);
+    }
+
     cudaError_t v2_decode_moe_layer(int l, const LayerMoeWeights& moe,
                                     const __nv_bfloat16* x_norm_in, int M,
                                     __nv_bfloat16* local_out, cudaStream_t s,
-                                    bool prequant_dec = false) {
+                                    bool prequant_dec = false,
+                                    const v2_decode_moe_tc::DecodeRedAsync* ra = nullptr,
+                                    const DecodeDirectTx* dtx = nullptr) {
         if (!v2_enabled || M < 1 || M > v2_decode_moe::MaxM || l < 0 || l >= NUM_LAYERS)
             return cudaErrorInvalidValue;
         if ((size_t)l >= v2.dscale.size() || !v2.decode_ready[l])
@@ -2736,12 +2978,18 @@ struct AldriseDsv41Engine::Impl {
         }();
         static const int shared_late_mode = []() {
             const char* v = std::getenv("DSV41_DEC_SHARED_LATE");
-            return (v && *v) ? std::atoi(v) : 2; // 2 = auto: late when M>=12 (wins C4/C8), early when M<12 (wins B=1)
+            // 0=always early, 1=always late, 2=auto late M>=12 (default),
+            // 3=Wave 73-r24 auto late M>=25 (early fork before route_sp on B=1 & B=4 M<=24 -> shwait=0),
+            // >=4=late when M>=mode (e.g. 33 or 65). 0-ULP bit-exact.
+            return (v && *v) ? std::atoi(v) : 2;
         }();
         const bool overlap_shared = !shared_serial && shared_stream != nullptr &&
                                     ev_shared_fork && ev_shared_done;
         const bool late_shared = overlap_shared &&
-                                 (shared_late_mode == 1 || (shared_late_mode == 2 && M >= 12));
+                                 (shared_late_mode == 1 ||
+                                  (shared_late_mode == 2 && M >= 12) ||
+                                  (shared_late_mode == 3 && M >= 25) ||
+                                  (shared_late_mode >= 4 && M >= shared_late_mode));
         if (overlap_shared && !late_shared) {
             e = cudaEventRecord(ev_shared_fork, s);
             if (e != cudaSuccess) return e;
@@ -2766,14 +3014,9 @@ struct AldriseDsv41Engine::Impl {
         // CUDA-graph safe). DSV41_DEC_TC_MOE_MIN_M=0 disables (kill switch).
         static const int tc_min_m = []() {
             const char* v = std::getenv("DSV41_DEC_TC_MOE_MIN_M");
-            return (v && *v) ? std::atoi(v) : 24;
+            return (v && *v) ? std::atoi(v) : 17;
         }();
-        static const int tc_t_cfg = []() {
-            const char* v = std::getenv("DSV41_DEC_TC_MOE_T");
-            int t = (v && *v) ? std::atoi(v) : 0; // 0 = auto: T=4 for M<=28 (C4), T=3 for M>=32 (C8)
-            return t <= 0 ? 0 : (t < 2 ? 2 : (t > 8 ? 8 : t));
-        }();
-        const int tc_t = tc_t_cfg > 0 ? tc_t_cfg : ((M <= 28) ? 4 : 3);
+        const int tc_t = resolve_v2_dec_tc_t(M);
         static const int tc_bm = []() {
             const char* v = std::getenv("DSV41_DEC_TC_MOE_BM");
             int b = (v && *v) ? std::atoi(v) : 32;
@@ -2796,9 +3039,23 @@ struct AldriseDsv41Engine::Impl {
         const bool fuse_tc_plan = w70_par192_enabled() && tc_path && !tma_path &&
             M >= 1 && M <= 64 && tc_t >= 2 && tc_t <= 8 &&
             moe.num_experts == 384 && moe.topk == 6 && !v2_route_mma_suffix;
+        // Wave 73-r15: DSV41_W73_MOE_TILE8=1 keeps M=5..8; =2 (or DSV41_W73_MOE_TILE8_MAX_M=16)
+        // extends TileW=8 across M=5..16 (eliminating 2x..4x weight re-streaming on Structured!).
+        static const int w73_tile8_max_m = []() {
+            const char* mx = std::getenv("DSV41_W73_MOE_TILE8_MAX_M");
+            if (mx && *mx) return std::max(0, std::min(16, std::atoi(mx)));
+            const char* v = std::getenv("DSV41_W73_MOE_TILE8");
+            if (!v || !*v) return 0;
+            const int mode = std::atoi(v);
+            if (mode >= 2) return 16;
+            return mode != 0 ? 8 : 0;
+        }();
+        const bool use_tile8 = w73_tile8_max_m >= 5 && fuse_plan && scalar4 &&
+            v2_decode_moe::w66_mx_moe_enabled() && !v2_decode_moe::decode_moe_pdl_enabled() &&
+            M >= 5 && M <= w73_tile8_max_m;
         void* route_opt_plan = fuse_tc_plan ? static_cast<void*>(v2.tc_plan)
                              : (fuse_plan ? static_cast<void*>(v2.decode_plan) : nullptr);
-        const int route_opt_w = fuse_tc_plan ? -tc_t : 4;
+        const int route_opt_w = fuse_tc_plan ? -tc_t : (use_tile8 ? 8 : 4);
         e = moe_ws.route_sp(x_norm_in, moe, v2.decode_routes, M, s, 0, v2_route_mma_suffix,
                             route_opt_plan, route_opt_w);
         if (e != cudaSuccess) return e;
@@ -2820,6 +3077,19 @@ struct AldriseDsv41Engine::Impl {
             tp.cold_out = v2.tc_cold_out;
             tp.hot_out = v2.tc_hot_out;
             tp.m = M;
+            const int w66_mode = v2_decode_moe_tc::w66_tc_moe_fused_mode();
+            const int w66_max_m = (w66_mode >= 2) ? 64 : 48;
+            if (ra && ra->active && cold3 &&
+                v2_decode_moe_tc::w52_moe_fast() &&
+                w66_mode > 0 &&
+                M >= 9 && M <= w66_max_m) {
+                tp.redasync = *ra;
+            } else if (dtx && dtx->active() && cold3 &&
+                v2_decode_moe_tc::w52_moe_fast() &&
+                w66_mode > 0 &&
+                M >= 9 && M <= 16) {
+                tp.dtx = *dtx;
+            }
             if (!fuse_tc_plan) {
                 e = v2_decode_moe_tc::launch_build_hybrid_plan(
                     v2.tc_plan,
@@ -2875,6 +3145,37 @@ struct AldriseDsv41Engine::Impl {
         }
         w45m_mark(); // m4 after plan (+ serial/late shared fork)
         if (tc_path) {
+            static const bool w73_tc_pdl = []() {
+                const char* v = std::getenv("DSV41_W73_TC_MOE_PDL");
+                return v && v[0] == '1' && !v[1];
+            }();
+            const bool use_tc_pdl = w73_tc_pdl && M >= 9 && M <= 20 && cold3 &&
+                v2_decode_moe_tc::w52_moe_fast() && v2_decode_moe_tc::w66_tc_moe_fused_mode() > 0 &&
+                !(uintptr_t(tp.out) & 7u) && (!tp.shared || !(uintptr_t(tp.shared) & 15u)) &&
+                !(v2_decode_moe_tc::w70_tc_gu_2stream_enabled() &&
+                  M >= v2_decode_moe_tc::w70_tc_gu_2stream_min_m() &&
+                  tc_gu_stream && ev_tc_gu_fork && ev_tc_gu_done);
+            if (use_tc_pdl) {
+                const int eff_bm = v2_decode_moe_tc::tc_tile_size(tc_bm, M);
+                v2_decode_moe::Params cp = v2_decode_moe_tc::make_cold_params(tp, true);
+                e = v2_decode_moe::launch_v2_decode_moe_gate_up(cp, s, cold3);
+                if (e != cudaSuccess) return e;
+                if (overlap_shared) {
+                    e = cudaStreamWaitEvent(s, ev_shared_done, 0);
+                    if (e != cudaSuccess) return e;
+                }
+                tp.pdl = 1;
+                e = (eff_bm == 8) ? v2_decode_moe_tc::launch_hot_gate_up<8>(tp, s)
+                  : (eff_bm == 16) ? v2_decode_moe_tc::launch_hot_gate_up<16>(tp, s)
+                  : v2_decode_moe_tc::launch_hot_gate_up<32>(tp, s);
+                if (e != cudaSuccess) return e;
+                w45m_mark(); // m5 after gate_up
+                w45m_mark(); // m6 after shared wait
+                e = v2_decode_moe_tc::launch_down_fused_w66_zs(tp, s);
+                if (e != cudaSuccess) return e;
+                w45m_mark(); // m7 after down
+                return e;
+            }
             e = v2_decode_moe_tc::launch_v2_decode_moe_tc_gate_up(
                 tp, tc_bm, s, cold3, tc_gu_stream, ev_tc_gu_fork, ev_tc_gu_done);
             if (e != cudaSuccess) return e;
@@ -2925,6 +3226,20 @@ struct AldriseDsv41Engine::Impl {
         p.shared = v2.shared;
         p.out = local_out;
         p.m = M;
+        if (ra && ra->active && ra->mode >= 4 && scalar4 &&
+            v2_decode_moe::w66_mx_moe_enabled() && !v2_decode_moe::decode_moe_pdl_enabled()) {
+            p.btx.tx_s0 = ra->tx_s0;
+            p.btx.tx_s1 = ra->tx_s1;
+            p.btx.band_ready = ra->band_ready;
+            p.btx.band_cnt = ra->band_cnt;
+            p.btx.dflag_seq = ra->dflag_seq;
+            p.btx.ctas_per_band = 80u;
+            p.btx.mode = uint32_t(ra->mode);
+            p.btx.out_buf = local_out;
+            p.btx.rank = ra->rank;
+        } else if (dtx && dtx->active()) {
+            p.dtx = *dtx;
+        }
         e = v2_decode_moe::launch_v2_decode_moe_gate_up(p, s, scalar4);
         if (e != cudaSuccess) return e;
         w45m_mark(); // m5 after gate_up
@@ -2964,6 +3279,15 @@ struct AldriseDsv41Engine::Impl {
             return e && e[0] == '1' && !e[1];
         }();
         return on;
+    }
+    // Wave 73-r42: optional max M for B=1 fused AR+mHC+RMSNorm+FP8 quant (default 8;
+    // set 64 to unlock M=9..31 Struct/Chain2 matching batch_engine.inl, 0-BIT exact).
+    static int w73_b1_mhc_q_max_m() {
+        static const int lim = [] {
+            const char* e = std::getenv("DSV41_W73_B1_MHC_Q_MAX_M");
+            return (e && *e) ? std::max(0, std::min(64, std::atoi(e))) : 8;
+        }();
+        return lim;
     }
 
     cudaError_t build_verify_graph(int M, int part=0, bool eager_prof=false) {
@@ -3038,7 +3362,7 @@ struct AldriseDsv41Engine::Impl {
             // Buffer rotation has period three. After layers 0..20 it
             // returns to the initial ordering. Source index state is sealed.
             static_assert(CANDIDATE_SOURCE_L==20);
-            const bool fuse_mhc_q = w56_mhc2_q_enabled() && M <= 8;
+            const bool fuse_mhc_q = w56_mhc2_q_enabled() && M <= w73_b1_mhc_q_max_m();
             bool next_qkv_prequant = false;
             bool solo_seed_kicked = false;
             auto kick_solo_seed = [&]() -> cudaError_t {
@@ -3102,38 +3426,49 @@ struct AldriseDsv41Engine::Impl {
                 };
                 if (!defer_attn && (e = fork_attn()) != cudaSuccess) return e;
 
+                const bool use_fused_ar_mhc = w65_fused_ar_mhc() && v2_enabled && v2.ring &&
+                                              v2.ring->fused_ar_mhc_ready() &&
+                                              M >= w65_fused_ar_mhc_min_m() && M <= 64;
+                uint32_t wo_dtx_ctas = 0u;
+                const bool use_wo_dtx = use_fused_ar_mhc && !tx &&
+                                        can_w73_wo_b_direct_tx(lw.attn, M, &wo_dtx_ctas);
+                DecodeDirectTx wo_dtx{};
+                if (use_wo_dtx) wo_dtx = v2.ring->make_direct_tx(M, wo_dtx_ctas);
+
                 // Attention local forward (x_norm is already ready!)
                 const bool use_preq_qkv = next_qkv_prequant && !lw.engram.active;
                 next_qkv_prequant = false;
                 e = nsa_state.attention_decode_graph(
                     l, x_norm, lw.attn, fp8_ws, d_step, M, tx ? tx : attn_partial, stream,
                     use_preq_qkv ? fp8_ws.act_fp8_buf() : nullptr,
-                    use_preq_qkv ? fp8_ws.act_scale_buf() : nullptr);
+                    use_preq_qkv ? fp8_ws.act_scale_buf() : nullptr,
+                    use_wo_dtx ? &wo_dtx : nullptr);
                 if (e != cudaSuccess) return e;
                 bp_mark(); // layer +1: after attn
 
-                const bool use_fused_ar_mhc = w65_fused_ar_mhc() && v2_enabled && v2.ring &&
-                                              v2.ring->fused_ar_mhc_ready() &&
-                                              M >= w65_fused_ar_mhc_min_m() && M <= 64;
                 const bool preq_moe = fuse_mhc_q && v2_backbone && v2.dec_qfp8 && v2.dec_qsc;
                 if (use_fused_ar_mhc) {
                     bool owner_ag = false;
-                    try {
+                    if (use_wo_dtx) {
                         if (defer_attn && (e = fork_attn()) != cudaSuccess) return e;
-                        owner_ag = v2.ring->allreduce_stage_kick(attn_partial, M, stream);
-                        e = cudaGetLastError();
-                    } catch (const std::exception& ex) {
-                        fprintf(stderr, "[dsv41-v2] allreduce_stage_kick(verify): %s\n", ex.what());
-                        e = cudaErrorUnknown;
+                    } else {
+                        try {
+                            if (defer_attn && (e = fork_attn()) != cudaSuccess) return e;
+                            owner_ag = v2.ring->allreduce_stage_kick(attn_partial, M, stream);
+                            e = cudaGetLastError();
+                        } catch (const std::exception& ex) {
+                            fprintf(stderr, "[dsv41-v2] allreduce_stage_kick(verify): %s\n", ex.what());
+                            e = cudaErrorUnknown;
+                        }
+                        if (e != cudaSuccess) return e;
                     }
-                    if (e != cudaSuccess) return e;
                     bp_mark(); // layer +2: after attnred kick
 
                     e = cudaStreamWaitEvent(stream, ev_mhc_join, 0);
                     if (e != cudaSuccess) return e;
 
                     e = v2.ring->allreduce_wait_mhc_post_collapse(
-                        attn_partial, h_buf_a, post_buf, comb_buf, h_buf_b,
+                        use_wo_dtx ? nullptr : attn_partial, h_buf_a, post_buf, comb_buf, h_buf_b,
                         pre_attn, lw.ffn_norm, x_norm, nullptr, -1, M, stream,
                         preq_moe ? v2.dec_qfp8 : nullptr,
                         preq_moe ? v2.dec_qsc : nullptr, owner_ag);
@@ -3190,23 +3525,73 @@ struct AldriseDsv41Engine::Impl {
 
                 const int next_l = l + 1;
                 if (v2_backbone && use_fused_ar_mhc) {
-                    e = v2_decode_moe_layer(l, lw.moe, x_norm, M, attn_partial, stream, preq_moe);
+                    const bool use_moe_ob = can_v2_decode_moe_owner_bandov(M, attn_partial);
+                    const bool use_moe_ra = !use_moe_ob && can_v2_decode_moe_redasync(M, attn_partial);
+                    uint32_t moe_dtx_ctas = 0u;
+                    const bool use_moe_dtx = !use_moe_ob && !use_moe_ra &&
+                                             can_w73_moe_direct_tx(M, attn_partial, &moe_dtx_ctas);
+                    DecodeDirectTx moe_dtx{};
+                    if (use_moe_dtx) moe_dtx = v2.ring->make_direct_tx(M, moe_dtx_ctas);
+                    v2_decode_moe_tc::DecodeRedAsync ra{};
+                    if (use_moe_ob || use_moe_ra) {
+                        try {
+                            auto rh = use_moe_ob ? v2.ring->begin_owner_banded(M, stream)
+                                                 : v2.ring->begin_decode_redasync(M, stream);
+                            ra.tx_s0 = rh.tx_s0;
+                            ra.tx_s1 = rh.tx_s1;
+                            ra.band_ready = rh.band_ready;
+                            ra.band_cnt = rh.band_cnt;
+                            ra.seq_ptr = rh.seq_ptr;
+                            ra.token_ptr = rh.token_ptr;
+                            ra.dflag_seq = rh.dflag_seq;
+                            ra.active = 1;
+                            ra.mode = use_moe_ob
+                                ? ((dsv41_v2::detail::w73_owner_bandov_mode() == 6) ? 9 : 8)
+                                : w73_moe_redasync_mode();
+                            ra.rank = rh.rank;
+                            e = cudaGetLastError();
+                        } catch (const std::exception& ex) {
+                            fprintf(stderr, "[dsv41-v2] begin_%s(verify): %s\n",
+                                    use_moe_ob ? "owner_banded" : "decode_redasync", ex.what());
+                            e = cudaErrorUnknown;
+                        }
+                        if (e != cudaSuccess) return e;
+                    }
+                    e = v2_decode_moe_layer(l, lw.moe, x_norm, M, attn_partial, stream,
+                                            preq_moe, (use_moe_ob || use_moe_ra) ? &ra : nullptr,
+                                            use_moe_dtx ? &moe_dtx : nullptr);
                     if (e != cudaSuccess) return e;
                     bp_mark(); // layer +4: after moe
                     bool owner_ag_ffn = false;
-                    try {
+                    if (use_moe_ob) {
+                        try {
+                            if (defer_ffn && (e = fork_ffn()) != cudaSuccess) return e;
+                            v2.ring->finish_owner_banded_reduce(attn_partial, M, stream);
+                            owner_ag_ffn = true;
+                            e = cudaGetLastError();
+                        } catch (const std::exception& ex) {
+                            fprintf(stderr, "[dsv41-v2] finish_owner_banded_reduce(verify ffn): %s\n", ex.what());
+                            e = cudaErrorUnknown;
+                        }
+                        if (e != cudaSuccess) return e;
+                    } else if (use_moe_ra || use_moe_dtx) {
                         if (defer_ffn && (e = fork_ffn()) != cudaSuccess) return e;
-                        owner_ag_ffn = v2.ring->allreduce_stage_kick(attn_partial, M, stream);
-                        e = cudaGetLastError();
-                    } catch (const std::exception& ex) {
-                        fprintf(stderr, "[dsv41-v2] allreduce_stage_kick(verify ffn): %s\n", ex.what());
-                        e = cudaErrorUnknown;
+                    } else {
+                        try {
+                            if (defer_ffn && (e = fork_ffn()) != cudaSuccess) return e;
+                            owner_ag_ffn = v2.ring->allreduce_stage_kick(attn_partial, M, stream);
+                            e = cudaGetLastError();
+                        } catch (const std::exception& ex) {
+                            fprintf(stderr, "[dsv41-v2] allreduce_stage_kick(verify ffn): %s\n", ex.what());
+                            e = cudaErrorUnknown;
+                        }
+                        if (e != cudaSuccess) return e;
                     }
-                    if (e != cudaSuccess) return e;
                     bp_mark(); // layer +5: after ffnred kick
 
                     e = cudaStreamWaitEvent(stream, ev_mhc_join, 0);
                     if (e != cudaSuccess) return e;
+                    const __nv_bfloat16* ffn_loc = use_moe_dtx ? nullptr : attn_partial;
 
                     if (next_l < cfg.num_layers && !weights.layers[next_l].engram.active) {
                         const int tap_slot =
@@ -3220,24 +3605,27 @@ struct AldriseDsv41Engine::Impl {
                               weights.layers[next_l].attn.dec_fp4->active) &&
                             fp8_ws.act_fp8_buf() && fp8_ws.act_scale_buf();
                         e = v2.ring->allreduce_wait_mhc_post_collapse(
-                            attn_partial, h_buf_b, post_buf, comb_buf, h_buf_a,
+                            ffn_loc, h_buf_b, post_buf, comb_buf, h_buf_a,
                             pre_ffn, weights.layers[next_l].attn_norm, x_norm,
                             (tap_slot >= 0) ? d_verify_taps : nullptr, tap_slot, M, stream,
                             preq_next ? fp8_ws.act_fp8_buf() : nullptr,
-                            preq_next ? fp8_ws.act_scale_buf() : nullptr, owner_ag_ffn);
+                            preq_next ? fp8_ws.act_scale_buf() : nullptr,
+                            owner_ag_ffn, use_moe_ra);
                         if (e == cudaSuccess && preq_next) next_qkv_prequant = true;
                         if (e == cudaSuccess && seed_ov_mode >= 2 && next_l == 39)
                             e = kick_solo_seed();
                     } else if (next_l == cfg.num_layers) {
                         e = v2.ring->allreduce_wait_mhc_post_collapse(
-                            attn_partial, h_buf_b, post_buf, comb_buf, h_buf_a,
+                            ffn_loc, h_buf_b, post_buf, comb_buf, h_buf_a,
                             pre_ffn, weights.final_norm, final_normed,
-                            nullptr, -1, M, stream, nullptr, nullptr, owner_ag_ffn);
+                            nullptr, -1, M, stream, nullptr, nullptr,
+                            owner_ag_ffn, use_moe_ra);
                     } else {
                         e = v2.ring->allreduce_wait_mhc_post_collapse(
-                            attn_partial, h_buf_b, post_buf, comb_buf, h_buf_a,
+                            ffn_loc, h_buf_b, post_buf, comb_buf, h_buf_a,
                             nullptr, nullptr, nullptr,
-                            nullptr, -1, M, stream, nullptr, nullptr, owner_ag_ffn);
+                            nullptr, -1, M, stream, nullptr, nullptr,
+                            owner_ag_ffn, use_moe_ra);
                     }
                     if (e != cudaSuccess) return e;
                     bp_mark(); // layer +6: after fused ffnred+mhc2
@@ -3342,7 +3730,7 @@ struct AldriseDsv41Engine::Impl {
                                             d_local_top1 + offset, rows, stream);
                     if (e != cudaSuccess) return e;
                 }
-            } else if (weights.lm_head_bf16_tp && M > 16) {
+            } else if (!cfg.head_screen && weights.lm_head_bf16_tp && M > 16) {
                 e = head_top1_bf16(
                     final_normed, weights.lm_head_bf16_tp, tp_vocab_shard(cfg.tp_size),
                     logits_scratch, d_local_top1, M, vocab_offset,
@@ -3350,9 +3738,10 @@ struct AldriseDsv41Engine::Impl {
                 if (e != cudaSuccess) return e;
             } else {
                 // Reuse the exact small head and its scratch in stream order.
-                // Each call consumes at most 16 rows, including on a long SAM hit.
-                for (int offset = 0; offset < M; offset += 16) {
-                    const int rows = std::min(16, M - offset);
+                // Wave 72-r12 (Block B1): W60 supports up to 64 rows in one call.
+                const int head_chunk = cfg.head_screen ? 64 : 16;
+                for (int offset = 0; offset < M; offset += head_chunk) {
+                    const int rows = std::min(head_chunk, M - offset);
                     if (cfg.head_screen) {
                         if ((w57_head_gmax() || w60_head_pca_glb()) && v2_enabled && v2.ring) {
                             e = head_screen.screen_tighten(final_normed + offset * HIDDEN_DIM,
@@ -3533,7 +3922,11 @@ struct AldriseDsv41Engine::Impl {
                                           const UnifiedCostModel& cm) {
         if (k_sam <= 0) return false;
         if (is_wide_jump && k_sam >= 32 && match_len >= 10) return true;
-        if (match_len < 12) return false;
+        static const int w72_copy_min_ml = []() {
+            const char* v = std::getenv("DSV41_W72_COPY_MIN_ML");
+            return (v && *v) ? std::max(2, std::min(32, std::atoi(v))) : 12;
+        }();
+        if (match_len < w72_copy_min_ml) return false;
         // copy_hit_ema tracks accepted_copy / copy_drafts_step (expected span
         // acceptance fraction), NOT per-position geometric survival.
         const double frac = std::clamp(copy_hit_ema, 0.25, 0.98);
@@ -3584,7 +3977,14 @@ struct AldriseDsv41Engine::Impl {
         int output_count = params.anchor_already_emitted ? 1 : 0;
         bool skip_preemitted = params.anchor_already_emitted;
         int32_t pos = anchor_pos + 1; // position of the current anchor token
-        const int max_draft = std::max(0, std::min({params.max_draft, 15, MAX_VERIFY_ROWS - 1}));
+        static const int w73_b1_max_draft_cap = []() {
+            const char* v = std::getenv("DSV41_W73_B1_MAX_DRAFT");
+            if (v && *v) return std::clamp(std::atoi(v), 15, 31);
+            const char* dp = std::getenv("DSV41_B1_DP_TREE");
+            const char* c2 = std::getenv("DSV41_W73_DRAFT_CHAIN2");
+            return (dp && *dp && std::atoi(dp) != 0 && c2 && *c2 && std::atoi(c2) != 0) ? 23 : 15;
+        }();
+        const int max_draft = std::max(0, std::min({params.max_draft, w73_b1_max_draft_cap, MAX_VERIFY_ROWS - 1}));
         const int min_draft = std::max(0, std::min(params.min_draft, max_draft));
         const int B = dspark_active ? dspark.block_size() : DSPARK_BLOCK_SIZE;
 
@@ -3660,6 +4060,11 @@ struct AldriseDsv41Engine::Impl {
         w11_copy::CopySamW11 copy_sam(copy_knobs);
         copy_sam.reset();
         copy_sam.sync_history(host_seq.data(), (int)host_seq.size());
+        if (dspark_active) {
+            if (!cuda_ok(dspark.inject_pruned_oov(host_seq.data(), (int)host_seq.size(),
+                                                  weights, comm, stream, true),
+                         "dspark.inject_pruned_oov(prefill)")) return false;
+        }
         // Wave 14-B: live CF-MLP survival calibration + ratio spec gate.
         // Wave 50: load once per process (no disk fopen/fread on every pause/resume!).
         static const decode_w12::CfMlpW12 cf_mlp_cached = []() {
@@ -3763,15 +4168,15 @@ struct AldriseDsv41Engine::Impl {
             return std::clamp(x, -1.5f, 2.0f);
         }();
         float cf_logit_bias = w55_cf_cal_init;
-        float step_cf_pstep[DSPARK_MAX_BLOCK]{};
-        float step_cf_lg[DSPARK_MAX_BLOCK]{};
+        constexpr int W4_MAX_CHAIN = 2 * DSPARK_MAX_BLOCK;
+        float step_cf_pstep[W4_MAX_CHAIN]{};
+        float step_cf_lg[W4_MAX_CHAIN]{};
         int step_cf_nd = 0;
         static const bool cf_fit_trace_env = []() {
             const char* v = std::getenv("DSV41_CF_FIT_TRACE");
             return v && *v && std::atoi(v) != 0;
         }();
         const bool cf_fit_trace = cf_fit_trace_env && cfg.tp_rank == 0;
-        constexpr int W4_MAX_CHAIN = 2 * DSPARK_MAX_BLOCK;
         constexpr int W4_FORK_DEPTH = 3;
         bool copy_used_step = false;
         int copy_drafts_step = 0;
@@ -3815,6 +4220,18 @@ struct AldriseDsv41Engine::Impl {
             int v = (e && e[0]) ? std::atoi(e) : 16;
             return v >= 0 ? v : 16;
         }();
+        // Wave 73-r46: When RDMA bcast_host (~15 us) is active in batch mode,
+        // polling every B=1 round (stride=1) prevents Staggered C=4 Stream 1
+        // from stalling behind 4 B=1 rounds (~145 ms) after Stream 0 finishes
+        // prefill <1.000s (respects explicit DSV41_INTERRUPT_STRIDE=0).
+        static const bool w73_fast_b1_interrupt = [] {
+            const char* e = std::getenv("DSV41_W73_FAST_B1_INTERRUPT");
+            return e && e[0] == '1' && !e[1];
+        }();
+        const int eff_interrupt_stride =
+            (w73_fast_b1_interrupt && batch_mode_ && interrupt_stride > 1 &&
+             w65_bcast_host() && v2_enabled && v2.ring && v2.ring->bcast_host_ready())
+            ? 1 : interrupt_stride;
         while (true) {
             if (metrics) metrics->decode_rounds++;
             if (!params.ignore_eos && anchor == params.eos_token_id) break;
@@ -4166,9 +4583,19 @@ struct AldriseDsv41Engine::Impl {
                             if (se && *se) {
                                 parsed = decode_w12::CfMlpW12::parse_step_ms(
                                     se, tmp, tree_spec::kMaxTreeNodes);
+                                if (!parsed && decode_w12::CfMlpW12::parse_step_ms(se, tmp, 24)) {
+                                    for (int i = 24; i < tree_spec::kMaxTreeNodes; ++i)
+                                        tmp[i] = tmp[23] + float(i - 23) * 1.50f;
+                                    parsed = true;
+                                }
+                                if (!parsed && decode_w12::CfMlpW12::parse_step_ms(se, tmp, 16)) {
+                                    for (int i = 16; i < tree_spec::kMaxTreeNodes; ++i)
+                                        tmp[i] = tmp[15] + float(i - 15) * 1.50f;
+                                    parsed = true;
+                                }
                                 if (!parsed && decode_w12::CfMlpW12::parse_step_ms(se, tmp, 8)) {
                                     for (int i = 8; i < tree_spec::kMaxTreeNodes; ++i)
-                                        tmp[i] = tmp[7] + float(i - 7) * 2.3f;
+                                        tmp[i] = tmp[7] + float(i - 7) * 2.10f;
                                     parsed = true;
                                 }
                             }
@@ -4326,6 +4753,33 @@ struct AldriseDsv41Engine::Impl {
                     const char* v = std::getenv("DSV41_DRAFT_CHAIN_PASS_MS");
                     return (v && *v) ? float(std::atof(v)) : 3.0f;
                 }();
+                // Wave 73-r15 (Cut 3): Adaptive 2-pass KV-conditioned MTP expansion
+                // (works with both B=7 and B=15 + DSV41_DRAFT_ROWS=5..8, 100% lossless).
+                static const bool w73_chain2_enabled = []() {
+                    const char* v = std::getenv("DSV41_W73_DRAFT_CHAIN2");
+                    return v && *v && std::atoi(v) != 0;
+                }();
+                static const float w73_chain2_p1 = []() {
+                    const char* v = std::getenv("DSV41_W73_DRAFT_CHAIN2_P1");
+                    return (v && *v) ? std::clamp(float(std::atof(v)), 0.0f, 1.0f) : 0.70f;
+                }();
+                static const float w73_chain2_tail = []() {
+                    const char* v = std::getenv("DSV41_W73_DRAFT_CHAIN2_TAIL");
+                    return (v && *v) ? std::clamp(float(std::atof(v)), 0.0f, 1.0f) : 0.25f;
+                }();
+                static const int w73_chain2_max_cfg = []() {
+                    const char* v = std::getenv("DSV41_W73_DRAFT_CHAIN2_MAX");
+                    if (v && *v) return std::clamp(std::atoi(v), 2, W4_MAX_CHAIN - 2);
+                    const char* dp = std::getenv("DSV41_B1_DP_TREE");
+                    return (dp && *dp && std::atoi(dp) != 0) ? 23 : DSPARK_MAX_DRAFT;
+                }();
+                static const int w73_chain2_min_s1 = []() {
+                    const char* v = std::getenv("DSV41_W73_DRAFT_CHAIN2_MIN_S1");
+                    if (v && *v) return std::clamp(std::atoi(v), 4, DSPARK_MAX_DRAFT);
+                    const char* dt = std::getenv("DSV41_DRAFT_DYN_TIERS");
+                    return (dt && *dt) ? 7 : 4;
+                }();
+                int chain1_len = 0;
                 const int chain2_max = std::clamp(chain2_max_cfg, B + 1, 2 * B);
                 const int chain2_min_r1 = std::clamp(chain2_min_r1_cfg, 1, B);
                 const int draft_chain_slots =
@@ -4441,9 +4895,13 @@ struct AldriseDsv41Engine::Impl {
                             // so every rank feeds identical shipped logits to
                             // the MLP. Fall back to the local D2H view only if
                             // an older drafter lacks the tail.
+                            static const float cf_shipped_bias = []() {
+                                const char* v = std::getenv("DSV41_CF_SHIPPED_BIAS");
+                                return (v && *v) ? float(std::atof(v)) : 0.0f;
+                            }();
                             const float* hship = dspark.last_cf_conf_logits();
                             for (int j = 0; j < nd; ++j)
-                                shipped[j] = hship ? hship[j] : hlog[j];
+                                shipped[j] = (hship ? hship[j] : hlog[j]) + cf_shipped_bias;
                             float lg[DSPARK_MAX_BLOCK] = {}, surv[DSPARK_MAX_BLOCK] = {};
                             const bool coupled = temperature > 0.f;
                             if (cf_mlp.evaluate_records(grec, nranks, nd, shipped, lg, surv, coupled)) {
@@ -4458,6 +4916,14 @@ struct AldriseDsv41Engine::Impl {
                                         step_cf_pstep[j] = pj;
                                         p_cum *= pj;
                                         surv[j] = p_cum;
+                                    }
+                                    step_cf_nd = nd;
+                                } else {
+                                    float prev_s = 1.0f;
+                                    for (int j = 0; j < nd; ++j) {
+                                        const float sj = std::clamp(surv[j], 0.0f, prev_s);
+                                        step_cf_pstep[j] = prev_s > 1e-6f ? std::clamp(sj / prev_s, 0.0f, 1.0f) : 0.0f;
+                                        prev_s = sj;
                                     }
                                     step_cf_nd = nd;
                                 }
@@ -4481,6 +4947,164 @@ struct AldriseDsv41Engine::Impl {
                     }
                 }
 
+                // Wave 73-r15 (Cut 3): Adaptive 2-pass KV-conditioned tree expansion
+                // Triggered ONLY when Pass 1's top-1 confidence p1 >= DSV41_W73_DRAFT_CHAIN2_P1
+                // AND Pass 1 tail survival >= DSV41_W73_DRAFT_CHAIN2_TAIL. Works identically for
+                // B=7 and B=15 + DSV41_DRAFT_ROWS=5..8 (uses actual Pass-1 rows `slots_n` and
+                // dedicated DSPARK_MAX_BLOCK Pass-2 buffers so memcpy(active_B) never overflows!).
+                const int w73_c2_cap = std::min({w73_chain2_max_cfg, limit, max_draft, W4_MAX_CHAIN - 2});
+                const bool w73_c2_try = w73_chain2_enabled && !used_carry && slots_n >= w73_chain2_min_s1 &&
+                    slots_n < w73_c2_cap && anchor_pos + slots_n + B < cfg.max_seq_len;
+                bool w73_c2_ran = false;
+                if (w73_c2_try) {
+                    const float p1_est = (cf_surv_step && step_cf_nd > 0 && step_cf_pstep[0] > 0.f)
+                        ? step_cf_pstep[0] : cf[0];
+                    const float tail_est = cf[slots_n - 1];
+                    static const float w73_chain2_p1_15 = []() {
+                        const char* v = std::getenv("DSV41_W73_DRAFT_CHAIN2_P1_15");
+                        return (v && *v) ? std::clamp(float(std::atof(v)), 0.0f, 1.0f) : 0.82f;
+                    }();
+                    static const float w73_chain2_tail_15 = []() {
+                        const char* v = std::getenv("DSV41_W73_DRAFT_CHAIN2_TAIL15");
+                        return (v && *v) ? std::clamp(float(std::atof(v)), 0.0f, 1.0f) : 0.05f;
+                    }();
+                    static const float w73_chain2_pstep_15 = []() {
+                        const char* v = std::getenv("DSV41_W73_DRAFT_CHAIN2_PSTEP15");
+                        return (v && *v) ? float(std::atof(v)) : 0.72f;
+                    }();
+                    const float eff_p1_thr = (slots_n >= 15) ? std::max(w73_chain2_p1, w73_chain2_p1_15) : w73_chain2_p1;
+                    const float eff_tail_thr = (slots_n >= 15) ? w73_chain2_tail_15 : w73_chain2_tail;
+                    const bool tail_pstep_ok = (slots_n >= 15 && cf_surv_step && step_cf_nd >= slots_n &&
+                        tail_est >= 0.03f && step_cf_pstep[slots_n - 1] >= w73_chain2_pstep_15);
+                    bool all_v1 = true;
+                    for (int i = 0; i < slots_n; ++i)
+                        if (dsp[i] < 0 || dsp[i] >= VOCAB_SIZE) { all_v1 = false; break; }
+                    if (all_v1 && p1_est >= eff_p1_thr && (tail_est >= eff_tail_thr || tail_pstep_ok)) {
+                        const int s1 = slots_n;
+                        int32_t dsp2[DSPARK_MAX_BLOCK] = {};
+                        float   cf2[DSPARK_MAX_BLOCK] = {};
+                        int32_t t2_2[DSPARK_MAX_BLOCK] = {};
+                        float   tg_2[DSPARK_MAX_BLOCK] = {};
+                        int32_t n1_2[DSPARK_MAX_BLOCK] = {};
+                        int32_t n2_2[DSPARK_MAX_BLOCK], n3_2[DSPARK_MAX_BLOCK];
+                        for (int i = 0; i < DSPARK_MAX_BLOCK; ++i) {
+                            dsp2[i] = -1; t2_2[i] = -1; n1_2[i] = -1; n2_2[i] = -1; n3_2[i] = -1;
+                        }
+                        b1_second = true;
+                        cudaError_t psh = dspark.push_provisional_rings(anchor_pos, nsa_state, stream);
+                        if (!cuda_ok(psh, "dspark.push_provisional_rings(w73_c2)")) return false;
+                        cudaError_t e2 = dspark.draft_block5(
+                            dsp[s1 - 1], anchor_pos + s1,
+                            nullptr, weights, nsa_state, fp8_ws, moe_ws, comm,
+                            dsp2, cf2, stream, t2_2, tg_2, n1_2, n2_2, n3_2,
+                            gaps2, params.fork_depth, seed, temperature, params.draft_svd);
+                        cudaError_t popr = dspark.pop_provisional_rings(anchor_pos, nsa_state, stream);
+                        if (!comm.check_health() || !cuda_ok(e2, "dspark.draft_block5(w73_c2)")) return false;
+                        if (!cuda_ok(popr, "dspark.pop_provisional_rings(w73_c2)")) return false;
+                        int s2 = 0;
+                        const int s2_lim = std::min({B, w73_c2_cap - s1, DSPARK_MAX_BLOCK});
+                        for (int i = 0; i < s2_lim; ++i) {
+                            if (dsp2[i] < 0 || dsp2[i] >= VOCAB_SIZE) break;
+                            ++s2;
+                        }
+                        if (s2 > 0) {
+                            bool have_surv2 = false;
+                            float surv2[DSPARK_MAX_BLOCK] = {};
+                            float pstep2[DSPARK_MAX_BLOCK] = {};
+                            float lg2[DSPARK_MAX_BLOCK] = {};
+                            if (cf_mlp.loaded && dspark.last_cf_nd() > 0) {
+                                const int nd2 = std::min(dspark.last_cf_nd(), B);
+                                const float* hlog2 = dspark.last_conf_logits();
+                                const float* hrec2 = dspark.last_cf_records();
+                                if (hlog2 && hrec2 && nd2 > 0) {
+                                    float grec2[4 * DSPARK_MAX_BLOCK * 4] = {};
+                                    const int nranks2 = std::min(cfg.tp_size, 4);
+                                    for (int r = 0; r < nranks2; ++r)
+                                        for (int j = 0; j < nd2; ++j)
+                                            for (int q = 0; q < 4; ++q)
+                                                grec2[(r * nd2 + j) * 4 + q] = hrec2[(r * B + j) * 4 + q];
+                                    float shipped2[DSPARK_MAX_BLOCK] = {};
+                                    const float* hship2 = dspark.last_cf_conf_logits();
+                                    for (int j = 0; j < nd2; ++j)
+                                        shipped2[j] = hship2 ? hship2[j] : hlog2[j];
+                                    float surv2t[DSPARK_MAX_BLOCK] = {};
+                                    if (cf_mlp.evaluate_records(grec2, nranks2, nd2, shipped2,
+                                                                lg2, surv2t, temperature > 0.f)) {
+                                        have_surv2 = true;
+                                        float prev_s2 = 1.0f;
+                                        for (int j = 0; j < nd2 && j < s2; ++j) {
+                                            if (w55_cf_cal) {
+                                                const float pj = 1.0f / (1.0f + std::exp(-(lg2[j] + cf_logit_bias)));
+                                                pstep2[j] = pj;
+                                                prev_s2 *= pj;
+                                                surv2[j] = prev_s2;
+                                            } else {
+                                                const float sj = std::clamp(surv2t[j], 0.0f, prev_s2);
+                                                pstep2[j] = prev_s2 > 1e-6f ? std::clamp(sj / prev_s2, 0.0f, 1.0f) : 0.0f;
+                                                surv2[j] = sj;
+                                                prev_s2 = sj;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            const int nd_tot = std::min(s1 + s2, W4_MAX_CHAIN);
+                            const float base_surv = cf_surv_step ? cf[s1 - 1] : 1.0f;
+                            for (int j = 0; j < s2 && (s1 + j) < nd_tot; ++j) {
+                                const int idx = s1 + j;
+                                dsp[idx] = dsp2[j];
+                                top2_tok[idx] = t2_2[j];
+                                top2_gap[idx] = tg_2[j];
+                                top2_next[idx] = n1_2[j];
+                                next2[idx] = n2_2[j];
+                                next3[idx] = n3_2[j];
+                                if (cf_surv_step && have_surv2) {
+                                    cf[idx] = std::clamp(base_surv * surv2[j], 0.0f, 1.0f);
+                                    if (idx < W4_MAX_CHAIN) {
+                                        step_cf_pstep[idx] = pstep2[j];
+                                        step_cf_lg[idx] = lg2[j];
+                                    }
+                                } else {
+                                    cf[idx] = cf_surv_step
+                                        ? std::clamp((idx > 0 ? cf[idx - 1] : 1.0f) * cf2[j], 0.0f, 1.0f)
+                                        : cf2[j];
+                                    if (idx < W4_MAX_CHAIN) step_cf_pstep[idx] = std::clamp(cf2[j], 0.0f, 1.0f);
+                                }
+                            }
+                            if (cf_surv_step) {
+                                step_cf_nd = std::max(step_cf_nd, std::min(nd_tot, W4_MAX_CHAIN));
+                                static const bool w73_c2_incl_draft = []() {
+                                    const char* v = std::getenv("DSV41_B1_SPEC_INCLUDES_DRAFT");
+                                    return !(v && *v && std::atoi(v) == 0);
+                                }();
+                                const float d_add2 = (!w73_c2_incl_draft && !used_carry) ? unified_cm.draft_ms : 0.0f;
+                                float ms_ext[W4_MAX_CHAIN + 1] = {};
+                                for (int n = 0; n <= nd_tot; ++n) {
+                                    const int ci = std::min(n, DSPARK_MAX_BLOCK - 1);
+                                    float vm = cf_step_ms[ci] + d_add2;
+                                    if (n > DSPARK_MAX_BLOCK - 1)
+                                        vm += float(n - (DSPARK_MAX_BLOCK - 1)) * draft_chain_row_ms;
+                                    if (n > s1) vm += draft_chain_pass_ms;
+                                    ms_ext[n] = vm;
+                                }
+                                float ee = 1.0f;
+                                float best_r = 1.0f / std::max(1.0f, ms_ext[0]);
+                                int best_k = 0;
+                                for (int n = 1; n <= nd_tot; ++n) {
+                                    ee += cf[n - 1];
+                                    const float rr = ee / std::max(1.0f, ms_ext[n]);
+                                    if (rr > best_r) { best_r = rr; best_k = n; }
+                                }
+                                cf_gate_k = best_k;
+                                cf_gate_rate = best_r;
+                            }
+                            chain1_len = s1;
+                            slots_n = nd_tot;
+                            w73_c2_ran = true;
+                        }
+                    }
+                }
+
                 // Conditional second DSPARK block: only when Round 1 produced
                 // all valid proposals with high cumulative confidence and the
                 // output/rope budget has room beyond the first block. The
@@ -4490,9 +5114,9 @@ struct AldriseDsv41Engine::Impl {
                 const bool cf_chain_room =
                     limit > B && max_draft > B &&
                     anchor_pos + 2 * B < cfg.max_seq_len;
-                const bool legacy_chain2 = !used_carry && cf_gate_k < 0 && chain2_enabled &&
+                const bool legacy_chain2 = !w73_c2_ran && !used_carry && cf_gate_k < 0 && chain2_enabled &&
                     chain2_max > B && slots_n >= B && cf_chain_room;
-                const bool cf_chain2 = draft_chain_enabled && !used_carry && cf_gate_k >= 0 &&
+                const bool cf_chain2 = !w73_c2_ran && draft_chain_enabled && !used_carry && cf_gate_k >= 0 &&
                     cf_surv_step && slots_n >= B && cf_chain_room;
                 if (legacy_chain2 || cf_chain2) {
                     bool all_valid = true;
@@ -4641,12 +5265,13 @@ struct AldriseDsv41Engine::Impl {
                 float gaps_merged[3 * W4_MAX_CHAIN];
                 for (int i = 0; i < 3 * W4_MAX_CHAIN; ++i) gaps_merged[i] = 1e9f;
                 const float* gaps_all = used_carry ? gaps_carry : gaps1;
-                if (!used_carry && slots_n > B) {
+                const int merge_split = (chain1_len > 0) ? chain1_len : B;
+                if (!used_carry && (chain1_len > 0 || slots_n > B)) {
                     for (int d = 0; d < 3; ++d)
                         for (int i = 0; i < slots_n; ++i)
                             gaps_merged[d * slots_n + i] =
-                                i < B ? gaps1[d * B + i]
-                                      : gaps2[d * B + (i - B)];
+                                i < merge_split ? gaps1[d * B + i]
+                                                : gaps2[d * B + (i - merge_split)];
                     gaps_all = gaps_merged;
                 }
                 step_slots_n = slots_n;
@@ -4670,6 +5295,526 @@ struct AldriseDsv41Engine::Impl {
                 // CF contains cumulative survival, not per-row confidence.
                 // Preserve the legacy conditional runner-up estimate, but bound
                 // its mass by P(miss | reached) and never multiply survival twice.
+                static const bool b1_dp_tree = []() {
+                    const char* v = std::getenv("DSV41_B1_DP_TREE");
+                    return v && *v && std::atoi(v) != 0;
+                }();
+                bool dp_tree_handled = false;
+                if (b1_dp_tree && adaptive && !used_carry && step_used_dspark && slots_n > 0) {
+                    // Wave 72-r12 (Block C3): Exact bottom-up tree-knapsack DP over unified
+                    // MTP + PCTree fork continuations + Dual-SAM + Slot-SAM trie (0-ULP lossless).
+                    const int n_mtp = std::min(slots_n, dp_tree::kMaxM);
+                    float p_step_arr[dp_tree::kMaxM] = {};
+                    {
+                        float prev_s = 1.0f;
+                        for (int j = 0; j < n_mtp; ++j) {
+                            if (cf_surv_step && j < step_cf_nd && step_cf_pstep[j] > 0.f) {
+                                p_step_arr[j] = std::clamp(step_cf_pstep[j], 0.0f, 1.0f);
+                                prev_s *= p_step_arr[j];
+                            } else if (cf_surv_step) {
+                                const float sj = std::clamp(cf[j], 0.0f, prev_s);
+                                p_step_arr[j] = prev_s > 1e-6f ? std::clamp(sj / prev_s, 0.0f, 1.0f) : 0.0f;
+                                prev_s = sj;
+                            } else {
+                                p_step_arr[j] = std::clamp(cf[j], 0.0f, 1.0f);
+                                prev_s *= p_step_arr[j];
+                            }
+                        }
+                    }
+                    // Run PCTree Markov continuations BEFORE DP tree selection so fork chains
+                    // compete jointly with primary slots and SAM tails (no w70_ema_accept choke).
+                    static const bool dp_pctree_on = []() {
+                        const char* v = std::getenv("DSV41_PCTREE_ENABLE");
+                        return v && *v && std::atoi(v) != 0;
+                    }();
+                    static const int dp_pctree_hops = []() {
+                        const char* v = std::getenv("DSV41_PCTREE_MAX_HOPS");
+                        return (v && *v) ? std::max(1, std::min(3, std::atoi(v))) : 2;
+                    }();
+                    static const double dp_pctree_min_p = []() {
+                        const char* v = std::getenv("DSV41_PCTREE_MIN_P");
+                        return (v && *v) ? std::atof(v) : 0.04;
+                    }();
+                    static const bool dp_k322_on = []() {
+                        const char* v = std::getenv("DSV41_B1_DP_TREE_K322");
+                        return !v || !*v || std::atoi(v) != 0;
+                    }();
+                    static const bool dp_k322_r3 = []() {
+                        const char* v = std::getenv("DSV41_B1_DP_TREE_K322_R3");
+                        return !v || !*v || std::atoi(v) != 0;
+                    }();
+                    static const float dp_pctree_hop_gap = []() {
+                        const char* v = std::getenv("DSV41_DP_PCTREE_HOP_GAP");
+                        if (v && *v) return float(std::atof(v));
+                        return dp_k322_on ? 0.0f : 1.0f;
+                    }();
+                    int32_t dp_fork_alt2[dp_tree::kMaxM][tree_spec::kMaxForkChain];
+                    float dp_fork_alt2_gap[dp_tree::kMaxM][tree_spec::kMaxForkChain];
+                    int32_t dp_top3_tok[dp_tree::kMaxM];
+                    float dp_top3_gap[dp_tree::kMaxM];
+                    int32_t dp_top3_next[dp_tree::kMaxM][2];
+                    float dp_top3_next_gap[dp_tree::kMaxM];
+                    int32_t dp_fork_alt2_next[dp_tree::kMaxM][2];
+                    float dp_fork_alt2_next_gap[dp_tree::kMaxM];
+                    int32_t dp_top3_grand[2][2];
+                    float dp_top3_grand_gap[2];
+                    for (int i = 0; i < dp_tree::kMaxM; ++i) {
+                        dp_top3_tok[i] = -1; dp_top3_gap[i] = 10.0f;
+                        dp_top3_next[i][0] = -1; dp_top3_next[i][1] = -1; dp_top3_next_gap[i] = 10.0f;
+                        dp_fork_alt2_next[i][0] = -1; dp_fork_alt2_next[i][1] = -1; dp_fork_alt2_next_gap[i] = 10.0f;
+                        for (int h = 0; h < tree_spec::kMaxForkChain; ++h) {
+                            dp_fork_alt2[i][h] = -1;
+                            dp_fork_alt2_gap[i][h] = 10.0f;
+                        }
+                    }
+                    for (int c = 0; c < 2; ++c) {
+                        dp_top3_grand[c][0] = -1; dp_top3_grand[c][1] = -1; dp_top3_grand_gap[c] = 10.0f;
+                    }
+                    static const float dp_pctree_skip_p1 = []() {
+                        const char* v = std::getenv("DSV41_B1_DP_PCTREE_SKIP_P1");
+                        return (v && *v) ? float(std::atof(v)) : 0.92f;
+                    }();
+                    const bool dp_high_conf_burst = (dp_pctree_skip_p1 > 0.f && p_step_arr[0] >= dp_pctree_skip_p1 &&
+                                                     (n_mtp < 2 || p_step_arr[1] >= dp_pctree_skip_p1 - 0.02f));
+                    const int pctree_row_lim = std::min(slots_n, dspark.last_cf_nd());
+                    if (dp_pctree_on && !b1_second && !dp_high_conf_burst && params.fork_depth > 0 && pctree_row_lim > 0) {
+                        if (dp_k322_on) {
+                            // Wave 73-K322: Batched 2-to-3-round PCTree Markov builder (<=8 queries/call,
+                            // ~80 us/round) fixing FUSE1 alt2 skipping, og>=1.0f prose choke, missing
+                            // top3_tok[0..1], and missing o2/top3 depth-2 grandchildren.
+                            // Round 1: top3 extraction at slot 0 (& slot 1) + hop-0 top2 children (o1 AND o2!).
+                            int32_t q_rows[8], q_par[8], q_kind[8], q_slot[8];
+                            int nq = 0;
+                            // kind 0: primary slot top3 extraction (row=slot, par=prev_primary)
+                            // kind 1: top2_tok[slot] hop-0 children (row=slot+1, par=top2_tok[slot])
+                            if (anchor >= 0 && anchor < VOCAB_SIZE && p_step_arr[0] < 0.94f && nq < 8) {
+                                q_rows[nq] = 0; q_par[nq] = anchor; q_kind[nq] = 0; q_slot[nq] = 0; ++nq;
+                            }
+                            if (n_mtp >= 2 && 1 < pctree_row_lim && dsp[0] >= 0 && dsp[0] < VOCAB_SIZE &&
+                                p_step_arr[0] >= 0.30f && p_step_arr[1] < 0.90f && nq < 8) {
+                                q_rows[nq] = 1; q_par[nq] = dsp[0]; q_kind[nq] = 0; q_slot[nq] = 1; ++nq;
+                            }
+                            double r_pc = 1.0;
+                            for (int i = 0; i < std::min({n_mtp, 4, pctree_row_lim - 1}) && nq < 8; ++i) {
+                                const double qi = std::clamp(double(p_step_arr[i]), 0.01, 0.99);
+                                const double g = std::clamp(double(top2_gap[i]), 0.0, 10.0);
+                                const double run = 1.0 / (1.0 + std::exp(0.3907 - 0.6926 * std::log(qi / (1.0 - qi)) + 0.1561 * g));
+                                const double pf = r_pc * (1.0 - qi) * run * fork_gain_scale;
+                                // Always query even if FUSE1 set top2_next[i], so dp_fork_alt2[i][0] (o2) is filled!
+                                if (top2_tok[i] >= 0 && top2_tok[i] < VOCAB_SIZE && top2_tok[i] != dsp[i] &&
+                                    pf >= dp_pctree_min_p) {
+                                    q_rows[nq] = i + 1; q_par[nq] = top2_tok[i]; q_kind[nq] = 1; q_slot[nq] = i; ++nq;
+                                }
+                                r_pc *= double(p_step_arr[i]);
+                            }
+                            if (nq > 0) {
+                                int32_t o1[8], o2[8], o3[8]; float og[8], ol[8], og13[8];
+                                if (!cuda_ok(dspark.query_pctree_markov(nq, q_rows, q_par, o1, og, o2, ol, comm, stream, o3, og13),
+                                             "dspark.query_pctree_markov(dp_k322_r1)"))
+                                    return false;
+                                for (int k = 0; k < nq; ++k) {
+                                    const int si = q_slot[k];
+                                    if (q_kind[k] == 0) {
+                                        if (o3[k] >= 0 && o3[k] < VOCAB_SIZE && o3[k] != dsp[si] && o3[k] != top2_tok[si]) {
+                                            dp_top3_tok[si] = o3[k];
+                                            dp_top3_gap[si] = og13[k];
+                                        }
+                                    } else {
+                                        top2_next[si] = o1[k];
+                                        if (si < B) gaps1[si] = og[k];
+                                        if ((chain1_len > 0 || slots_n > B) && si < slots_n) gaps_merged[si] = og[k];
+                                        if (o2[k] >= 0 && o2[k] < VOCAB_SIZE && o2[k] != o1[k]) {
+                                            dp_fork_alt2[si][0] = o2[k];
+                                            dp_fork_alt2_gap[si][0] = og[k];
+                                        }
+                                    }
+                                }
+                            }
+                            // Round 2: top3[0..1] children + hop-1 continuations of BOTH o1 (top2_next) AND o2 (dp_fork_alt2[][0])!
+                            // Skip Round 2 RoCE sync on already high-confidence Code/Struct steps (p1 >= 0.85).
+                            if (dp_pctree_hops >= 2 && params.fork_depth >= 2 && p_step_arr[0] < 0.85f) {
+                                int nq2 = 0;
+                                // kind 2: top3_tok[si] -> top3_next[si][0..1] (row=si+1)
+                                // kind 3: top2_next[si] -> next2[si] + dp_fork_alt2[si][1] (row=si+2)
+                                // kind 4: dp_fork_alt2[si][0] -> fork_alt2_next[si][0..1] (row=si+2)
+                                for (int si = 0; si < 2 && si + 1 < pctree_row_lim && nq2 < 8; ++si) {
+                                    if (dp_top3_tok[si] >= 0 && dp_top3_tok[si] < VOCAB_SIZE) {
+                                        q_rows[nq2] = si + 1; q_par[nq2] = dp_top3_tok[si]; q_kind[nq2] = 2; q_slot[nq2] = si; ++nq2;
+                                    }
+                                }
+                                for (int si = 0; si < std::min({n_mtp, 3, pctree_row_lim - 2}) && nq2 < 8; ++si) {
+                                    if (top2_next[si] >= 0 && top2_next[si] < VOCAB_SIZE &&
+                                        gaps1[si] >= dp_pctree_hop_gap) {
+                                        q_rows[nq2] = si + 2; q_par[nq2] = top2_next[si]; q_kind[nq2] = 3; q_slot[nq2] = si; ++nq2;
+                                    }
+                                    if (nq2 < 8 && dp_fork_alt2[si][0] >= 0 && dp_fork_alt2[si][0] < VOCAB_SIZE &&
+                                        si <= 1) {
+                                        q_rows[nq2] = si + 2; q_par[nq2] = dp_fork_alt2[si][0]; q_kind[nq2] = 4; q_slot[nq2] = si; ++nq2;
+                                    }
+                                }
+                                if (nq2 > 0) {
+                                    int32_t o1[8], o2[8]; float og[8], ol[8];
+                                    if (!cuda_ok(dspark.query_pctree_markov(nq2, q_rows, q_par, o1, og, o2, ol, comm, stream),
+                                                 "dspark.query_pctree_markov(dp_k322_r2)"))
+                                        return false;
+                                    for (int k = 0; k < nq2; ++k) {
+                                        const int si = q_slot[k];
+                                        if (q_kind[k] == 2) {
+                                            dp_top3_next[si][0] = o1[k];
+                                            dp_top3_next[si][1] = (o2[k] != o1[k]) ? o2[k] : -1;
+                                            dp_top3_next_gap[si] = og[k];
+                                        } else if (q_kind[k] == 3) {
+                                            next2[si] = o1[k];
+                                            if (si < B) gaps1[B + si] = og[k];
+                                            if ((chain1_len > 0 || slots_n > B) && si < slots_n) gaps_merged[slots_n + si] = og[k];
+                                            if (o2[k] >= 0 && o2[k] < VOCAB_SIZE && o2[k] != o1[k]) {
+                                                dp_fork_alt2[si][1] = o2[k];
+                                                dp_fork_alt2_gap[si][1] = og[k];
+                                            }
+                                        } else if (q_kind[k] == 4) {
+                                            dp_fork_alt2_next[si][0] = o1[k];
+                                            dp_fork_alt2_next[si][1] = (o2[k] != o1[k]) ? o2[k] : -1;
+                                            dp_fork_alt2_next_gap[si] = og[k];
+                                        }
+                                    }
+                                }
+                            }
+                            // Optional Round 3: depth-2 grandchildren under top3[0] + hop-3 under top2[0..1].
+                            if (dp_k322_r3 && dp_pctree_hops >= 3 && params.fork_depth >= 3 && pctree_row_lim >= 3) {
+                                int nq3 = 0;
+                                // kind 5: top3_next[0][c] -> top3_grand[c][0..1] (row=2)
+                                // kind 6: next2[si] -> next3[si] + dp_fork_alt2[si][2] (row=si+3)
+                                for (int c = 0; c < 2 && nq3 < 8; ++c) {
+                                    if (dp_top3_next[0][c] >= 0 && dp_top3_next[0][c] < VOCAB_SIZE) {
+                                        q_rows[nq3] = 2; q_par[nq3] = dp_top3_next[0][c]; q_kind[nq3] = 5; q_slot[nq3] = c; ++nq3;
+                                    }
+                                }
+                                for (int si = 0; si < std::min({n_mtp, 2, pctree_row_lim - 3}) && nq3 < 8; ++si) {
+                                    if (next2[si] >= 0 && next2[si] < VOCAB_SIZE &&
+                                        gaps1[B + si] >= dp_pctree_hop_gap) {
+                                        q_rows[nq3] = si + 3; q_par[nq3] = next2[si]; q_kind[nq3] = 6; q_slot[nq3] = si; ++nq3;
+                                    }
+                                }
+                                if (nq3 > 0) {
+                                    int32_t o1[8], o2[8]; float og[8], ol[8];
+                                    if (!cuda_ok(dspark.query_pctree_markov(nq3, q_rows, q_par, o1, og, o2, ol, comm, stream),
+                                                 "dspark.query_pctree_markov(dp_k322_r3)"))
+                                        return false;
+                                    for (int k = 0; k < nq3; ++k) {
+                                        const int si = q_slot[k];
+                                        if (q_kind[k] == 5) {
+                                            dp_top3_grand[si][0] = o1[k];
+                                            dp_top3_grand[si][1] = (o2[k] != o1[k]) ? o2[k] : -1;
+                                            dp_top3_grand_gap[si] = og[k];
+                                        } else if (q_kind[k] == 6) {
+                                            next3[si] = o1[k];
+                                            if (si < B) gaps1[2 * B + si] = og[k];
+                                            if ((chain1_len > 0 || slots_n > B) && si < slots_n) gaps_merged[2 * slots_n + si] = og[k];
+                                            if (o2[k] >= 0 && o2[k] < VOCAB_SIZE && o2[k] != o1[k]) {
+                                                dp_fork_alt2[si][2] = o2[k];
+                                                dp_fork_alt2_gap[si][2] = og[k];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            int32_t q_rows[8], q_par[8], q_slot[8];
+                            int nq = 0, start_hop = 0;
+                            double r_pc = 1.0;
+                            for (int i = 0; i < std::min({n_mtp, 4, pctree_row_lim - 1}) && nq < 8; ++i) {
+                                const double qi = std::clamp(double(p_step_arr[i]), 0.01, 0.99);
+                                const double g = std::clamp(double(top2_gap[i]), 0.0, 10.0);
+                                const double run = 1.0 / (1.0 + std::exp(0.3907 - 0.6926 * std::log(qi / (1.0 - qi)) + 0.1561 * g));
+                                const double pf = r_pc * (1.0 - qi) * run * fork_gain_scale;
+                                if (top2_tok[i] >= 0 && top2_tok[i] < VOCAB_SIZE && top2_tok[i] != dsp[i] &&
+                                    top2_next[i] < 0 && pf >= dp_pctree_min_p && (i + 1) < pctree_row_lim) {
+                                    q_rows[nq] = i + 1; q_par[nq] = top2_tok[i]; q_slot[nq] = i; ++nq;
+                                }
+                                r_pc *= double(p_step_arr[i]);
+                            }
+                            if (nq == 0 && dp_pctree_hops >= 2 && params.fork_depth >= 2) {
+                                start_hop = 1;
+                                for (int i = 0; i < std::min({n_mtp, 4, pctree_row_lim - 2}) && nq < 8; ++i) {
+                                    if (top2_next[i] >= 0 && top2_next[i] < VOCAB_SIZE &&
+                                        next2[i] < 0 && gaps1[i] >= dp_pctree_hop_gap) {
+                                        q_rows[nq] = i + 2; q_par[nq] = top2_next[i]; q_slot[nq] = i; ++nq;
+                                    }
+                                }
+                            }
+                            int32_t* next_arr[3] = {top2_next, next2, next3};
+                            for (int h = start_hop; h < dp_pctree_hops && h < params.fork_depth && nq > 0; ++h) {
+                                int32_t o1[8], o2[8]; float og[8], ol[8];
+                                if (!cuda_ok(dspark.query_pctree_markov(nq, q_rows, q_par, o1, og, o2, ol, comm, stream),
+                                             "dspark.query_pctree_markov(dp)"))
+                                    return false;
+                                int nq_next = 0;
+                                for (int k = 0; k < nq; ++k) {
+                                    const int si = q_slot[k];
+                                    next_arr[h][si] = o1[k];
+                                    if (si >= 0 && si < dp_tree::kMaxM && h < tree_spec::kMaxForkChain &&
+                                        o2[k] >= 0 && o2[k] < VOCAB_SIZE && o2[k] != o1[k]) {
+                                        dp_fork_alt2[si][h] = o2[k];
+                                        dp_fork_alt2_gap[si][h] = og[k];
+                                    }
+                                    if (si < B) gaps1[h * B + si] = og[k];
+                                    if ((chain1_len > 0 || slots_n > B) && si < slots_n)
+                                        gaps_merged[h * slots_n + si] = og[k];
+                                    if (h + 1 < dp_pctree_hops && q_rows[k] + 1 < pctree_row_lim && og[k] >= dp_pctree_hop_gap && o1[k] >= 0 && nq_next < 8) {
+                                        q_rows[nq_next] = q_rows[k] + 1;
+                                        q_par[nq_next] = o1[k];
+                                        q_slot[nq_next] = si;
+                                        ++nq_next;
+                                    }
+                                }
+                                nq = nq_next;
+                            }
+                        }
+                    }
+
+                    static const int dp_max_m_cfg = []() {
+                        const char* v = std::getenv("DSV41_B1_DP_MAX_M");
+                        if (v && *v) return std::clamp(std::atoi(v), 1, dp_tree::kMaxM);
+                        const char* c2 = std::getenv("DSV41_W73_DRAFT_CHAIN2");
+                        return (c2 && *c2 && std::atoi(c2) != 0) ? 30 : 16;
+                    }();
+                    dp_tree::DpInput dinp{};
+                    dinp.anchor_token = anchor;
+                    dinp.max_nodes = std::max(1, std::min({limit + 1, dp_max_m_cfg, dp_tree::kMaxM, MAX_VERIFY_ROWS}));
+                    dinp.max_depth = std::max(0, std::min(dp_tree::kMaxM - 1, cfg.max_seq_len - 1 - pos));
+                    dinp.vocab = VOCAB_SIZE;
+                    dinp.eos_token = params.ignore_eos ? -1 : params.eos_token_id;
+                    dinp.allow_eos = params.ignore_eos;
+                    dinp.n_mtp = n_mtp;
+                    dinp.fork_gain_scale = float(fork_gain_scale);
+                    dinp.enable_forks = (params.fork_depth >= 1);
+                    dinp.enable_fork_chain = (params.fork_depth >= 2);
+                    const int gstride = (chain1_len > 0 || slots_n > B) ? slots_n : B;
+                    for (int j = 0; j < dp_tree::kMaxM; ++j) {
+                        dinp.top3_tok[j] = -1; dinp.top3_gap[j] = 10.0f;
+                        dinp.top3_next[j][0] = -1; dinp.top3_next[j][1] = -1; dinp.top3_next_gap[j] = 10.0f;
+                        dinp.fork_alt2_next[j][0] = -1; dinp.fork_alt2_next[j][1] = -1; dinp.fork_alt2_next_gap[j] = 10.0f;
+                    }
+                    for (int j = 0; j < n_mtp; ++j) {
+                        dinp.dsp[j] = dsp[j];
+                        dinp.p_step[j] = p_step_arr[j];
+                        dinp.top2_tok[j] = top2_tok[j];
+                        dinp.top2_gap[j] = top2_gap[j];
+                        dinp.top3_tok[j] = dp_top3_tok[j];
+                        dinp.top3_gap[j] = dp_top3_gap[j];
+                        dinp.top3_next[j][0] = dp_top3_next[j][0];
+                        dinp.top3_next[j][1] = dp_top3_next[j][1];
+                        dinp.top3_next_gap[j] = dp_top3_next_gap[j];
+                        dinp.fork_alt2_next[j][0] = dp_fork_alt2_next[j][0];
+                        dinp.fork_alt2_next[j][1] = dp_fork_alt2_next[j][1];
+                        dinp.fork_alt2_next_gap[j] = dp_fork_alt2_next_gap[j];
+                        dinp.fork_next[j][0] = top2_next[j];
+                        dinp.fork_next[j][1] = next2[j];
+                        dinp.fork_next[j][2] = next3[j];
+                        for (int d = 0; d < 3; ++d) {
+                            dinp.fork_gap[j][d] = gaps_all[d * gstride + j];
+                            dinp.fork_alt2[j][d] = dp_fork_alt2[j][d];
+                            dinp.fork_alt2_gap[j][d] = dp_fork_alt2_gap[j][d];
+                        }
+                    }
+                    for (int c = 0; c < 2; ++c) {
+                        dinp.top3_grand[c][0] = dp_top3_grand[c][0];
+                        dinp.top3_grand[c][1] = dp_top3_grand[c][1];
+                        dinp.top3_grand_gap[c] = dp_top3_grand_gap[c];
+                    }
+
+                    int32_t dp_sam_buf[6][dp_tree::kMaxM];
+                    int n_sc = 0;
+                    const int sam_mid = (cf_gate_k >= 2 && cf_gate_k <= n_mtp)
+                        ? cf_gate_k : std::min(n_mtp, 4);
+                    if (params.use_dual_sam) {
+                        sam_hist.resize(host_seq.size());
+                        sam_hist.push_back(anchor);
+                        int m0 = 0;
+                        const int k0 = dual_sam.propose(sam_hist.data(), (int)sam_hist.size(),
+                                                        dp_sam_buf[n_sc], dp_tree::kMaxM - 1, &m0);
+                        if (k0 > 0 && m0 >= 3 && n_sc < 6) {
+                            dinp.sam_chains[n_sc] = {0, dp_sam_buf[n_sc], k0, m0, true, false};
+                            ++n_sc;
+                        }
+                        if (sam_mid >= 2 && n_sc < 6) {
+                            for (int j = 0; j < sam_mid; ++j) sam_hist.push_back(dsp[j]);
+                            int m1 = 0;
+                            const int k1 = dual_sam.propose(sam_hist.data(), (int)sam_hist.size(),
+                                                            dp_sam_buf[n_sc], dp_tree::kMaxM - 1, &m1);
+                            if (k1 > 0 && m1 >= 3) {
+                                dinp.sam_chains[n_sc] = {sam_mid, dp_sam_buf[n_sc], k1, m1, true, false};
+                                ++n_sc;
+                            }
+                        }
+                        const int a_len = std::min(n_mtp, 7);
+                        if (a_len >= 2 && a_len != sam_mid && n_sc < 6) {
+                            sam_hist.resize(host_seq.size());
+                            sam_hist.push_back(anchor);
+                            for (int j = 0; j < a_len; ++j) sam_hist.push_back(dsp[j]);
+                            int m2 = 0;
+                            const int k2 = dual_sam.propose(sam_hist.data(), (int)sam_hist.size(),
+                                                            dp_sam_buf[n_sc], dp_tree::kMaxM - 1, &m2);
+                            if (k2 > 0 && m2 >= 3) {
+                                dinp.sam_chains[n_sc] = {a_len, dp_sam_buf[n_sc], k2, m2, true, false};
+                                ++n_sc;
+                            }
+                        }
+                        const int b_len = std::min(n_mtp, 11);
+                        if (b_len >= 9 && b_len != sam_mid && b_len != a_len && n_sc < 6) {
+                            sam_hist.resize(host_seq.size());
+                            sam_hist.push_back(anchor);
+                            for (int j = 0; j < b_len; ++j) sam_hist.push_back(dsp[j]);
+                            int m3 = 0;
+                            const int k3 = dual_sam.propose(sam_hist.data(), (int)sam_hist.size(),
+                                                            dp_sam_buf[n_sc], dp_tree::kMaxM - 1, &m3);
+                            if (k3 > 0 && m3 >= 3) {
+                                dinp.sam_chains[n_sc] = {b_len, dp_sam_buf[n_sc], k3, m3, true, false};
+                                ++n_sc;
+                            }
+                        }
+                    }
+                    const auto* dp_lex = tree_spec_enabled() && sam_ready ? &sam_corpus :
+                        (b1 && params.use_dual_sam ? b1_corpus.get() : nullptr);
+                    if (dp_lex && n_sc < 6) {
+                        tree_sam_hist.resize(host_seq.size());
+                        tree_sam_hist.push_back(anchor);
+                        const int keep_p = std::min(n_mtp, sam_mid > 0 ? sam_mid : B);
+                        if (keep_p > 0 && n_sc < 6) {
+                            slot_sam::Hit h = sam_session.query(
+                                *dp_lex, tree_sam_hist.data(), (int)tree_sam_hist.size(),
+                                dsp, keep_p, 3, dp_sam_buf[n_sc], dp_tree::kMaxM - 1);
+                            if (h.run > 0 && h.length >= 4) {
+                                dinp.sam_chains[n_sc] = {keep_p, dp_sam_buf[n_sc], h.run, h.length, h.unique, h.source == 1};
+                                ++n_sc;
+                            }
+                        }
+                        if (n_sc < 6) {
+                            slot_sam::Hit rh = sam_session.query(
+                                *dp_lex, tree_sam_hist.data(), (int)tree_sam_hist.size(),
+                                nullptr, 0, 4, dp_sam_buf[n_sc], 8);
+                            if (rh.run >= 2 && (rh.unique || rh.length >= 5)) {
+                                dinp.sam_chains[n_sc] = {0, dp_sam_buf[n_sc], rh.run, rh.length, rh.unique, rh.source == 1};
+                                ++n_sc;
+                            }
+                        }
+                    }
+                    dinp.n_sam_chains = n_sc;
+                    // Wave 73-v2 adaptive M cap: keep low-confidence Prose steps inside the
+                    // TileW=8 single-tile MoE sweet spot (M <= DSV41_B1_DP_PROSE_MAX_M, default 8),
+                    // while unlocking full M <= DSV41_B1_DP_MAX_M (default 16) on Code/Struct bursts!
+                    static const int dp_prose_max_m_cfg = []() {
+                        const char* v = std::getenv("DSV41_B1_DP_PROSE_MAX_M");
+                        return (v && *v) ? std::clamp(std::atoi(v), 1, dp_tree::kMaxM) : 8;
+                    }();
+                    bool has_strong_sam = false;
+                    bool has_ultra_sam = false;
+                    for (int sc = 0; sc < n_sc; ++sc) {
+                        if (dinp.sam_chains[sc].match_len >= 5 ||
+                            (dinp.sam_chains[sc].unique && dinp.sam_chains[sc].match_len >= 4)) {
+                            has_strong_sam = true;
+                        }
+                        if (dinp.sam_chains[sc].n >= 12 &&
+                            (dinp.sam_chains[sc].match_len >= 6 ||
+                             (dinp.sam_chains[sc].unique && dinp.sam_chains[sc].match_len >= 5))) {
+                            has_ultra_sam = true;
+                        }
+                    }
+                    const bool allow_burst_m = (cf_gate_k >= 5) || has_strong_sam || dp_high_conf_burst;
+                    const bool allow_ultra_m = w73_c2_ran || has_ultra_sam ||
+                        (p_step_arr[0] >= 0.93f && n_mtp >= 10 && cf_surv_step && cf[9] >= 0.35f);
+                    if (!allow_burst_m) {
+                        dinp.max_nodes = std::min(dinp.max_nodes, dp_prose_max_m_cfg);
+                    } else if (!allow_ultra_m) {
+                        dinp.max_nodes = std::min(dinp.max_nodes, 16);
+                    }
+                    static const float dp_alpha_sib = []() {
+                        const char* v = std::getenv("DSV41_B1_DP_ALPHA_SIB");
+                        return (v && *v) ? float(std::atof(v)) : 1.0f;
+                    }();
+                    static const float dp_top2_scale = []() {
+                        const char* v = std::getenv("DSV41_B1_DP_TOP2_SCALE");
+                        return (v && *v) ? std::clamp(float(std::atof(v)), 0.1f, 2.0f) : 0.60f;
+                    }();
+                    static const bool dp_spec_incl_draft = []() {
+                        const char* v = std::getenv("DSV41_B1_SPEC_INCLUDES_DRAFT");
+                        return !(v && *v && std::atoi(v) == 0);
+                    }();
+                    static const bool dp_row_ms_incl_draft = []() {
+                        const char* v = std::getenv("DSV41_B1_DP_ROW_MS_INCL_DRAFT");
+                        if (v && *v) return std::atoi(v) != 0;
+                        const char* sv = std::getenv("DSV41_B1_SPEC_INCLUDES_DRAFT");
+                        if (sv && *sv) return std::atoi(sv) != 0;
+                        return false;
+                    }();
+                    const float base_draft_ms = (unified_cm.draft_ms > 0.f) ? unified_cm.draft_ms : 2.9f;
+                    dinp.draft_ms = base_draft_ms + (b1_second ? draft_chain_pass_ms : 0.0f);
+                    dinp.alpha_sib = dp_alpha_sib;
+                    dinp.top2_scale = dp_top2_scale;
+                    static const struct DpRowMsCfg {
+                        bool custom = false;
+                        int parsed_n = 0;
+                        float ms[dp_tree::kMaxM] = {};
+                        DpRowMsCfg() {
+                            const char* e = std::getenv("DSV41_B1_DP_SPEC_ROW_MS");
+                            if (e && *e) {
+                                int n = 0;
+                                const char* p = e;
+                                bool ok = true;
+                                while (n < dp_tree::kMaxM && *p) {
+                                    char* end = nullptr;
+                                    const float val = std::strtof(p, &end);
+                                    if (end == p) { ok = false; break; }
+                                    ms[n++] = val;
+                                    if (*end == ',') p = end + 1;
+                                    else if (*end == '\0') p = end;
+                                    else { ok = false; break; }
+                                }
+                                if (ok && n >= 8) {
+                                    custom = true;
+                                    parsed_n = n;
+                                    const float slope = (n >= 16) ? 0.90f : 2.10f;
+                                    for (int i = n; i < dp_tree::kMaxM; ++i)
+                                        ms[i] = ms[n - 1] + float(i - (n - 1)) * slope;
+                                }
+                            }
+                        }
+                    } dp_row_ms_cfg;
+                    for (int m = 1; m <= dp_tree::kMaxM; ++m) {
+                        float vm;
+                        if (dp_row_ms_cfg.custom) {
+                            vm = dp_row_ms_cfg.ms[m - 1];
+                        } else {
+                            const int ci = std::min(m - 1, DSPARK_MAX_BLOCK - 1);
+                            vm = cf_step_ms[ci];
+                            if (m - 1 > DSPARK_MAX_BLOCK - 1)
+                                vm += float(m - 1 - (DSPARK_MAX_BLOCK - 1)) * 0.90f;
+                        }
+                        const bool sub_draft = dp_row_ms_cfg.custom ? dp_row_ms_incl_draft : dp_spec_incl_draft;
+                        if (sub_draft && vm > base_draft_ms + 1.0f)
+                            vm -= base_draft_ms;
+                        dinp.verify_ms[m] = vm;
+                    }
+
+                    tree_spec::Plan dp_plan = dp_tree::build_optimal_dp_tree(dinp);
+                    if (dp_plan.n >= 1 && dp_plan.n <= MAX_VERIFY_ROWS) {
+                        M = dp_plan.n;
+                        for (int i = 0; i < M; ++i) {
+                            hs.tokens[i] = dp_plan.tokens[i];
+                            hs.parent[i] = dp_plan.parent[i];
+                            hs.positions[i] = pos + dp_plan.positions_rel[i];
+                            hs.anc_mask[i] = dp_plan.anc_mask[i];
+                            hs.anc_mask_hi[i] = dp_plan.anc_mask_hi[i];
+                        }
+                        step_primary = dp_plan.primary_len;
+                        step_plan_rate = dp_plan.expected_tok_per_ms;
+                        if (metrics) {
+                            metrics->fork_rows += dp_plan.num_forks + dp_plan.num_fork_ext;
+                            if (dp_plan.sam_used) metrics->sam_hits++;
+                        }
+                        dp_tree_handled = true;
+                    }
+                }
                 const bool use_cal = b1_cal && cf_surv_step && slots_n <= 15;
                 auto calibrate = [&](draft_width::Shape& s) {
                     double prev = 1.;
@@ -4685,6 +5830,7 @@ struct AldriseDsv41Engine::Impl {
                         prev = surv;
                     }
                 };
+                if (!dp_tree_handled) {
                 if (adaptive) {
                     auto shape = draft_width::choose_n(
                         cf, dsp, top2_tok, top2_gap, VOCAB_SIZE, min_draft, limit,
@@ -4968,7 +6114,7 @@ struct AldriseDsv41Engine::Impl {
                             eff_pctree_hops = std::min(pctree_hops, 2);
                         }
                     }
-                    if (pctree_on && eff_pctree_hops > 0 && !used_carry && step_used_dspark && M < 16 &&
+                    if (pctree_on && !b1_second && eff_pctree_hops > 0 && !used_carry && step_used_dspark && M < 16 &&
                         dspark.last_cf_nd() > 0) {
                         int32_t q_rows[8], q_par[8], q_slot[8];
                         int nq = 0;
@@ -5023,6 +6169,7 @@ struct AldriseDsv41Engine::Impl {
 #include "fork.inl"
                     if (metrics) metrics->fork_rows += M - fork_first_added;
                 }
+                } // !dp_tree_handled
 
                 if (step_plan_rate > 0.0) {
                     last_plan_rate = last_plan_rate > 0.0
@@ -5042,7 +6189,9 @@ struct AldriseDsv41Engine::Impl {
                         const double denom_ms = (spec_incl_draft_mode == 1)
                             ? verify_ms_used
                             : ((double)unified_cm.draft_ms + verify_ms_used);
-                        const double incl_rate = E_dspark / std::max(1.0, denom_ms);
+                        const double incl_rate = dp_tree_handled
+                            ? step_plan_rate
+                            : (E_dspark / std::max(1.0, denom_ms));
                         last_dspark_rate_incl_draft = last_dspark_rate_incl_draft > 0.0
                             ? 0.8 * last_dspark_rate_incl_draft + 0.2 * incl_rate
                             : incl_rate;
@@ -5474,6 +6623,11 @@ struct AldriseDsv41Engine::Impl {
                 dual_sam.sync_history(host_seq.data(), (int)host_seq.size());
                 if (b1_server_trace) b1_r_sam += now_ms() - b1_sam_t0;
             }
+            if (dspark_active && accepted_rows > 0) {
+                if (!cuda_ok(dspark.inject_pruned_oov(accepted_toks, accepted_rows,
+                                                      weights, comm, stream, false),
+                             "dspark.inject_pruned_oov(commit)")) return false;
+            }
 
             if (metrics) {
                 metrics->accepted_tokens += a;
@@ -5551,7 +6705,7 @@ struct AldriseDsv41Engine::Impl {
             // No rank can leave an in-flight verifier. After a completed
             // round all ranks either stop naturally above or consume exactly
             // one continue/cancel decision before entering the next graph.
-            if (interruptible && interrupt_stride > 0 && (((++ctrl_round) % interrupt_stride) == 0)) {
+            if (interruptible && eff_interrupt_stride > 0 && (((++ctrl_round) % eff_interrupt_stride) == 0)) {
                 const double b1_op4_t0 = b1_server_trace ? now_ms() : 0.0;
                 bool keep_going = true;
                 if (w65_bcast_host() && v2_enabled && v2.ring && v2.ring->bcast_host_ready()) {
@@ -5818,6 +6972,12 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
     if (!cuda_ok(cudaStreamCreateWithPriority(&im.shared_stream, cudaStreamNonBlocking, greatest_prio),
                  "shared_stream create"))
         return false;
+    if (!cuda_ok(cudaStreamCreateWithPriority(&im.pf_shared_stream, cudaStreamNonBlocking, least_prio),
+                 "pf_shared_stream create"))
+        return false;
+    if (!cuda_ok(cudaStreamCreateWithPriority(&im.pf_mhc_stream, cudaStreamNonBlocking, least_prio),
+                 "pf_mhc_stream create"))
+        return false;
     if (!cuda_ok(cudaEventCreateWithFlags(&im.ev_shared_fork, cudaEventDisableTiming), "ev_shared_fork create"))
         return false;
     if (!cuda_ok(cudaEventCreateWithFlags(&im.ev_shared_done, cudaEventDisableTiming), "ev_shared_done create"))
@@ -5832,6 +6992,8 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
     if (!cuda_ok(cudaEventCreateWithFlags(&im.ev_mhc_fork, cudaEventDisableTiming), "ev_mhc_fork create"))
         return false;
     if (!cuda_ok(cudaEventCreateWithFlags(&im.ev_mhc_join, cudaEventDisableTiming), "ev_mhc_join create"))
+        return false;
+    if (!cuda_ok(cudaEventCreateWithFlags(&im.ev_half0_done, cudaEventDisableTiming), "ev_half0_done create"))
         return false;
 
     // Negotiate a complete layout per layer via the existing NIC catalog.
@@ -5875,7 +7037,8 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
             try {
                 im.v2.ring = std::make_unique<dsv41_v2::Ring>();
                 im.v2.ring->init(cfg.tp_rank, cfg.head_ip.c_str(), ring_port, ring_cpu,
-                                 dsv41_v2::detail::discover(), &im.v2.rank_map);
+                                 dsv41_v2::detail::discover(), &im.v2.rank_map, im.max_rows);
+                (void)aldrise_dsv41::w72_dec::apply_env_thread_uclamp_min();
                 fprintf(stderr, "[dsv41-v2] RDMA pollers: legacy cpu=%d ring cpu=%d\n",
                         legacy_cpu, ring_cpu);
             } catch (const std::exception& ex) {
@@ -5921,7 +7084,9 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
         if (req_slots < 1) req_slots = 1;
         if (req_slots > prefix_pool::kMaxSlots) req_slots = prefix_pool::kMaxSlots;
         const char* kvfp4_e = std::getenv("DSV41_PF_ATTN_KV_FP4");
-        const bool kvfp4_on = kvfp4_e && kvfp4_e[0] == '1' && !kvfp4_e[1];
+        const char* w72_kvfp4_e = std::getenv("DSV41_W72_NVFP4_KV");
+        const bool kvfp4_on = (kvfp4_e && kvfp4_e[0] == '1' && !kvfp4_e[1]) ||
+                              (w72_kvfp4_e && w72_kvfp4_e[0] == '1' && !w72_kvfp4_e[1]);
         im.save_comp_kv_fp4_ = (cfg.tp_size == 4 && im.v2_enabled && kvfp4_on);
         auto lay = prefix_pool::compute_slot_storage(cfg.max_seq_len, im.save_comp_kv_fp4_);
         size_t pool_cap = 0;
@@ -5939,6 +7104,32 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
         im.slot_off_kv_ = 0;
         im.slot_off_fp4_ = lay.comp_kv_bytes;
         im.slot_off_idx_ = lay.comp_kv_bytes + lay.comp_kv_fp4_bytes;
+        static const bool w72_prealloc_slot0 = [] {
+            const char* e = std::getenv("DSV41_W72_PREALLOC_SLOT0");
+            return !e || !*e || std::atoi(e) != 0;
+        }();
+        if (w72_prealloc_slot0 && im.num_persistent_slots_ > 0) {
+            if (im.ensure_slot_storage(0)) {
+                auto& s0 = im.slots_[0];
+                if (s0.earlier_snapshot.data) (void)cudaMemsetAsync(s0.earlier_snapshot.data, 0, PrefixSnapshot::bytes, im.stream);
+                if (s0.prompt_snapshot.data)  (void)cudaMemsetAsync(s0.prompt_snapshot.data, 0, PrefixSnapshot::bytes, im.stream);
+                if (s0.live_snapshot.data)    (void)cudaMemsetAsync(s0.live_snapshot.data, 0, PrefixSnapshot::bytes, im.stream);
+                if (s0.append_state && s0.append_bytes)
+                    (void)cudaMemsetAsync(s0.append_state, 0, s0.append_bytes, im.stream);
+                (void)cudaStreamSynchronize(im.stream);
+            }
+        }
+        if (w72_prealloc_slot0 && im.batch_mode_ && im.cache_enabled) {
+            bool any_warm = false;
+            for (int b = 0; b < im.batch_max_ && b < batch::kMaxBatch; ++b) {
+                if (!im.batch_warm_snap_[b].data &&
+                    im.alloc_dev(&im.batch_warm_snap_[b].data, PrefixSnapshot::bytes, "batch warm snapshot")) {
+                    (void)cudaMemsetAsync(im.batch_warm_snap_[b].data, 0, PrefixSnapshot::bytes, im.stream);
+                    any_warm = true;
+                }
+            }
+            if (any_warm) (void)cudaStreamSynchronize(im.stream);
+        }
         if (cfg.tp_rank == 0) {
             const double mib = 1024.0 * 1024.0;
             fprintf(stderr,
@@ -5973,7 +7164,17 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
            !im.alloc_dev(&im.checkpoint.scratch, 18u<<20, "checkpoint math")) return false;
         fprintf(stderr, "[dsv41-engine] checkpoint short-prompt arithmetic enabled\n");
     }
-    if (!cuda_ok(im.fp8_ws.init(im.max_rows, im.v2_enabled ? 32768 : 15360, 32768), "fp8_ws.init")) return false;
+    int fp8_max_rows = im.max_rows;
+    if (im.v2_enabled) {
+        const int max_pad = (im.max_rows + 3) & ~3;
+        const int raw_loc = im.v2.rank_map.balanced
+            ? (max_pad / 4)
+            : std::max(MAX_VERIFY_ROWS, im.v2.rank_map.local_rows(cfg.tp_rank, max_pad));
+        const int buf_loc = v2_prefill_buf_rows(raw_loc);
+        const int tune_loc = (im.max_rows > 16384) ? 8192 : 4096;
+        fp8_max_rows = std::min(im.max_rows, std::max({MAX_VERIFY_ROWS, buf_loc, tune_loc}));
+    }
+    if (!cuda_ok(im.fp8_ws.init(fp8_max_rows, im.v2_enabled ? 32768 : 15360, 32768), "fp8_ws.init")) return false;
     // Release temporary tuning buffers before loading resident weights.
     if (cfg.tp_size == 4 && cfg.tune_prefill &&
         !cuda_ok(im.fp8_ws.prewarm_tp4(im.stream), "TP4 prefill tuning")) return false;
@@ -6510,9 +7711,11 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
     if(cfg.tp_size==4 && cfg.num_layers && im.weights.layers[0].moe.routed.inter_dim==MOE_INTER_DIM){
         if(!im.comm.sp4() || !im.alloc_dev(&im.ep_shared,ffn_rows*HIDDEN_DIM,"EP full shared"))return false;
     }
-    if (!im.init_sp(greatest_prio)) return false;
-    if (cfg.tp_size == 4 && cfg.tune_prefill && im.comm.sp4() &&
-        !cuda_ok(im.sp.wkv.prewarm_tp4(im.stream, &im.fp8_ws), "SP projection algorithms")) return false;
+    if (!im.v2_enabled) {
+        if (!im.init_sp(greatest_prio)) return false;
+        if (cfg.tp_size == 4 && cfg.tune_prefill && im.comm.sp4() &&
+            !cuda_ok(im.sp.wkv.prewarm_tp4(im.stream, &im.fp8_ws), "SP projection algorithms")) return false;
+    }
     bool ok = true;
     ok &= im.alloc_dev(&im.h_buf_a, local_rows * HC_FLAT_DIM, "h_buf_a");
     ok &= im.alloc_dev(&im.h_buf_b, local_rows * HC_FLAT_DIM, "h_buf_b");
@@ -6700,6 +7903,7 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
                      cfg.tp_rank,
                      double(im.packed_cache_.load_consumed_bytes()) / (1024.0 * 1024.0 * 1024.0));
         v2pc::set_active_session(nullptr);
+        im.packed_cache_.close();
     } else if (im.packed_cache_enabled_) {
         if (cudaStreamSynchronize(im.stream) != cudaSuccess) {
             std::fprintf(stderr, "[packed-cache] rank=%d stream sync before save failed\n",
@@ -6717,6 +7921,11 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
     }
 
     if (!im.comm.wait_model_ready()) return false;
+    if (im.dspark_active) {
+        if (!cuda_ok(im.dspark.init_pruned_head(im.weights, im.comm, im.stream),
+                     "dspark init_pruned_head"))
+            return false;
+    }
     im.initialized = true;
     return true;
 }
@@ -6740,8 +7949,19 @@ void AldriseDsv41Engine::shutdown() {
         cudaStreamDestroy(im.shared_stream);
         im.shared_stream = nullptr;
     }
+    if (im.pf_shared_stream) {
+        cudaStreamSynchronize(im.pf_shared_stream);
+        cudaStreamDestroy(im.pf_shared_stream);
+        im.pf_shared_stream = nullptr;
+    }
+    if (im.pf_mhc_stream) {
+        cudaStreamSynchronize(im.pf_mhc_stream);
+        cudaStreamDestroy(im.pf_mhc_stream);
+        im.pf_mhc_stream = nullptr;
+    }
     if (im.ev_shared_fork) { cudaEventDestroy(im.ev_shared_fork); im.ev_shared_fork = nullptr; }
     if (im.ev_shared_done) { cudaEventDestroy(im.ev_shared_done); im.ev_shared_done = nullptr; }
+    if (im.ev_half0_done) { cudaEventDestroy(im.ev_half0_done); im.ev_half0_done = nullptr; }
     if (im.tc_gu_stream) {
         cudaStreamSynchronize(im.tc_gu_stream);
         cudaStreamDestroy(im.tc_gu_stream);
@@ -6957,6 +8177,7 @@ void AldriseDsv41Engine::run_worker_loop() {
     if (!impl_ || !impl_->initialized) return;
     Impl& im = *impl_;
     if (im.cfg.tp_rank == 0) return;
+    (void)aldrise_dsv41::w72_dec::apply_env_thread_uclamp_min();
 
     while (true) {
         StepControlCmd cmd;

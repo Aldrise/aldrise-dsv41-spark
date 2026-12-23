@@ -34,4 +34,15 @@ inline constexpr int skip(int layer, int prompt, int start, int rows) {
     return std::max(0, limit) / alignment * alignment;
 }
 
+// Wave 73: Explicit alignment variant (e.g. 128 on non-indexer tail layers
+// L21..L39 where only SWA W=128 + TP=4 alignment is required).
+inline constexpr int skip_aligned(int layer, int prompt, int start, int rows, int align) {
+    if (layer <= last_source || layer >= layers || prompt <= 0 || rows <= window)
+        return 0;
+    const int unreachable = prompt - start - (layers - layer) * window;
+    const int limit = std::min(rows - window, unreachable);
+    const int a = (align >= 4) ? align : alignment;
+    return std::max(0, limit) / a * a;
+}
+
 } // namespace aldrise_dsv41::prefill_rows

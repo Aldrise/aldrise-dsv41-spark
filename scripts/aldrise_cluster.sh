@@ -14,7 +14,7 @@ MODEL_DIR="${ALDRISE_MODEL_DIR:-}"
 ENGRAM_DIR="${ALDRISE_ENGRAM_DIR:-}"
 MTP_OVERLAY="${ALDRISE_MTP_OVERLAY:-}"
 MAX_SEQ_LEN="${ALDRISE_MAX_SEQ_LEN:-}"
-PRESET_JSON="${ALDRISE_PRESET_JSON:-configs/golden_w70_flags.json}"
+PRESET_JSON="${ALDRISE_PRESET_JSON:-configs/golden_w72_flags.json}"
 PORT="${ALDRISE_PORT:-21888}"
 RDMA_PORT="${ALDRISE_RDMA_PORT:-29540}"
 REMOTE_DIR="${ALDRISE_REMOTE_DIR:-$REPO_DIR}"
@@ -47,7 +47,7 @@ done
 usage() {
   cat >&2 <<EOF
 Usage:
-  $0 start  --nodes host0,host1,host2,host3 --head-ip RANK0_IP --model-dir DIRS --engram-dir DIRS [--mtp-overlay PATH] [--max-seq-len N] [--preset-json configs/golden_w70_flags.json] [--port 21888] [--rdma-port 29540] [--workdir DIR]
+  $0 start  --nodes host0,host1,host2,host3 --head-ip RANK0_IP --model-dir DIRS --engram-dir DIRS [--mtp-overlay PATH] [--max-seq-len N] [--preset-json configs/golden_w72_flags.json] [--port 21888] [--rdma-port 29540] [--workdir DIR]
   $0 stop   --nodes host0,host1,host2[,host3]
   $0 status --nodes host0,host1,host2[,host3]
   $0 health --head-ip RANK0_IP [--port 21888]
@@ -55,7 +55,7 @@ Usage:
 Notes:
   - Pass 4 hosts in --nodes for TP=4 (recommended) or 3 hosts for TP=3.
   - --model-dir, --engram-dir, and --mtp-overlay accept either one shared path or one comma-separated path per host.
-  - --preset-json defaults to configs/golden_w70_flags.json (use configs/interactive_agent_flags.json for coding agents, or "" to disable).
+  - --preset-json defaults to configs/golden_w72_flags.json (use configs/interactive_agent_flags.json for coding agents, or "" to disable).
   - Any DSV41_* variables set in the caller environment are forwarded to ALL ranks and override the preset JSON.
 EOF
 }
@@ -153,6 +153,9 @@ case "$ACTION" in
     for rank in "${!NODES[@]}"; do
       h="${NODES[$rank]}"
       EXTRA=()
+      if [[ "$TP_SIZE" -eq 4 ]]; then
+        EXTRA+=(--spark-fast)
+      fi
       if [[ -n "$MAX_SEQ_LEN" ]]; then
         EXTRA+=(--max-seq-len "$MAX_SEQ_LEN")
       fi
@@ -178,7 +181,10 @@ workdir, bin_name, log, tp, rank, head, rdma, model, engram, preset, overlay, ov
 os.chdir(host_path(workdir))
 env = os.environ.copy()
 if preset and os.path.isfile(preset):
-    for k, v in json.loads(open(preset).read()).items():
+    preset_data = json.loads(open(preset).read())
+    if isinstance(preset_data.get("flags"), dict):
+        preset_data = preset_data["flags"]
+    for k, v in preset_data.items():
         env.setdefault(str(k), str(v))
 for k, v in json.loads(overrides_json).items():
     env[str(k)] = str(v)

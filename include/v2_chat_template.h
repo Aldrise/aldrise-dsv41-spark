@@ -1918,75 +1918,479 @@ struct DsmlStreamFlushResult {
     std::vector<ParsedToolCall> tool_calls;
 };
 
+struct DsmlStreamEvent {
+    enum class Kind {
+        Text = 0,
+        ToolStart,
+        ToolArgsDelta,
+        ToolEnd,
+    };
+    Kind kind = Kind::Text;
+    int index = 0;
+    std::string id;
+    std::string name;
+    std::string text;
+};
+
 class DsmlToolStreamFilter {
 public:
-    bool is_buffering() const { return buffering_dsml_; }
+    bool is_buffering() const { return state_ != State::Normal; }
+    bool saw_tool_calls() const { return next_call_idx_ > 0; }
 
-    // Feed visible content chunk (post-`</think>`). Returns text safe to emit
-    // immediately; buffers once `<｜DSML｜` (or any prefix of it) appears.
+    // True incremental streaming parser for DeepSeek-V4.1 `<｜DSML｜ calls>` blocks.
+    // Emits visible text outside DSML blocks immediately, emits ToolStart as soon as
+    // `<｜DSML｜ invoke name="...">` closes, and streams string parameter payloads live
+    // as valid partial JSON deltas (only holding back <=13 bytes for `</｜DSML｜` boundary).
+    std::vector<DsmlStreamEvent> feed_events(const std::string& piece) {
+        std::vector<DsmlStreamEvent> evs;
+        if (piece.empty()) return evs;
+        buf_ += piece;
+        drain(evs, /*eof=*/false);
+        return evs;
+    }
+
+    std::vector<DsmlStreamEvent> flush_events() {
+        std::vector<DsmlStreamEvent> evs;
+        drain(evs, /*eof=*/true);
+        return evs;
+    }
+
+    // Legacy wrappers kept for unit tests / callers expecting buffered behavior.
     std::string feed(const std::string& piece) {
-        if (piece.empty()) return {};
-        if (buffering_dsml_) {
-            dsml_buf_ += piece;
-            return {};
+        auto evs = feed_events(piece);
+        std::string out;
+        for (auto& e : evs) {
+            if (e.kind == DsmlStreamEvent::Kind::Text) out += e.text;
+            else collect_legacy(e);
         }
-
-        const std::string& marker = detail::tok_dsml_open_prefix();
-        holdback_ += piece;
-
-        size_t pos = holdback_.find(marker);
-        if (pos != std::string::npos) {
-            std::string safe = holdback_.substr(0, pos);
-            dsml_buf_ = holdback_.substr(pos);
-            holdback_.clear();
-            buffering_dsml_ = true;
-            return safe;
-        }
-
-        // Keep only the longest suffix of holdback_ that is a strict prefix
-        // of `<｜DSML｜` (max marker.size() - 1 bytes).
-        size_t keep = 0;
-        const size_t max_k = std::min(holdback_.size(), marker.size() - 1);
-        for (size_t k = max_k; k > 0; --k) {
-            if (std::memcmp(holdback_.data() + (holdback_.size() - k),
-                            marker.data(), k) == 0) {
-                keep = k;
-                break;
-            }
-        }
-        size_t emit_len = holdback_.size() - keep;
-        if (emit_len == 0) return {};
-        std::string safe = holdback_.substr(0, emit_len);
-        holdback_.erase(0, emit_len);
-        return safe;
+        return out;
     }
 
     DsmlStreamFlushResult flush() {
+        auto evs = flush_events();
         DsmlStreamFlushResult r;
-        if (!buffering_dsml_) {
-            r.trailing_text = std::move(holdback_);
-            holdback_.clear();
-            return r;
+        for (auto& e : evs) {
+            if (e.kind == DsmlStreamEvent::Kind::Text) r.trailing_text += e.text;
+            else collect_legacy(e);
         }
-        DsmlParseResult parsed = parse_dsml_tool_calls(dsml_buf_);
-        if (!parsed.tool_calls.empty()) {
-            r.trailing_text = std::move(parsed.cleaned_content);
-            r.tool_calls = std::move(parsed.tool_calls);
-        } else {
-            // Was not a valid completed DSML block; flush raw text untouched.
-            r.trailing_text = std::move(dsml_buf_);
-        }
-        dsml_buf_.clear();
-        holdback_.clear();
-        buffering_dsml_ = false;
+        r.tool_calls = std::move(legacy_calls_);
+        legacy_calls_.clear();
         return r;
     }
 
 private:
-    bool buffering_dsml_ = false;
-    std::string holdback_;
-    std::string dsml_buf_;
+    enum class State {
+        Normal = 0,
+        WaitCallsTag,
+        InCalls,
+        InInvoke,
+        InParamString,
+        InParamRaw,
+    };
+
+    static size_t trim_utf8_cut(const std::string& s, size_t cut) {
+        if (cut == 0) return 0;
+        if (cut > s.size()) cut = s.size();
+        size_t i = cut;
+        size_t back = 0;
+        while (i > 0 && back < 4 &&
+               (static_cast<unsigned char>(s[i - 1]) & 0xC0u) == 0x80u) {
+            --i;
+            ++back;
+        }
+        if (i == 0) return 0;
+        const unsigned char lead = static_cast<unsigned char>(s[i - 1]);
+        size_t need = 1;
+        if (lead < 0x80u) need = 1;
+        else if ((lead & 0xE0u) == 0xC0u) need = 2;
+        else if ((lead & 0xF0u) == 0xE0u) need = 3;
+        else if ((lead & 0xF8u) == 0xF0u) need = 4;
+        else need = 1;
+        return ((i - 1) + need <= cut) ? cut : (i - 1);
+    }
+
+    static size_t prefix_holdback(const std::string& s, const std::string& marker) {
+        const size_t max_k = std::min(s.size(), marker.size() - 1);
+        for (size_t k = max_k; k > 0; --k) {
+            if (std::memcmp(s.data() + (s.size() - k), marker.data(), k) == 0) return k;
+        }
+        return 0;
+    }
+
+    static void emit_text(std::vector<DsmlStreamEvent>& evs, std::string txt) {
+        if (txt.empty()) return;
+        if (!evs.empty() && evs.back().kind == DsmlStreamEvent::Kind::Text) {
+            evs.back().text += txt;
+            return;
+        }
+        DsmlStreamEvent e;
+        e.kind = DsmlStreamEvent::Kind::Text;
+        e.text = std::move(txt);
+        evs.push_back(std::move(e));
+    }
+
+    static void emit_args(std::vector<DsmlStreamEvent>& evs, int idx, std::string delta) {
+        if (delta.empty()) return;
+        if (!evs.empty() && evs.back().kind == DsmlStreamEvent::Kind::ToolArgsDelta &&
+            evs.back().index == idx) {
+            evs.back().text += delta;
+            return;
+        }
+        DsmlStreamEvent e;
+        e.kind = DsmlStreamEvent::Kind::ToolArgsDelta;
+        e.index = idx;
+        e.text = std::move(delta);
+        evs.push_back(std::move(e));
+    }
+
+    static bool only_ws_until_gt(const std::string& s, size_t p, size_t gt) {
+        detail::skip_ascii_ws(s, p);
+        return p == gt;
+    }
+
+    void drain(std::vector<DsmlStreamEvent>& evs, bool eof) {
+        const std::string& open_marker = detail::tok_dsml_open_prefix(); // "<｜DSML｜"
+        const std::string close_marker = "</" + detail::tok_dsml();      // "</｜DSML｜"
+
+        while (true) {
+            if (state_ == State::Normal) {
+                if (buf_.empty()) break;
+                size_t pos = buf_.find(open_marker);
+                if (pos != std::string::npos) {
+                    if (pos > 0) emit_text(evs, buf_.substr(0, pos));
+                    buf_.erase(0, pos);
+                    state_ = State::WaitCallsTag;
+                    continue;
+                }
+                if (eof) {
+                    emit_text(evs, std::move(buf_));
+                    buf_.clear();
+                    break;
+                }
+                const size_t keep = prefix_holdback(buf_, open_marker);
+                size_t emit_len = trim_utf8_cut(buf_, buf_.size() - keep);
+                if (emit_len > 0) {
+                    emit_text(evs, buf_.substr(0, emit_len));
+                    buf_.erase(0, emit_len);
+                }
+                break;
+            }
+
+            if (state_ == State::WaitCallsTag) {
+                size_t gt = buf_.find('>');
+                if (gt == std::string::npos) {
+                    if (eof || buf_.size() > 64) {
+                        emit_text(evs, std::move(buf_));
+                        buf_.clear();
+                        state_ = State::Normal;
+                    }
+                    break;
+                }
+                size_t after_kw = 0;
+                if (detail::match_dsml_tag_head(buf_, 0, false, "calls", after_kw) &&
+                    only_ws_until_gt(buf_, after_kw, gt)) {
+                    buf_.erase(0, gt + 1);
+                    state_ = State::InCalls;
+                    continue;
+                }
+                // Not a `<｜DSML｜ calls>` tag; emit literally and return to Normal.
+                emit_text(evs, buf_.substr(0, gt + 1));
+                buf_.erase(0, gt + 1);
+                state_ = State::Normal;
+                continue;
+            }
+
+            if (state_ == State::InCalls) {
+                size_t ws = 0;
+                detail::skip_ascii_ws(buf_, ws);
+                if (ws > 0) buf_.erase(0, ws);
+                if (buf_.empty()) break;
+                if (buf_[0] != '<') {
+                    size_t lt = buf_.find('<');
+                    if (lt == std::string::npos) {
+                        if (eof) buf_.clear();
+                        break;
+                    }
+                    buf_.erase(0, lt);
+                }
+                size_t gt = buf_.find('>');
+                if (gt == std::string::npos) {
+                    if (eof) buf_.clear();
+                    break;
+                }
+                size_t after_kw = 0;
+                if (detail::match_dsml_tag_head(buf_, 0, true, "calls", after_kw) &&
+                    only_ws_until_gt(buf_, after_kw, gt)) {
+                    buf_.erase(0, gt + 1);
+                    state_ = State::Normal;
+                    continue;
+                }
+                if (detail::match_dsml_tag_head(buf_, 0, false, "invoke", after_kw) &&
+                    after_kw < gt && detail::is_ascii_ws(buf_[after_kw])) {
+                    detail::skip_ascii_ws(buf_, after_kw);
+                    std::string fn_name;
+                    if (detail::parse_quoted_attr(buf_, after_kw, "name", fn_name) &&
+                        only_ws_until_gt(buf_, after_kw, gt)) {
+                        buf_.erase(0, gt + 1);
+                        cur_idx_ = next_call_idx_++;
+                        cur_id_ = "call_" + next_unique_hex12() + "_" + std::to_string(cur_idx_);
+                        cur_name_ = ascii_trim(fn_name);
+                        param_count_ = 0;
+                        DsmlStreamEvent ts;
+                        ts.kind = DsmlStreamEvent::Kind::ToolStart;
+                        ts.index = cur_idx_;
+                        ts.id = cur_id_;
+                        ts.name = cur_name_;
+                        evs.push_back(std::move(ts));
+                        emit_args(evs, cur_idx_, "{");
+                        state_ = State::InInvoke;
+                        continue;
+                    }
+                }
+                // Skip unrecognized tag inside calls block
+                buf_.erase(0, gt + 1);
+                continue;
+            }
+
+            if (state_ == State::InInvoke) {
+                size_t ws = 0;
+                detail::skip_ascii_ws(buf_, ws);
+                if (ws > 0) buf_.erase(0, ws);
+                if (buf_.empty()) {
+                    if (eof) {
+                        emit_args(evs, cur_idx_, "}");
+                        DsmlStreamEvent te;
+                        te.kind = DsmlStreamEvent::Kind::ToolEnd;
+                        te.index = cur_idx_;
+                        evs.push_back(std::move(te));
+                        state_ = State::Normal;
+                    }
+                    break;
+                }
+                if (buf_[0] != '<') {
+                    size_t lt = buf_.find('<');
+                    if (lt == std::string::npos) {
+                        if (eof) {
+                            buf_.clear();
+                            emit_args(evs, cur_idx_, "}");
+                            DsmlStreamEvent te;
+                            te.kind = DsmlStreamEvent::Kind::ToolEnd;
+                            te.index = cur_idx_;
+                            evs.push_back(std::move(te));
+                            state_ = State::Normal;
+                        }
+                        break;
+                    }
+                    buf_.erase(0, lt);
+                }
+                size_t gt = buf_.find('>');
+                if (gt == std::string::npos) {
+                    if (eof) {
+                        buf_.clear();
+                        emit_args(evs, cur_idx_, "}");
+                        DsmlStreamEvent te;
+                        te.kind = DsmlStreamEvent::Kind::ToolEnd;
+                        te.index = cur_idx_;
+                        evs.push_back(std::move(te));
+                        state_ = State::Normal;
+                    }
+                    break;
+                }
+                size_t after_kw = 0;
+                if (detail::match_dsml_tag_head(buf_, 0, true, "invoke", after_kw) &&
+                    only_ws_until_gt(buf_, after_kw, gt)) {
+                    buf_.erase(0, gt + 1);
+                    emit_args(evs, cur_idx_, "}");
+                    DsmlStreamEvent te;
+                    te.kind = DsmlStreamEvent::Kind::ToolEnd;
+                    te.index = cur_idx_;
+                    evs.push_back(std::move(te));
+                    state_ = State::InCalls;
+                    continue;
+                }
+                if (detail::match_dsml_tag_head(buf_, 0, false, "parameter", after_kw) &&
+                    after_kw < gt && detail::is_ascii_ws(buf_[after_kw])) {
+                    detail::skip_ascii_ws(buf_, after_kw);
+                    std::string pname;
+                    if (detail::parse_quoted_attr(buf_, after_kw, "name", pname)) {
+                        std::string is_str_attr;
+                        size_t save_p = after_kw;
+                        if (after_kw < gt && detail::is_ascii_ws(buf_[after_kw])) {
+                            detail::skip_ascii_ws(buf_, after_kw);
+                            std::string sv;
+                            if (detail::parse_quoted_attr(buf_, after_kw, "string", sv) &&
+                                (sv == "true" || sv == "false")) {
+                                is_str_attr = std::move(sv);
+                            } else {
+                                after_kw = save_p;
+                            }
+                        }
+                        if (only_ws_until_gt(buf_, after_kw, gt)) {
+                            buf_.erase(0, gt + 1);
+                            std::string key_prefix = (param_count_ > 0 ? "," : "");
+                            key_prefix.push_back('"');
+                            key_prefix += json_escape_utf8(pname);
+                            key_prefix += "\":";
+                            ++param_count_;
+                            if (is_str_attr == "false") {
+                                cur_raw_key_prefix_ = std::move(key_prefix);
+                                state_ = State::InParamRaw;
+                            } else {
+                                key_prefix.push_back('"');
+                                emit_args(evs, cur_idx_, std::move(key_prefix));
+                                state_ = State::InParamString;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // Skip unrecognized tag inside invoke block
+                buf_.erase(0, gt + 1);
+                continue;
+            }
+
+            if (state_ == State::InParamString) {
+                size_t cpos = buf_.find(close_marker);
+                if (cpos != std::string::npos) {
+                    if (cpos > 0) {
+                        emit_args(evs, cur_idx_, json_escape_utf8(buf_.substr(0, cpos)));
+                        buf_.erase(0, cpos);
+                    }
+                    size_t gt = buf_.find('>');
+                    if (gt == std::string::npos) {
+                        if (eof) {
+                            emit_args(evs, cur_idx_, json_escape_utf8(buf_) + "\"}");
+                            buf_.clear();
+                            DsmlStreamEvent te;
+                            te.kind = DsmlStreamEvent::Kind::ToolEnd;
+                            te.index = cur_idx_;
+                            evs.push_back(std::move(te));
+                            state_ = State::Normal;
+                        }
+                        break;
+                    }
+                    size_t after_kw = 0;
+                    if (detail::match_dsml_tag_head(buf_, 0, true, "parameter", after_kw) &&
+                        only_ws_until_gt(buf_, after_kw, gt)) {
+                        buf_.erase(0, gt + 1);
+                        emit_args(evs, cur_idx_, "\"");
+                        state_ = State::InInvoke;
+                        continue;
+                    }
+                    // Literal closing tag that wasn't `</｜DSML｜ parameter>`; emit as string content.
+                    emit_args(evs, cur_idx_, json_escape_utf8(buf_.substr(0, gt + 1)));
+                    buf_.erase(0, gt + 1);
+                    continue;
+                }
+                if (eof) {
+                    if (!buf_.empty()) {
+                        emit_args(evs, cur_idx_, json_escape_utf8(buf_));
+                        buf_.clear();
+                    }
+                    emit_args(evs, cur_idx_, "\"}");
+                    DsmlStreamEvent te;
+                    te.kind = DsmlStreamEvent::Kind::ToolEnd;
+                    te.index = cur_idx_;
+                    evs.push_back(std::move(te));
+                    state_ = State::Normal;
+                    break;
+                }
+                const size_t keep = prefix_holdback(buf_, close_marker);
+                size_t emit_len = trim_utf8_cut(buf_, buf_.size() - keep);
+                if (emit_len > 0) {
+                    emit_args(evs, cur_idx_, json_escape_utf8(buf_.substr(0, emit_len)));
+                    buf_.erase(0, emit_len);
+                }
+                break;
+            }
+
+            if (state_ == State::InParamRaw) {
+                size_t pclose_start = 0, pclose_end = 0;
+                if (detail::find_dsml_simple_tag(buf_, 0, true, "parameter", pclose_start, pclose_end)) {
+                    std::string raw_val = buf_.substr(0, pclose_start);
+                    buf_.erase(0, pclose_end);
+                    JsonVal parsed;
+                    std::string trimmed = ascii_trim(raw_val);
+                    std::string val_json;
+                    if (!trimmed.empty() && parse_json(trimmed, parsed)) {
+                        val_json = to_json_compact(parsed);
+                    } else {
+                        val_json = "\"" + json_escape_utf8(raw_val) + "\"";
+                    }
+                    emit_args(evs, cur_idx_, cur_raw_key_prefix_ + val_json);
+                    cur_raw_key_prefix_.clear();
+                    state_ = State::InInvoke;
+                    continue;
+                }
+                if (eof) {
+                    JsonVal parsed;
+                    std::string trimmed = ascii_trim(buf_);
+                    std::string val_json;
+                    if (!trimmed.empty() && parse_json(trimmed, parsed)) {
+                        val_json = to_json_compact(parsed);
+                    } else {
+                        val_json = "\"" + json_escape_utf8(buf_) + "\"";
+                    }
+                    buf_.clear();
+                    emit_args(evs, cur_idx_, cur_raw_key_prefix_ + val_json + "}");
+                    cur_raw_key_prefix_.clear();
+                    DsmlStreamEvent te;
+                    te.kind = DsmlStreamEvent::Kind::ToolEnd;
+                    te.index = cur_idx_;
+                    evs.push_back(std::move(te));
+                    state_ = State::Normal;
+                }
+                break;
+            }
+        }
+    }
+
+    void collect_legacy(const DsmlStreamEvent& e) {
+        if (e.kind == DsmlStreamEvent::Kind::ToolStart) {
+            ParsedToolCall tc;
+            tc.id = e.id;
+            tc.name = e.name;
+            legacy_calls_.push_back(std::move(tc));
+        } else if (e.kind == DsmlStreamEvent::Kind::ToolArgsDelta && !legacy_calls_.empty()) {
+            legacy_calls_.back().arguments_json += e.text;
+        }
+    }
+
+    State state_ = State::Normal;
+    std::string buf_;
+    int next_call_idx_ = 0;
+    int cur_idx_ = 0;
+    int param_count_ = 0;
+    std::string cur_id_;
+    std::string cur_name_;
+    std::string cur_raw_key_prefix_;
+    std::vector<ParsedToolCall> legacy_calls_;
 };
+
+// Format OpenAI streaming delta for ToolStart (id + type + function.name + empty arguments).
+inline std::string format_openai_tool_call_start_delta_json(int index,
+                                                            const std::string& id,
+                                                            const std::string& name) {
+    std::string out = "[{\"index\":";
+    out += std::to_string(index);
+    out += ",\"id\":\"";
+    out += json_escape_utf8(id);
+    out += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+    out += json_escape_utf8(name);
+    out += "\",\"arguments\":\"\"}}]";
+    return out;
+}
+
+// Format OpenAI streaming delta for incremental function.arguments JSON fragment.
+inline std::string format_openai_tool_call_args_delta_json(int index,
+                                                           const std::string& partial_json) {
+    std::string out = "[{\"index\":";
+    out += std::to_string(index);
+    out += ",\"function\":{\"arguments\":\"";
+    out += json_escape_utf8(partial_json);
+    out += "\"}}]";
+    return out;
+}
 
 // Format OpenAI `tool_calls` array JSON for non-streaming chat completions.
 inline std::string format_openai_tool_calls_json(const std::vector<ParsedToolCall>& tool_calls) {

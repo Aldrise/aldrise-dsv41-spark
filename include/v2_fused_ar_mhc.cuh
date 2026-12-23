@@ -593,10 +593,14 @@ struct RingWaitDesc {
     uint32_t  bank_bytes;
     uint32_t* dflag;
     int       rank;
+    uint32_t* ctrl_band_done = nullptr;
+    uint8_t*  tx_s0 = nullptr;
+    uint8_t*  tx_s1 = nullptr;
 };
 
 template<int NT = 640, bool DoCollapse = true, bool HasTap = false,
-         int QuantMode = 0, bool WaitSendFence = false, bool OwnerAg = false>
+         int QuantMode = 0, bool WaitSendFence = false, bool OwnerAg = false,
+         bool Banded = false>
 __global__ __launch_bounds__(NT, NT == 320 ? 2 : 1)
 void fused_ring_wait_ar_mhc_rmsnorm_kernel(
         RingWaitDesc desc,
@@ -614,6 +618,8 @@ void fused_ring_wait_ar_mhc_rmsnorm_kernel(
         uint8_t* __restrict__ out_fp8,
         uint8_t* __restrict__ out_scale) {
     static_assert(NT == 640 || NT == 320);
+    static_assert(!Banded || (NT == 640 && !OwnerAg && !WaitSendFence),
+                  "Banded 1-CTA/row RedAsync requires NT==640, !OwnerAg, !WaitSendFence");
     constexpr int ITERS = kVecCols / NT;
     constexpr int NW = NT / 32;
     const int m = blockIdx.x;
@@ -622,57 +628,67 @@ void fused_ring_wait_ar_mhc_rmsnorm_kernel(
 
     __shared__ uint32_t sh_seq;
     __shared__ int sh_ok;
-    if (tid == 0) {
-        if (m == 0) {
-            const uint32_t seq = desc.dflag
-                ? load_gpu_u32(desc.dflag + 1)
-                : load_sys_u32(desc.ctrl_seq);
-            bool ok = true;
-            if constexpr (OwnerAg) {
-                if (desc.dflag && load_gpu_u32(desc.dflag) != 1u) ok = false;
-            }
-            if (ok) {
-                unsigned long long t0, now;
-                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
-                for (uint32_t i = 1; load_sys_u32(desc.ctrl_completion) != seq; ++i) {
-                    if (!(i & 1023u)) {
-                        if (load_sys_u32(desc.ctrl_error)) { ok = false; break; }
-                        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-                        if (now - t0 > 30000000000ull) {
-                            store_sys_u32(desc.ctrl_error, 2u);
-                            ok = false;
-                            break;
+    if constexpr (Banded) {
+        if (tid == 0) {
+            sh_seq = load_gpu_u32(desc.dflag + 1);
+            sh_ok = 1;
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            if (m == 0) {
+                const uint32_t seq = desc.dflag
+                    ? load_gpu_u32(desc.dflag + 1)
+                    : load_sys_u32(desc.ctrl_seq);
+                bool ok = true;
+                if constexpr (OwnerAg) {
+                    if (desc.dflag && load_gpu_u32(desc.dflag) != 1u) ok = false;
+                }
+                if (ok) {
+                    unsigned long long t0, now;
+                    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+                    for (uint32_t i = 1; load_sys_u32(desc.ctrl_completion) != seq; ++i) {
+                        if (!(i & 1023u)) {
+                            if (load_sys_u32(desc.ctrl_error)) { ok = false; break; }
+                            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+                            if (now - t0 > 30000000000ull) {
+                                store_sys_u32(desc.ctrl_error, 2u);
+                                ok = false;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            if (M > 1 && desc.dflag) {
-                if constexpr (OwnerAg) store_gpu_u32(desc.dflag, ok ? 2u : 3u);
-                else                   store_gpu_u32(desc.dflag, ok ? 1u : 2u);
-            }
-            sh_seq = seq;
-            sh_ok = ok ? 1 : 0;
-        } else {
-            const uint32_t want = load_gpu_u32(desc.dflag + 1);
-            uint32_t got = 0u;
-            if constexpr (OwnerAg) {
-                while ((got = load_gpu_u32(desc.dflag)) < 2u) {}
-                sh_ok = (got == 2u) ? 1 : 0;
+                if (M > 1 && desc.dflag) {
+                    if constexpr (OwnerAg) store_gpu_u32(desc.dflag, ok ? 2u : 3u);
+                    else                   store_gpu_u32(desc.dflag, ok ? 1u : 2u);
+                }
+                sh_seq = seq;
+                sh_ok = ok ? 1 : 0;
             } else {
-                while ((got = load_gpu_u32(desc.dflag)) == 0u) {}
-                sh_ok = (got == 1u) ? 1 : 0;
+                const uint32_t want = load_gpu_u32(desc.dflag + 1);
+                uint32_t got = 0u;
+                if constexpr (OwnerAg) {
+                    while ((got = load_gpu_u32(desc.dflag)) < 2u) {}
+                    sh_ok = (got == 2u) ? 1 : 0;
+                } else {
+                    while ((got = load_gpu_u32(desc.dflag)) == 0u) {}
+                    sh_ok = (got == 1u) ? 1 : 0;
+                }
+                sh_seq = want;
             }
-            sh_seq = want;
         }
+        __syncthreads();
+        if (!sh_ok) return;
     }
-    __syncthreads();
-    if (!sh_ok) return;
 
     const uint32_t seq = sh_seq;
     const uint4* rx_u4 = reinterpret_cast<const uint4*>(
         desc.tx_base + size_t(desc.bank_bytes) * (1u + (seq & 1u)));
     const uint4* ag_u4 = rx_u4 + size_t(M) * kVecCols;
-    const uint4* loc_u4 = reinterpret_cast<const uint4*>(local_in);
+    const uint4* loc_u4 = (Banded || !local_in)
+        ? reinterpret_cast<const uint4*>((seq & 1u) ? desc.tx_s1 : desc.tx_s0)
+        : reinterpret_cast<const uint4*>(local_in);
     const uint32_t stride_u4 = uint32_t(M) * kVecCols;
     const uint32_t row_vec0 = uint32_t(m) * kVecCols;
 
@@ -700,11 +716,61 @@ void fused_ring_wait_ar_mhc_rmsnorm_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
+    int ok_band = 1;
+    if constexpr (Banded) {
+        // 20 warps = 4 bands x 5 warps/band (160 uint4 = 1280 BF16 cols/band).
+        // Each band waits independently so Bands 0..2 complete 4-rank BF16 sum +
+        // mHC-Post + out_h write while Band 3 finishes its ~25 us RoCE flight.
+        // First resident CTA's w_in_b==0 warp per band claims dflag[2+b] (0->3)
+        // via atomicCAS to poll ctrl_band_done[b] over C2C (100% deadlock-free
+        // for any M=1..64 and any SM count / block scheduling order!).
+        const int b = warp / 5;
+        const int w_in_b = warp - b * 5;
+        int ok_l = 1;
+        if (lane == 0) {
+            uint32_t got = load_gpu_u32(desc.dflag + 2 + b);
+            if (got == 1u || got == 2u) {
+                ok_l = (got == 1u) ? 1 : 0;
+            } else if (w_in_b == 0 && got == 0u &&
+                       atomicCAS(desc.dflag + 2 + b, 0u, 3u) == 0u) {
+                bool ok = true;
+                unsigned long long t0, now;
+                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+                for (uint32_t i = 1; int32_t(load_sys_u32(desc.ctrl_band_done + b) - seq) < 0; ++i) {
+                    if (!(i & 1023u)) {
+                        if (load_sys_u32(desc.ctrl_error)) { ok = false; break; }
+                        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+                        if (now - t0 > 30000000000ull) {
+                            store_sys_u32(desc.ctrl_error, 2u);
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                store_gpu_u32(desc.dflag + 2 + b, ok ? 1u : 2u);
+                ok_l = ok ? 1 : 0;
+            } else {
+                while ((got = load_gpu_u32(desc.dflag + 2 + b)) == 0u || got == 3u) {}
+                ok_l = (got == 1u) ? 1 : 0;
+            }
+        }
+        ok_band = __shfl_sync(0xffffffffu, ok_l, 0);
+        if (!ok_band && lane == 0) {
+            sh_ok = 0;
+            if constexpr (DoCollapse) sh[warp] = 0.f;
+        }
+    }
+
     #pragma unroll
     for (int it = 0; it < ITERS; ++it) {
+        if constexpr (Banded) {
+            if (!ok_band) continue;
+        }
         const int col_v = it * NT + tid;
         const int d0 = col_v << 3;
-        const uint32_t vec_idx = row_vec0 + uint32_t(col_v);
+        const uint32_t vec_idx = Banded
+            ? (uint32_t(col_v / 160) * uint32_t(M) * 160u + uint32_t(m) * 160u + uint32_t(col_v % 160))
+            : (row_vec0 + uint32_t(col_v));
         uint4 xv;
         if constexpr (OwnerAg) {
             xv = __ldcv(ag_u4 + vec_idx);
@@ -736,11 +802,16 @@ void fused_ring_wait_ar_mhc_rmsnorm_kernel(
         if (next_rms_weight) {
             wv_pre0 = __ldg(reinterpret_cast<const uint4*>(next_rms_weight + (tid << 3)));
             __syncthreads();
+            if constexpr (Banded) {
+                if (!sh_ok) return;
+            }
             float t = (lane < 20) ? sh[lane] : 0.f;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1)
                 t += __shfl_down_sync(0xffffffffu, t, off);
             scale = hc_inv_rms<kH>(__shfl_sync(0xffffffffu, t, 0));
+        } else if constexpr (Banded) {
+            if (!ok_band) return;
         }
         #pragma unroll
         for (int it = 0; it < ITERS; ++it) {

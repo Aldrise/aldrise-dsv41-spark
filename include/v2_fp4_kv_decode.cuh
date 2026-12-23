@@ -1020,6 +1020,236 @@ struct Fp4DynBankPtrs {
     const B* prov_index_k[8] = {};
 };
 
+// Wave 73-r38 (Cut 2A): Slot-grouped RQ=4 Dynamic FP4 Indexer Scoring (0-ULP exact!).
+// Consumes packed int4 group descriptors {slot=bank, row0, nrows<=4, grow0} from
+// k_union_plan_dyn so up to 4 sibling speculative rows of the same slot share ONE load
+// + dequant of ik_nib + ik_scale (3-4x DRAM reduction on Staggered C=4 @ 15.5K; 0 spills).
+template <bool PRUNE>
+__global__ __launch_bounds__(256, 1)
+void k_index_scores_fp4_tc_dyn_rq4(
+        const B* __restrict__ iq_base, const float* __restrict__ iw_base,
+        Fp4DynBankPtrs idx,
+        float* __restrict__ scores_base,
+        const DeviceStepState* __restrict__ steps,
+        const int4* __restrict__ d_descs,
+        const int32_t* __restrict__ d_ngroups,
+        int max_seq, int ratio, int mask_pitch,
+        const uint8_t* __restrict__ cmask_base) {
+    const int grp = blockIdx.x;
+    if (grp >= *d_ngroups) return;
+    const int4 gd = d_descs[grp]; // x=bank, y=row0, z=nrows, w=grow0
+    const int nrows = gd.z;
+    if (nrows <= 0) return;
+
+    const int bank = gd.x;
+    const DeviceStepState* step = steps + bank;
+    if (((step->start_pos + step->rows) / ratio) <= INDEX_TOPK) return;
+
+    const uint8_t* ik_nib = idx.ik_nib[bank];
+    const uint8_t* ik_scale = idx.ik_scale[bank];
+    const B* prov_index_k = idx.prov_index_k[bank];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int qm = warp >> 1;      // 0..3 row within group
+    const int qhalf = warp & 1;    // 0..1 16-head half
+    const int group = lane >> 2;
+    const int t4 = lane & 3;
+
+    const int sp = step->start_pos;
+    const int committed_g = (ratio > 0) ? (sp / ratio) : 0x7fffffff;
+
+    int max_vis = 0;
+    int my_vis_rq[4] = {0, 0, 0, 0};
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        if (m < nrows) {
+            const int pos = step->positions[gd.y + m];
+            int v = (pos + 1) / ratio;
+            if (v > max_seq) v = max_seq;
+            if (v < 0) v = 0;
+            my_vis_rq[m] = v;
+            if (v > max_vis) max_vis = v;
+        }
+    }
+    if (max_vis <= INDEX_TOPK || (int)blockIdx.y * 32 >= max_vis) return;
+
+    const bool row_valid = (qm < nrows);
+    const int lr = gd.y + qm;
+    const int grow = gd.w + qm;
+    const int my_vis = my_vis_rq[qm];
+    const bool row_active = row_valid && (my_vis > INDEX_TOPK);
+
+    __shared__ int s_dg2row[MAX_VERIFY_ROWS];
+    for (int i = tid; i < MAX_VERIFY_ROWS; i += 256) s_dg2row[i] = -1;
+    __syncthreads();
+    {
+        const int M_step = step->rows;
+        for (int i = tid; i < M_step; i += 256) {
+            const int pc = step->positions[i];
+            if (ratio == 1 || (pc & 1) == 1) {
+                const int dg = (pc / ratio) - committed_g;
+                if (dg >= 0 && dg < MAX_VERIFY_ROWS) s_dg2row[dg] = i;
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t a_reg[8][4];
+    float w0 = 0.f, w1 = 0.f;
+    const int h0 = qhalf * 16 + group;
+    const int h1 = h0 + 8;
+    if (row_active) {
+        const B* iq_r = iq_base + (size_t)grow * INDEX_HEADS * INDEX_HEAD_DIM;
+        #pragma unroll
+        for (int ki = 0; ki < 8; ++ki) {
+            const int koff = ki * 16 + t4 * 2;
+            a_reg[ki][0] = __ldg(reinterpret_cast<const uint32_t*>(iq_r + h0 * INDEX_HEAD_DIM + koff));
+            a_reg[ki][1] = __ldg(reinterpret_cast<const uint32_t*>(iq_r + h1 * INDEX_HEAD_DIM + koff));
+            a_reg[ki][2] = __ldg(reinterpret_cast<const uint32_t*>(iq_r + h0 * INDEX_HEAD_DIM + koff + 8));
+            a_reg[ki][3] = __ldg(reinterpret_cast<const uint32_t*>(iq_r + h1 * INDEX_HEAD_DIM + koff + 8));
+        }
+        w0 = iw_base[(size_t)grow * INDEX_HEADS + h0];
+        w1 = iw_base[(size_t)grow * INDEX_HEADS + h1];
+    }
+
+    constexpr int S_STRIDE = 136;
+    __shared__ __align__(16) B s_ik[32 * S_STRIDE];
+    __shared__ float s_partial[4][32];
+
+    const uint8_t* cmask = (cmask_base && row_valid) ? (cmask_base + (size_t)grow * mask_pitch) : nullptr;
+    float* scores = row_valid ? (scores_base + (size_t)grow * max_seq) : nullptr;
+
+    const int gr_dec = tid >> 3;
+    const int part = tid & 7;
+    const int step_g = (int)gridDim.y * 32;
+    for (int g0 = (int)blockIdx.y * 32; g0 < max_vis; g0 += step_g) {
+        unsigned keep = ~0u;
+        if constexpr (PRUNE) {
+            if (row_valid && my_vis > kCandidateLimit) {
+                const int gk = g0 + lane;
+                keep = __ballot_sync(~0u, gk < my_vis && cmask[gk / CANDIDATE_BLOCK_SIZE]);
+            } else if (row_valid) {
+                keep = ~0u;
+            } else {
+                keep = 0u;
+            }
+        }
+        {
+            const int gk = g0 + gr_dec;
+            uint8_t* dst = reinterpret_cast<uint8_t*>(s_ik + gr_dec * S_STRIDE + part * 16);
+            if (gk >= max_vis) {
+                reinterpret_cast<uint4*>(dst)[0] = make_uint4(0, 0, 0, 0);
+                reinterpret_cast<uint4*>(dst)[1] = make_uint4(0, 0, 0, 0);
+            } else if (gk < committed_g) {
+                const uint2 nw = __ldg(reinterpret_cast<const uint2*>(
+                    ik_nib + (size_t)gk * 64 + part * 8));
+                const uint8_t sb = __ldg(ik_scale + (size_t)gk * 4 + (part >> 1));
+                const float sc = ue8m0_to_float(sb);
+                uint32_t h[8];
+                asm("{.reg .b8 q0,q1,q2,q3; mov.b32 {q0,q1,q2,q3}, %4;\n\t"
+                    "cvt.rn.f16x2.e2m1x2 %0, q0;\n\t"
+                    "cvt.rn.f16x2.e2m1x2 %1, q1;\n\t"
+                    "cvt.rn.f16x2.e2m1x2 %2, q2;\n\t"
+                    "cvt.rn.f16x2.e2m1x2 %3, q3;}"
+                    : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(nw.x));
+                asm("{.reg .b8 q0,q1,q2,q3; mov.b32 {q0,q1,q2,q3}, %4;\n\t"
+                    "cvt.rn.f16x2.e2m1x2 %0, q0;\n\t"
+                    "cvt.rn.f16x2.e2m1x2 %1, q1;\n\t"
+                    "cvt.rn.f16x2.e2m1x2 %2, q2;\n\t"
+                    "cvt.rn.f16x2.e2m1x2 %3, q3;}"
+                    : "=r"(h[4]), "=r"(h[5]), "=r"(h[6]), "=r"(h[7]) : "r"(nw.y));
+                uint32_t packed[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h[i]));
+                    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+                    memcpy(&packed[i], &b, 4);
+                }
+                reinterpret_cast<uint4*>(dst)[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+                reinterpret_cast<uint4*>(dst)[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+            } else {
+                const int dg = gk - committed_g;
+                const int prow = (dg >= 0 && dg < MAX_VERIFY_ROWS) ? s_dg2row[dg] : -1;
+                if (prow >= 0 && prov_index_k) {
+                    const B* src = prov_index_k + (size_t)prow * INDEX_HEAD_DIM + part * 16;
+                    reinterpret_cast<uint4*>(dst)[0] = *reinterpret_cast<const uint4*>(src);
+                    reinterpret_cast<uint4*>(dst)[1] = *reinterpret_cast<const uint4*>(src + 8);
+                } else {
+                    reinterpret_cast<uint4*>(dst)[0] = make_uint4(0, 0, 0, 0);
+                    reinterpret_cast<uint4*>(dst)[1] = make_uint4(0, 0, 0, 0);
+                }
+            }
+        }
+        __syncthreads();
+
+        float sc0[4], sc1[4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) { sc0[nt] = 0.f; sc1[nt] = 0.f; }
+        if (row_active && g0 < my_vis) {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                if (!(keep & (1u << (nt * 8)))) continue;
+                float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+                const int kb_row = nt * 8 + group;
+                #pragma unroll
+                for (int ki = 0; ki < 8; ++ki) {
+                    const int koff = ki * 16 + t4 * 2;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_ik + kb_row * S_STRIDE + koff);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_ik + kb_row * S_STRIDE + koff + 8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(a_reg[ki][0]), "r"(a_reg[ki][1]), "r"(a_reg[ki][2]), "r"(a_reg[ki][3]),
+                          "r"(b0), "r"(b1));
+#endif
+                }
+                float c0 = w0 * fmaxf(d0, 0.f) + w1 * fmaxf(d2, 0.f);
+                float c1 = w0 * fmaxf(d1, 0.f) + w1 * fmaxf(d3, 0.f);
+                #pragma unroll
+                for (int off = 16; off >= 4; off >>= 1) {
+                    c0 += __shfl_xor_sync(0xffffffffu, c0, off);
+                    c1 += __shfl_xor_sync(0xffffffffu, c1, off);
+                }
+                sc0[nt] = c0;
+                sc1[nt] = c1;
+                if (qhalf == 1 && group == 0) {
+                    s_partial[qm][nt * 8 + t4 * 2]     = c0;
+                    s_partial[qm][nt * 8 + t4 * 2 + 1] = c1;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (qhalf == 0 && row_active && g0 < my_vis && group == 0) {
+            const int vis_r = my_vis;
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                if (!(keep & (1u << (nt * 8)))) continue;
+                const int c = nt * 8 + t4 * 2;
+                #pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int g = g0 + c + e;
+                    if (g >= vis_r) continue;
+                    float val = (e ? sc1[nt] : sc0[nt]) + s_partial[qm][c + e];
+                    if (g >= committed_g) {
+                        const int dg = g - committed_g;
+                        const int prow = (dg >= 0 && dg < MAX_VERIFY_ROWS) ? s_dg2row[dg] : -1;
+                        bool ok = (prow >= 0) && prov_index_k;
+                        if (ok) ok = w43_step_visible(step, lr, prow);
+                        if (!ok) val = -1e30f;
+                    }
+                    scores[g] = val;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <bool PRUNE>
 __global__ __launch_bounds__(64)
 void k_index_scores_fp4_tc_dyn(

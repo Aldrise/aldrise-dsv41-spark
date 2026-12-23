@@ -411,7 +411,15 @@ inline void launch_mhc_decode_splits(const __nv_bfloat16* h, const float* fn,
 // Arithmetic order per output is bit-identical to mhc_mixes_tile4_kernel:
 // four K-splits, one 5120-element sequential FMA chain each, and the same
 // 8-lane RMS partial + XOR reduction order.
-template<int RT>
+static inline bool w73_mhc_ef_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("DSV41_W73_MHC_EF");
+        return v && *v && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+template<int RT, bool EvictH = false>
 __global__ __launch_bounds__(RT*32)
 void mhc_mixes_fused_kernel(const __nv_bfloat16* __restrict__ h, const float* __restrict__ fn,
                             float* __restrict__ rms, float* __restrict__ mixes, int M) {
@@ -422,14 +430,30 @@ void mhc_mixes_fused_kernel(const __nv_bfloat16* __restrict__ h, const float* __
     const int tid = threadIdx.x;
     __shared__ __align__(16) __nv_bfloat16 stageX[2][RT * Pitch];
     __shared__ __align__(16) float stageW[2][CT * WPitch];
+    unsigned long long ef_pol = 0ull;
+    if constexpr (EvictH) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
+#endif
+    }
     auto prefetch = [&](int b) {
         #pragma unroll
         for (int i = tid; i < RT * (KT / 8); i += NT) {
             int ir = i / (KT / 8), c = (i % (KT / 8)) * 8;
             auto* src = h + size_t(min(r0 + ir, M - 1)) * kStream + s0 + b * KT + c;
             unsigned dst = __cvta_generic_to_shared(stageX[b & 1] + ir * Pitch + c);
-            asm volatile("cp.async.ca.shared.global [%0], [%1],16,%2;" ::"r"(dst), "l"(src),
-                         "r"(r0 + ir < M ? 16 : 0) : "memory");
+            if constexpr (EvictH) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+                             :: "r"(dst), "l"(src), "r"(r0 + ir < M ? 16 : 0), "l"(ef_pol) : "memory");
+#else
+                asm volatile("cp.async.ca.shared.global [%0], [%1],16,%2;" ::"r"(dst), "l"(src),
+                             "r"(r0 + ir < M ? 16 : 0) : "memory");
+#endif
+            } else {
+                asm volatile("cp.async.ca.shared.global [%0], [%1],16,%2;" ::"r"(dst), "l"(src),
+                             "r"(r0 + ir < M ? 16 : 0) : "memory");
+            }
         }
         #pragma unroll
         for (int i = tid; i < CT * (KT / 4); i += NT) {
@@ -505,12 +529,15 @@ inline void launch_mhc_ordered_splits_v2(const __nv_bfloat16* h, const float* fn
     if (M <= 48) return launch_tile4<16,2,256,128>(h, fn, rms, mix, M, s);
     if (M <= 96) return launch_tile4<16,4,256,128>(h, fn, rms, mix, M, s);
     if (M <= 16384) {
+        const bool ef = w73_mhc_ef_on();
         if (rt == 32) {
             int blocks = (M + 31) / 32;
-            mhc_mixes_fused_kernel<32><<<dim3(blocks, 1, 4), 32 * 32, 0, s>>>(h, fn, rms, mix, M);
+            if (ef) mhc_mixes_fused_kernel<32, true><<<dim3(blocks, 1, 4), 32 * 32, 0, s>>>(h, fn, rms, mix, M);
+            else    mhc_mixes_fused_kernel<32, false><<<dim3(blocks, 1, 4), 32 * 32, 0, s>>>(h, fn, rms, mix, M);
         } else {
             int blocks = (M + 15) / 16;
-            mhc_mixes_fused_kernel<16><<<dim3(blocks, 1, 4), 16 * 32, 0, s>>>(h, fn, rms, mix, M);
+            if (ef) mhc_mixes_fused_kernel<16, true><<<dim3(blocks, 1, 4), 16 * 32, 0, s>>>(h, fn, rms, mix, M);
+            else    mhc_mixes_fused_kernel<16, false><<<dim3(blocks, 1, 4), 16 * 32, 0, s>>>(h, fn, rms, mix, M);
         }
         return;
     }
@@ -1491,7 +1518,8 @@ __global__ __launch_bounds__(128)
 void mhc_post_expand_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ residual,
                             const float* __restrict__ post, const float* __restrict__ comb,
                             __nv_bfloat16* __restrict__ out, int M,
-                            const __nv_bfloat16* __restrict__ addend) {
+                            const __nv_bfloat16* __restrict__ addend,
+                            int use_l2ef = 0) {
     // 5 CTAs per row x 128 threads x 8 BF16 (float4) = 5120 dims (parallelizes across 5*M CTAs for small M!)
     const int m = blockIdx.x / 5;
     const int tile = blockIdx.x - m * 5;
@@ -1511,10 +1539,28 @@ void mhc_post_expand_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bflo
     const float4 xv  = __ldg(reinterpret_cast<const float4*>(xb + d0));
     const float4 av  = addend ? __ldg(reinterpret_cast<const float4*>(addend + (size_t)m * kDim + d0))
                               : make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4 r0v = __ldg(reinterpret_cast<const float4*>(rb + 0 * kDim + d0));
-    const float4 r1v = __ldg(reinterpret_cast<const float4*>(rb + 1 * kDim + d0));
-    const float4 r2v = __ldg(reinterpret_cast<const float4*>(rb + 2 * kDim + d0));
-    const float4 r3v = __ldg(reinterpret_cast<const float4*>(rb + 3 * kDim + d0));
+    float4 r0v, r1v, r2v, r3v;
+    uint64_t ef_pol = 0ull;
+    const bool do_l2ef = (use_l2ef != 0) && (M >= 256);
+    if (do_l2ef) {
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
+        auto ld_ef = [&](const void* p) -> float4 {
+            uint4 u;
+            asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(p), "l"(ef_pol));
+            return make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
+                               __uint_as_float(u.z), __uint_as_float(u.w));
+        };
+        r0v = ld_ef(rb + 0 * kDim + d0);
+        r1v = ld_ef(rb + 1 * kDim + d0);
+        r2v = ld_ef(rb + 2 * kDim + d0);
+        r3v = ld_ef(rb + 3 * kDim + d0);
+    } else {
+        r0v = __ldg(reinterpret_cast<const float4*>(rb + 0 * kDim + d0));
+        r1v = __ldg(reinterpret_cast<const float4*>(rb + 1 * kDim + d0));
+        r2v = __ldg(reinterpret_cast<const float4*>(rb + 2 * kDim + d0));
+        r3v = __ldg(reinterpret_cast<const float4*>(rb + 3 * kDim + d0));
+    }
     const __nv_bfloat162* x2  = reinterpret_cast<const __nv_bfloat162*>(&xv);
     const __nv_bfloat162* a2  = reinterpret_cast<const __nv_bfloat162*>(&av);
     const __nv_bfloat162* r02 = reinterpret_cast<const __nv_bfloat162*>(&r0v);
@@ -1543,15 +1589,32 @@ void mhc_post_expand_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bflo
         o32[q] = __floats2bfloat162_rn(hc_post_value(pm3, xf.x, c30, c31, c32, c33, f0.x, f1.x, f2.x, f3.x),
                                        hc_post_value(pm3, xf.y, c30, c31, c32, c33, f0.y, f1.y, f2.y, f3.y));
     }
-    *reinterpret_cast<float4*>(ob + 0 * kDim + d0) = o0v;
-    *reinterpret_cast<float4*>(ob + 1 * kDim + d0) = o1v;
-    *reinterpret_cast<float4*>(ob + 2 * kDim + d0) = o2v;
-    *reinterpret_cast<float4*>(ob + 3 * kDim + d0) = o3v;
+    if (do_l2ef) {
+        auto st_ef = [&](void* p, const float4& f) {
+            asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                         :: "l"(p), "r"(__float_as_uint(f.x)), "r"(__float_as_uint(f.y)),
+                            "r"(__float_as_uint(f.z)), "r"(__float_as_uint(f.w)),
+                            "l"(ef_pol) : "memory");
+        };
+        st_ef(ob + 0 * kDim + d0, o0v);
+        st_ef(ob + 1 * kDim + d0, o1v);
+        st_ef(ob + 2 * kDim + d0, o2v);
+        st_ef(ob + 3 * kDim + d0, o3v);
+    } else {
+        *reinterpret_cast<float4*>(ob + 0 * kDim + d0) = o0v;
+        *reinterpret_cast<float4*>(ob + 1 * kDim + d0) = o1v;
+        *reinterpret_cast<float4*>(ob + 2 * kDim + d0) = o2v;
+        *reinterpret_cast<float4*>(ob + 3 * kDim + d0) = o3v;
+    }
 }
 inline void launch_mhc_post_expand(const __nv_bfloat16* x, const __nv_bfloat16* residual, const float* post,
                                    const float* comb, __nv_bfloat16* out, int M, cudaStream_t s,
                                    const __nv_bfloat16* addend = nullptr) {
-    if (M > 0) mhc_post_expand_kernel<<<M * 5, 128, 0, s>>>(x, residual, post, comb, out, M, addend);
+    static const int use_l2ef = [] {
+        const char* v = std::getenv("DSV41_W72_MHC_L2EF");
+        return (v && v[0] == '1' && !v[1]) ? 1 : 0;
+    }();
+    if (M > 0) mhc_post_expand_kernel<<<M * 5, 128, 0, s>>>(x, residual, post, comb, out, M, addend, use_l2ef);
 }
 
 template<int QuantMode = 0, bool FastW51 = false>
@@ -1571,7 +1634,9 @@ void mhc_post_and_next_collapse_kernel(const __nv_bfloat16* __restrict__ x,
                                        uint8_t* __restrict__ out_scale,
                                        uint8_t* __restrict__ out_mx4,
                                        uint8_t* __restrict__ out_mxs,
-                                       int mx_pack_stride) {
+                                       int mx_pack_stride,
+                                       int use_l2ef = 0,
+                                       uint8_t* __restrict__ out_lt_scale = nullptr) {
     // 640 threads x 8 BF16 (float4 = 16 B) = 5120 dims in ONE zero-loop 128-bit vectorized pass (20x fewer mem ops)!
     const int m = blockIdx.x, tid = threadIdx.x;
     if (m >= M) return;
@@ -1595,10 +1660,28 @@ void mhc_post_and_next_collapse_kernel(const __nv_bfloat16* __restrict__ x,
     const float4 xv  = __ldg(reinterpret_cast<const float4*>(xb + d0));
     const float4 av  = addend ? __ldg(reinterpret_cast<const float4*>(addend + (size_t)m * kDim + d0))
                               : make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4 r0v = __ldg(reinterpret_cast<const float4*>(rb + 0 * kDim + d0));
-    const float4 r1v = __ldg(reinterpret_cast<const float4*>(rb + 1 * kDim + d0));
-    const float4 r2v = __ldg(reinterpret_cast<const float4*>(rb + 2 * kDim + d0));
-    const float4 r3v = __ldg(reinterpret_cast<const float4*>(rb + 3 * kDim + d0));
+    float4 r0v, r1v, r2v, r3v;
+    uint64_t ef_pol = 0ull;
+    const bool do_l2ef = (use_l2ef != 0) && (M >= 256);
+    if (do_l2ef) {
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef_pol));
+        auto ld_ef = [&](const void* p) -> float4 {
+            uint4 u;
+            asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(p), "l"(ef_pol));
+            return make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
+                               __uint_as_float(u.z), __uint_as_float(u.w));
+        };
+        r0v = ld_ef(rb + 0 * kDim + d0);
+        r1v = ld_ef(rb + 1 * kDim + d0);
+        r2v = ld_ef(rb + 2 * kDim + d0);
+        r3v = ld_ef(rb + 3 * kDim + d0);
+    } else {
+        r0v = __ldg(reinterpret_cast<const float4*>(rb + 0 * kDim + d0));
+        r1v = __ldg(reinterpret_cast<const float4*>(rb + 1 * kDim + d0));
+        r2v = __ldg(reinterpret_cast<const float4*>(rb + 2 * kDim + d0));
+        r3v = __ldg(reinterpret_cast<const float4*>(rb + 3 * kDim + d0));
+    }
     const __nv_bfloat162* x2  = reinterpret_cast<const __nv_bfloat162*>(&xv);
     const __nv_bfloat162* a2  = reinterpret_cast<const __nv_bfloat162*>(&av);
     const __nv_bfloat162* r02 = reinterpret_cast<const __nv_bfloat162*>(&r0v);
@@ -1657,10 +1740,23 @@ void mhc_post_and_next_collapse_kernel(const __nv_bfloat16* __restrict__ x,
         sum_sq += vx * vx + vy * vy;
     }
 
-    *reinterpret_cast<float4*>(ob + 0 * kDim + d0) = o0v;
-    *reinterpret_cast<float4*>(ob + 1 * kDim + d0) = o1v;
-    *reinterpret_cast<float4*>(ob + 2 * kDim + d0) = o2v;
-    *reinterpret_cast<float4*>(ob + 3 * kDim + d0) = o3v;
+    if (do_l2ef) {
+        auto st_ef = [&](void* p, const float4& f) {
+            asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                         :: "l"(p), "r"(__float_as_uint(f.x)), "r"(__float_as_uint(f.y)),
+                            "r"(__float_as_uint(f.z)), "r"(__float_as_uint(f.w)),
+                            "l"(ef_pol) : "memory");
+        };
+        st_ef(ob + 0 * kDim + d0, o0v);
+        st_ef(ob + 1 * kDim + d0, o1v);
+        st_ef(ob + 2 * kDim + d0, o2v);
+        st_ef(ob + 3 * kDim + d0, o3v);
+    } else {
+        *reinterpret_cast<float4*>(ob + 0 * kDim + d0) = o0v;
+        *reinterpret_cast<float4*>(ob + 1 * kDim + d0) = o1v;
+        *reinterpret_cast<float4*>(ob + 2 * kDim + d0) = o2v;
+        *reinterpret_cast<float4*>(ob + 3 * kDim + d0) = o3v;
+    }
     if (tb) *reinterpret_cast<float4*>(tb + d0) = tapv;
 
     float scale = 1.f;
@@ -1712,8 +1808,45 @@ void mhc_post_and_next_collapse_kernel(const __nv_bfloat16* __restrict__ x,
             nxb[q] = __floats2bfloat162_rn(y[2 * q + 0] * scale, y[2 * q + 1] * scale);
         }
     }
-    if constexpr (QuantMode != 2) {
+    if constexpr (QuantMode != 2 && QuantMode != 7) {
         *reinterpret_cast<float4*>(out_next_x + (size_t)m * kDim + d0) = nxv;
+    }
+    if constexpr (QuantMode == 6 || QuantMode == 7) {
+        // Wave 73-r24: 0-ULP fused MXFP8 + cuBLASLt 128x4 swizzled scale emit directly from
+        // BF16 x_norm in registers (QuantMode=7 skips unused out_next_x write).
+        constexpr int kNg = kDim / 32;  // 160
+        constexpr int kNk4 = kNg / 4;   // 40
+        float2 of[4];
+        float mag = 0.f;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            of[q] = __bfloat1622float2(nxb[q]);
+            mag = fmaxf(mag, fmaxf(fabsf(of[q].x), fabsf(of[q].y)));
+        }
+        const unsigned qmask = 0xfu << (tid & 28);
+        mag = fmaxf(mag, __shfl_xor_sync(qmask, mag, 2, 4));
+        mag = fmaxf(mag, __shfl_xor_sync(qmask, mag, 1, 4));
+        const uint8_t ue = mhc_ue8m0_ceil(fmaxf(mag, 1e-4f), 1.f / 448.f);
+        const float inv_s = 1.f / mhc_ue8m0_to_float(ue);
+        uint16_t qq[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 z = make_float2(fminf(fmaxf(of[j].x * inv_s, -448.f), 448.f),
+                                         fminf(fmaxf(of[j].y * inv_s, -448.f), 448.f));
+            qq[j] = __nv_cvt_float2_to_fp8x2(z, __NV_SATFINITE, __NV_E4M3);
+        }
+        *reinterpret_cast<uint2*>(out_fp8 + (size_t)m * kDim + d0) = make_uint2(
+            uint32_t(qq[0]) | (uint32_t(qq[1]) << 16),
+            uint32_t(qq[2]) | (uint32_t(qq[3]) << 16));
+        if ((tid & 3) == 0) {
+            const int kb = tid >> 2;
+            out_scale[(size_t)m * kNg + kb] = ue;
+            const size_t lt_off = ((size_t)(m >> 7) * (size_t)kNk4 + (size_t)(kb >> 2)) * 512u
+                                + (size_t)(m & 31) * 16u
+                                + (size_t)((m >> 5) & 3) * 4u
+                                + (size_t)(kb & 3);
+            out_lt_scale[lt_off] = ue;
+        }
     }
     if constexpr (QuantMode == 1 || QuantMode == 4) {
         // Fused quantization of the final BF16 x_l values while they are in
@@ -1978,10 +2111,12 @@ inline void launch_mhc_post_and_next_collapse_impl(const __nv_bfloat16* x, const
                                                    uint8_t* out_scale,
                                                    uint8_t* out_mx4,
                                                    uint8_t* out_mxs,
-                                                   int mx_pack_stride) {
+                                                   int mx_pack_stride,
+                                                   uint8_t* out_lt_scale = nullptr,
+                                                   bool skip_write_x = false) {
     if (M <= 0) return;
     const bool mx_pack = out_mx4 && !out_mxs && mx_pack_stride > 0;
-    if (M <= 64 && !out_mx4 && !out_mxs && w55_mhc_b1()) {
+    if (M <= 64 && !out_mx4 && !out_mxs && !out_lt_scale && w55_mhc_b1()) {
         if (out_fp8 && out_scale)
             mhc_post_and_next_collapse_w55_kernel<1><<<M, 320, 0, s>>>(
                 x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
@@ -1992,36 +2127,51 @@ inline void launch_mhc_post_and_next_collapse_impl(const __nv_bfloat16* x, const
                 out_next_x, opt_tap_15360, opt_tap_slot, M, addend, out_fp8, out_scale);
         return;
     }
-    if (out_fp8 && out_scale && mx_pack)
+    static const int use_l2ef = [] {
+        const char* v = std::getenv("DSV41_W72_MHC_L2EF");
+        return (v && v[0] == '1' && !v[1]) ? 1 : 0;
+    }();
+    if (out_fp8 && out_scale && out_lt_scale && !out_mx4 && !out_mxs && M >= 256 && (M & 127) == 0) {
+        if (skip_write_x)
+            mhc_post_and_next_collapse_kernel<7, FastW51><<<M, 640, 0, s>>>(
+                x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
+                out_next_x, opt_tap_15360, opt_tap_slot, M, addend, out_fp8, out_scale,
+                out_mx4, out_mxs, mx_pack_stride, use_l2ef, out_lt_scale);
+        else
+            mhc_post_and_next_collapse_kernel<6, FastW51><<<M, 640, 0, s>>>(
+                x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
+                out_next_x, opt_tap_15360, opt_tap_slot, M, addend, out_fp8, out_scale,
+                out_mx4, out_mxs, mx_pack_stride, use_l2ef, out_lt_scale);
+    } else if (out_fp8 && out_scale && mx_pack)
         mhc_post_and_next_collapse_kernel<4, FastW51><<<M, 640, 0, s>>>(
             x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
             out_next_x, opt_tap_15360, opt_tap_slot, M, addend, out_fp8, out_scale,
-            out_mx4, out_mxs, mx_pack_stride);
+            out_mx4, out_mxs, mx_pack_stride, use_l2ef);
     else if (out_fp8 && out_scale)
         mhc_post_and_next_collapse_kernel<1, FastW51><<<M, 640, 0, s>>>(
             x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
             out_next_x, opt_tap_15360, opt_tap_slot, M, addend, out_fp8, out_scale,
-            out_mx4, out_mxs, mx_pack_stride);
+            out_mx4, out_mxs, mx_pack_stride, use_l2ef);
     else if (mx_pack)
         mhc_post_and_next_collapse_kernel<3, FastW51><<<M, 640, 0, s>>>(
             x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
             out_next_x, opt_tap_15360, opt_tap_slot, M, addend, out_fp8, out_scale,
-            out_mx4, out_mxs, mx_pack_stride);
+            out_mx4, out_mxs, mx_pack_stride, use_l2ef);
     else if (out_mx4 && out_mxs && out_next_x)
         mhc_post_and_next_collapse_kernel<5, FastW51><<<M, 640, 0, s>>>(
             x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
             out_next_x, opt_tap_15360, opt_tap_slot, M, addend, out_fp8, out_scale,
-            out_mx4, out_mxs, mx_pack_stride);
+            out_mx4, out_mxs, mx_pack_stride, use_l2ef);
     else if (out_mx4 && out_mxs)
         mhc_post_and_next_collapse_kernel<2, FastW51><<<M, 640, 0, s>>>(
             x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
             out_next_x, opt_tap_15360, opt_tap_slot, M, addend, out_fp8, out_scale,
-            out_mx4, out_mxs, mx_pack_stride);
+            out_mx4, out_mxs, mx_pack_stride, use_l2ef);
     else
         mhc_post_and_next_collapse_kernel<0, FastW51><<<M, 640, 0, s>>>(
             x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
             out_next_x, opt_tap_15360, opt_tap_slot, M, addend, out_fp8, out_scale,
-            out_mx4, out_mxs, mx_pack_stride);
+            out_mx4, out_mxs, mx_pack_stride, use_l2ef);
 }
 
 inline void launch_mhc_post_and_next_collapse_w51(const __nv_bfloat16* x, const __nv_bfloat16* residual,
@@ -2035,11 +2185,13 @@ inline void launch_mhc_post_and_next_collapse_w51(const __nv_bfloat16* x, const 
                                                   uint8_t* out_scale = nullptr,
                                                   uint8_t* out_mx4 = nullptr,
                                                   uint8_t* out_mxs = nullptr,
-                                                  int mx_pack_stride = 0) {
+                                                  int mx_pack_stride = 0,
+                                                  uint8_t* out_lt_scale = nullptr,
+                                                  bool skip_write_x = false) {
     launch_mhc_post_and_next_collapse_impl<true>(
         x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
         out_next_x, opt_tap_15360, opt_tap_slot, M, s, addend, out_fp8, out_scale,
-        out_mx4, out_mxs, mx_pack_stride);
+        out_mx4, out_mxs, mx_pack_stride, out_lt_scale, skip_write_x);
 }
 
 inline void launch_mhc_post_and_next_collapse(const __nv_bfloat16* x, const __nv_bfloat16* residual,
@@ -2053,18 +2205,20 @@ inline void launch_mhc_post_and_next_collapse(const __nv_bfloat16* x, const __nv
                                               uint8_t* out_scale = nullptr,
                                               uint8_t* out_mx4 = nullptr,
                                               uint8_t* out_mxs = nullptr,
-                                              int mx_pack_stride = 0) {
+                                              int mx_pack_stride = 0,
+                                              uint8_t* out_lt_scale = nullptr,
+                                              bool skip_write_x = false) {
     if (M <= 0) return;
     if (w51_mhc_fast()) {
         launch_mhc_post_and_next_collapse_impl<true>(
             x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
             out_next_x, opt_tap_15360, opt_tap_slot, M, s, addend, out_fp8, out_scale,
-            out_mx4, out_mxs, mx_pack_stride);
+            out_mx4, out_mxs, mx_pack_stride, out_lt_scale, skip_write_x);
     } else {
         launch_mhc_post_and_next_collapse_impl<false>(
             x, residual, post, comb, out_h, next_pre_mix, next_rms_weight,
             out_next_x, opt_tap_15360, opt_tap_slot, M, s, addend, out_fp8, out_scale,
-            out_mx4, out_mxs, mx_pack_stride);
+            out_mx4, out_mxs, mx_pack_stride, out_lt_scale, skip_write_x);
     }
 }
 

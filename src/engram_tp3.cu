@@ -502,6 +502,55 @@ static __global__ void engram_gate_small(__nv_bfloat16* h,
     }
 }
 
+// Wave 73-r37 (0-BIT exact): 1-block-per-token Engram gate for prefill.
+// Reads vrow ONCE across all 4 hyper-connections (4x less v DRAM), keeps hrow in registers
+// (2x less h DRAM), uses L2-streaming __ldcs on k/v so 210 MB wkv_out never evicts h_buf_a
+// from GB10's 24 MiB L2 before mhc_collapse_rmsnorm, and preserves the exact 20-term lane order.
+static __global__ void engram_gate_vec_0bit(__nv_bfloat16* __restrict__ h,
+                                            const __nv_bfloat16* __restrict__ wkv_out,
+                                            const __nv_bfloat16* __restrict__ q_weight,
+                                            const __nv_bfloat16* __restrict__ k_weight,
+                                            int M) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    constexpr int steps = HIDDEN_DIM / 256; // 20
+    const uint16_t* vrow_u16 = reinterpret_cast<const uint16_t*>(
+        wkv_out + (size_t)m * ENGRAM_WKV_OUT + (size_t)4u * HIDDEN_DIM);
+    __nv_bfloat16 v_reg[steps];
+    #pragma unroll
+    for (int i = 0; i < steps; ++i) {
+        const uint16_t vb = __ldcs(vrow_u16 + threadIdx.x + i * 256);
+        v_reg[i] = __ushort_as_bfloat16(vb);
+    }
+    for (int c = 0; c < 4; ++c) {
+        __nv_bfloat16* hrow = h + ((size_t)m * 4u + (size_t)c) * HIDDEN_DIM;
+        const uint16_t* krow_u16 = reinterpret_cast<const uint16_t*>(
+            wkv_out + (size_t)m * ENGRAM_WKV_OUT + (size_t)c * HIDDEN_DIM);
+        const __nv_bfloat16* qrow = q_weight + (size_t)c * HIDDEN_DIM;
+        const __nv_bfloat16* krow_w = k_weight + (size_t)c * HIDDEN_DIM;
+        __nv_bfloat16 h_reg[steps];
+        float h2 = 0.0f, k2 = 0.0f, dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < steps; ++i) {
+            const int d = threadIdx.x + i * 256;
+            const __nv_bfloat16 hb = hrow[d];
+            h_reg[i] = hb;
+            const float hf = __bfloat162float(hb);
+            const float kf = __bfloat162float(__ushort_as_bfloat16(__ldcs(krow_u16 + d)));
+            const float w = __bfloat162float(qrow[d]) * __bfloat162float(krow_w[d]);
+            h2 += hf * hf;
+            k2 += kf * kf;
+            dot += hf * w * kf;
+        }
+        const float gate = engram_reduce_gate(h2, k2, dot);
+        #pragma unroll
+        for (int i = 0; i < steps; ++i) {
+            const int d = threadIdx.x + i * 256;
+            hrow[d] = __float2bfloat16_rn(__bfloat162float(h_reg[i]) + gate * __bfloat162float(v_reg[i]));
+        }
+    }
+}
+
 struct ColdRow {
     uint64_t tag;
     uint8_t data[kEngramRowBytes];
@@ -1020,6 +1069,7 @@ struct EngramTp3Runtime::Impl {
     struct PrefetchBuf {
         std::future<bool> fut;
         int start = -1, M = -1;
+        uint64_t key = 0;  // which text the rows are for, see text_key()
         size_t n = 0;
         bool unpublished = false;
         bool bulk_pending = false;
@@ -1033,6 +1083,28 @@ struct EngramTp3Runtime::Impl {
         std::vector<uint64_t> miss;
     };
     PrefetchBuf pfb[2][2];
+    bool packed = false;  // several users' prompts in this step
+
+    // Rows depend on the M mapped tokens and the three before them. Start and
+    // length are not enough to tell two users' buffers apart.
+    template <class At>
+    static uint64_t text_key(int start, int M, At at) {
+        uint64_t h = 0x9e3779b97f4a7c15ull ^ (uint64_t(uint32_t(start)) << 32 | uint32_t(M));
+        for (int p = start - 3; p < start + M; ++p) {
+            h ^= uint32_t(p < 0 ? -1 : at(p));
+            h *= 0xff51afd7ed558ccdull;
+            h ^= h >> 32;
+        }
+        return h;
+    }
+    // The text now recorded at [start, start + M) for the selected user.
+    uint64_t word_key(int start, int M) const {
+        const int32_t* h = hist_ptr();
+        return text_key(start, M, [&](int p) { return h[size_t(p)]; });
+    }
+    static bool holds(const PrefetchBuf& p, int start, int M, uint64_t key) {
+        return p.fut.valid() && p.start == start && p.M == M && p.key == key;
+    }
     int active_buf[2] = {0, 0};
     std::mutex shadow_mu[2];
     // Launch-order ticket lock for the single-job PreadPool: current-chunk
@@ -1313,7 +1385,10 @@ struct EngramTp3Runtime::Impl {
         }
     }
 
-    void compute_hash_from_hist(int slot, int start_pos, int M, uint32_t* out) const {
+    void compute_hash_from_hist(int slot, int start_pos, int M, uint32_t* out,
+                                const int32_t* hist = nullptr, int hcap = -1) const {
+        if (!hist) hist = hist_ptr();
+        if (hcap < 0) hcap = hist_cap;
         for (int r = 0; r < M; ++r) {
             int32_t pos = int32_t(start_pos + r);
             int32_t t[4];
@@ -1321,7 +1396,7 @@ struct EngramTp3Runtime::Impl {
             for (int shift = 0; shift < 4; ++shift) {
                 int32_t p = pos - shift;
                 int32_t c = -1;
-                if (p >= 0 && p < hist_cap) c = hist_ptr()[size_t(p)];
+                if (p >= 0 && p < hcap) c = hist[size_t(p)];
                 blocked = blocked || (pos < shift) || (p < 0) || (c < 0);
                 t[shift] = blocked ? pad_comp_id : c;
             }
@@ -1408,7 +1483,7 @@ struct EngramTp3Runtime::Impl {
                 int32_t c = -1;
                 if (p >= 0) {
                     if (p < start_pos) {
-                        if (p < hist_cap) c = h[size_t(p)];
+                        if (p < slot_hist_cap(b)) c = h[size_t(p)];
                     } else {
                         int a = lr;
                         int guard = 0;
@@ -1850,7 +1925,8 @@ struct EngramTp3Runtime::Impl {
 
     bool prepare_slot_bulk_in(int slot, int b, const int32_t* host_tokens, int start_pos,
                               int M, bool provisional, size_t& out_n, uint64_t ticket,
-                              const int32_t* prev3 = nullptr) {
+                              const int32_t* prev3 = nullptr,
+                              const int32_t* hist = nullptr, int hcap = -1) {
         pf_wait_turn(ticket);
         struct Guard {
             Impl* self; uint64_t ticket;
@@ -1858,7 +1934,7 @@ struct EngramTp3Runtime::Impl {
         } guard{this, ticket};
         PrefetchBuf& p = pfb[slot][b];
         if (provisional) compute_hash_provisional(slot, host_tokens, start_pos, M, p.h_hash, prev3);
-        else compute_hash_from_hist(slot, start_pos, M, p.h_hash);
+        else compute_hash_from_hist(slot, start_pos, M, p.h_hash, hist, hcap);
         {
             std::lock_guard<std::mutex> lk(shadow_mu[slot]);
             if (!gather_misses(slot, p.h_hash, size_t(M) * ENGRAM_HASH_COLS, p.miss)) return false;
@@ -1913,13 +1989,21 @@ struct EngramTp3Runtime::Impl {
                 if (pp >= 0 && pp < hist_cap) prev3[3 - back] = h[size_t(pp)];
             }
         }
+        // The worker may start after another user is selected.
+        const int32_t* hist = !provisional ? hist_ptr() : nullptr;
+        const int hcap = hist_cap;
+        p.key = !provisional ? word_key(start_pos, M)
+            : text_key(start_pos, M, [&](int q) {
+                  return q < start_pos ? prev3[size_t(3 - (start_pos - q))]
+                                       : map_token(host_tokens[q - start_pos]);
+              });
         p.fut = std::async(std::launch::async,
-                           [this, slot, b, owned = std::move(owned_tokens), prev3,
+                           [this, slot, b, hist, hcap, owned = std::move(owned_tokens), prev3,
                             start_pos, M, provisional, ticket]() -> bool {
             size_t n = 0;
             const int32_t* tok_ptr = provisional ? owned.data() : nullptr;
             const int32_t* prev_ptr = provisional ? prev3.data() : nullptr;
-            bool ok = prepare_slot_bulk_in(slot, b, tok_ptr, start_pos, M, provisional, n, ticket, prev_ptr);
+            bool ok = prepare_slot_bulk_in(slot, b, tok_ptr, start_pos, M, provisional, n, ticket, prev_ptr, hist, hcap);
             pfb[slot][b].n = n;
             return ok;
         });
@@ -1927,12 +2011,16 @@ struct EngramTp3Runtime::Impl {
 
     void launch_slot_prefetch_async(int slot, int start_pos, int M) {
         if (files[slot].fd < 0 || M <= 0 || M > max_rows) return;
+        // One buffer pair serves one user. Fetching for each user here would
+        // throw away the rows just fetched for the one before.
+        if (packed) return;
+        const uint64_t key = word_key(start_pos, M);
         const int b = active_buf[slot];
         PrefetchBuf& p = pfb[slot][b];
-        if (p.fut.valid() && p.start == start_pos && p.M == M) return;
+        if (holds(p, start_pos, M, key)) return;
         const int other = b ^ 1;
         PrefetchBuf& q = pfb[slot][other];
-        if (q.fut.valid() && q.start == start_pos && q.M == M) {
+        if (holds(q, start_pos, M, key)) {
             drain_pfb(slot, b, true);
             active_buf[slot] = other;
             return;
@@ -1951,8 +2039,7 @@ struct EngramTp3Runtime::Impl {
         for (int slot = 0; slot < 2; ++slot) {
             if (files[slot].fd < 0) continue;
             const int b = active_buf[slot] ^ 1;
-            PrefetchBuf& p = pfb[slot][b];
-            if (p.fut.valid() && p.start == next_start && p.M == next_M) continue;
+            // Fetch again rather than keep another text's rows.
             drain_pfb(slot, b, true);
             launch_prefetch_in(slot, b, next_tokens, next_start, next_M, true);
         }
@@ -2038,13 +2125,17 @@ struct EngramTp3Runtime::Impl {
         cudaError_t e = cudaMemcpyAsync(d_hist_ptr() + start_pos, src,
                                         size_t(M) * sizeof(int32_t), cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) return e;
+        // With several users in one step, each one's rows are read when its turn
+        // comes: prepare_sp_local() finds no match and takes the direct path.
+        if (packed) return e;
+        const uint64_t key = word_key(start_pos, M);
         // Swap in a completed chunk-ahead prefetch for both slots, or launch
         // the current-chunk prefetches (slot 0 = L1, slot 1 = L14) together.
         for (int slot = 0; slot < 2; ++slot) {
             int match = -1;
             for (int b = 0; b < 2; ++b) {
                 PrefetchBuf& p = pfb[slot][b];
-                if (p.fut.valid() && p.start == start_pos && p.M == M) { match = b; break; }
+                if (holds(p, start_pos, M, key)) { match = b; break; }
             }
             if (match >= 0) {
                 if (match != active_buf[slot]) {
@@ -2075,7 +2166,7 @@ struct EngramTp3Runtime::Impl {
         size_t n_miss = 0;
         const int abuf = active_buf[slot];
         PrefetchBuf& pb = pfb[slot][abuf];
-        if (pb.fut.valid() && pb.start == start_pos && pb.M == M) {
+        if (holds(pb, start_pos, M, word_key(start_pos, M))) {
             const bool ok = pb.fut.get();
             pb.fut = std::future<bool>();
             if (!ok) return cudaErrorUnknown;
@@ -2124,7 +2215,7 @@ struct EngramTp3Runtime::Impl {
         size_t n_miss = 0;
         const int abuf = active_buf[slot];
         PrefetchBuf& pb = pfb[slot][abuf];
-        if (pb.fut.valid() && pb.start == start_pos && pb.M == M) {
+        if (holds(pb, start_pos, M, word_key(start_pos, M))) {
             const bool ok = pb.fut.get();
             pb.fut = std::future<bool>();
             if (!ok) return cudaErrorUnknown;
@@ -2737,6 +2828,10 @@ cudaError_t EngramTp3Runtime::prefill_record_tokens(const int32_t* host_tokens, 
     return impl_->record_tokens(host_tokens, start_pos, M, s);
 }
 
+void EngramTp3Runtime::set_packed(bool on) {
+    if (impl_) impl_->packed = on;
+}
+
 void EngramTp3Runtime::prefetch_next_chunk_nvme(const int32_t* next_tokens, int next_start, int next_M) {
     if (impl_) impl_->prefetch_next_chunk_nvme(next_tokens, next_start, next_M);
 }
@@ -2805,6 +2900,14 @@ cudaError_t EngramTp3Runtime::gate_sp(const LayerEngramWeights& weights,
                                        __nv_bfloat16* h, int local, cudaStream_t s) {
     if (!impl_ || local < 0 || local > impl_->max_rows || !h) return cudaErrorInvalidValue;
     if (local == 0) return cudaSuccess;
+    static const bool w73_gate_vec = [] {
+        const char* v = std::getenv("DSV41_W73_ENGRAM_GATE_VEC");
+        return v && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (w73_gate_vec && local >= 64) {
+        engram_gate_vec_0bit<<<local, 256, 0, s>>>(h, impl_->d_wkv_out, weights.q_weight, weights.k_weight, local);
+        return cudaGetLastError();
+    }
     engram_gate_kernel<<<local * 4, 256, 0, s>>>(h, impl_->d_wkv_out, weights.q_weight, weights.k_weight, local);
     return cudaGetLastError();
 }
@@ -2849,6 +2952,46 @@ cudaError_t EngramTp3Runtime::wkv_gemm_sp(const LayerEngramWeights& weights, Fp8
     if (local == 0) return cudaSuccess;
     if (!weights.wkv.weight || !weights.wkv.scale) return cudaErrorInvalidValue;
     return ws.gemm_bf16_out(impl_->d_embed_global, weights.wkv, impl_->d_wkv_out, local, s);
+}
+
+cudaError_t EngramTp3Runtime::wkv_gemm_sp_slice(const LayerEngramWeights& weights, Fp8GemmWorkspace& ws,
+                                                int row_off, int slice_rows, cudaStream_t s) {
+    if (!impl_ || row_off < 0 || slice_rows < 0 || row_off + slice_rows > impl_->sp_local_cap)
+        return cudaErrorInvalidValue;
+    if (slice_rows == 0) return cudaSuccess;
+    if (!weights.wkv.weight || !weights.wkv.scale) return cudaErrorInvalidValue;
+    const __nv_bfloat16* x_sl = impl_->d_embed_global + (size_t)row_off * ENGRAM_FLAT_DIM;
+    __nv_bfloat16* y_sl = impl_->d_wkv_out + (size_t)row_off * ENGRAM_WKV_OUT;
+    return ws.gemm_bf16_out(x_sl, weights.wkv, y_sl, slice_rows, s);
+}
+
+cudaError_t EngramTp3Runtime::wkv_gemm_sp_nslice(const LayerEngramWeights& weights, Fp8GemmWorkspace& ws,
+                                                 int slice_start, int slice_count, int local, cudaStream_t s) {
+    if (!impl_ || slice_start < 0 || slice_count <= 0 || slice_start + slice_count > 5 ||
+        local < 0 || local > impl_->sp_local_cap)
+        return cudaErrorInvalidValue;
+    if (local == 0) return cudaSuccess;
+    if (!weights.wkv.weight || !weights.wkv.scale ||
+        weights.wkv.rows != ENGRAM_WKV_OUT || weights.wkv.cols != ENGRAM_FLAT_DIM ||
+        weights.wkv.ld != 0 || weights.wkv.ld_scale != 0)
+        return cudaErrorInvalidValue;
+    constexpr int kSliceN = ENGRAM_WKV_OUT / 5;   // 5120 (multiple of 128 -> exact LT scale tile boundary)
+    constexpr int kGroups = ENGRAM_FLAT_DIM / 32; // 192  (multiple of 4)
+    static_assert(kSliceN * 5 == ENGRAM_WKV_OUT, "ENGRAM_WKV_OUT must be divisible by 5");
+    static_assert((kSliceN & 127) == 0, "kSliceN must align to 128-row cuBLASLt scale tiles");
+    static_assert((kGroups & 3) == 0, "kGroups must align to 4-group cuBLASLt scale tiles");
+    const int row_off = slice_start * kSliceN;
+    const int slice_n = slice_count * kSliceN;
+    Fp8Block32Mat sh{};
+    sh.weight = weights.wkv.weight + (size_t)row_off * ENGRAM_FLAT_DIM;
+    sh.scale = weights.wkv.scale + (size_t)(row_off / 32) * kGroups;
+    sh.lt_scale = weights.wkv.lt_scale ? (weights.wkv.lt_scale + (size_t)row_off * kGroups) : nullptr;
+    sh.rows = slice_n;
+    sh.cols = ENGRAM_FLAT_DIM;
+    sh.ld = 0;
+    sh.ld_scale = 0;
+    return ws.gemm_bf16_out_strided(impl_->d_embed_global, sh, impl_->d_wkv_out + row_off,
+                                    local, ENGRAM_WKV_OUT, s);
 }
 
 cudaError_t EngramTp3Runtime::forward_engram_prefill(int slot_0_or_1, const LayerEngramWeights& weights,
@@ -2910,6 +3053,13 @@ int EngramTp3Runtime::hist_slots() const {
 cudaError_t EngramTp3Runtime::reset_slot_history(int slot, cudaStream_t s) {
     if (!impl_) return cudaErrorNotReady;
     if (slot < 0 || slot >= impl_->hist_slots) return cudaErrorInvalidValue;
+    // Wave 73-r46: comp_hist/d_comp_hist are strictly append-only [0..pos) and
+    // overwritten by prefill_record_tokens before any read (matches NsaMhcState::reset_slot).
+    static const bool fast_reset_slot = [] {
+        const char* v = std::getenv("DSV41_W73_FAST_RESET_SLOT");
+        return v && v[0] == '1' && !v[1];
+    }();
+    if (fast_reset_slot) return cudaSuccess;
     const size_t cap = size_t(impl_->slot_hist_cap(slot));
     int32_t* h = impl_->hist_ptr(slot);
     std::memset(h, 0, cap * sizeof(int32_t));

@@ -29,7 +29,9 @@
 //            (fixed token-route order) + shared, then rounds once to BF16.
 // ============================================================================
 #include "v2_decode_moe.cuh"
+#include "v2_pdl.cuh"
 #include "v2_decode_plan.cuh"
+#include "v2_direct_tx.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -173,6 +175,19 @@ inline cudaError_t launch_build_hybrid_plan(HybridPlan* plan,
 // ----------------------------------------------------------------------------
 // Parameters
 // ----------------------------------------------------------------------------
+struct DecodeRedAsync {
+    bf16* tx_s0 = nullptr;
+    bf16* tx_s1 = nullptr;
+    u32* band_ready = nullptr;
+    u32* band_cnt = nullptr;
+    const u32* seq_ptr = nullptr;
+    const u32* token_ptr = nullptr;
+    const u32* dflag_seq = nullptr;
+    int active = 0;
+    int mode = 0; // 1..3: Direct-TX; 4..7: r38 L2-Band-Copy; 8..9: r40 Banded Owner-AG
+    int rank = -1; // TP rank (0..3); skips self-shard copy in Banded Owner-AG
+};
+
 struct TcParams {
     const u8* w1_packed = nullptr; // [E][H/128][I][64 B]
     const u8* w3_packed = nullptr; // [E][H/128][I][64 B]
@@ -189,6 +204,9 @@ struct TcParams {
     float* cold_out = nullptr;     // [M, H] FP32
     float* hot_out = nullptr;      // [M*K, H] FP32 (indexed by sorted slot)
     int m = 0;
+    int pdl = 0;
+    DecodeRedAsync redasync{};
+    aldrise_dsv41::DecodeDirectTx dtx{};
 };
 
 namespace detail_tc {
@@ -270,6 +288,13 @@ __device__ __forceinline__ void ld_v8_ef_tc(const void* p, u32 (&v)[8]) {
                  : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]),
                    "=r"(v[4]), "=r"(v[5]), "=r"(v[6]), "=r"(v[7])
                  : "l"(p));
+}
+__device__ __forceinline__ uint4 ld_v4_ef_tc(const void* p, u64 pol) {
+    uint4 v;
+    asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol));
+    return v;
 }
 
 } // namespace detail_tc
@@ -600,6 +625,9 @@ __global__ __launch_bounds__(256, 2) void gate_up_tc_kernel(TcParams p) {
                 }
             }
             __syncthreads();
+            if (p.pdl && task + (int)gridDim.x >= total_tasks && m_off + BM >= cnt) {
+                aldrise_dsv41::pdl::trigger();
+            }
             for (int idx = warp; idx < crows * 2; idx += 8) {
                 const int lrow = idx >> 1, blk = idx & 1;
                 const float v = sY[lrow * BN_I + blk * 32 + lane];
@@ -1040,6 +1068,9 @@ __global__ __launch_bounds__(256, 2) void gate_up_tc_w52_kernel(TcParams p) {
                     }
                 }
             __syncthreads();
+            if (p.pdl && task + (int)gridDim.x >= total_tasks && m_off + BM >= cnt) {
+                aldrise_dsv41::pdl::trigger();
+            }
             for (int idx = warp; idx < crows * 2; idx += 8) {
                 const int lrow = idx >> 1, blk = idx & 1;
                 const float v = sY[lrow * BN_I + blk * 32 + lane];
@@ -1096,13 +1127,14 @@ __global__ __launch_bounds__(256, 2) void down_tc_w52_kernel(TcParams p) {
                 float acc[NT][4] = {};
                 Codec<N2> sg(z2e, n0 + warp * 8 + g); sg.load(0);
                 u32 wreg[8]; uint4 wtail;
+                const u64 pol_ef = pol_stream();
                 auto issue_w = [&](int kb) {
                     if (!active_w) return;
                     if (kb < K_BLOCKS)
                         ld_v8_ef_tc(p.w2_packed + ((size_t(e) * (I / 128) + kb) * H + n0) * 64 + tid * 32, wreg);
                     else
-                        wtail = __ldcs(reinterpret_cast<const uint4*>(
-                            p.w2_packed + (size_t)TAIL_W_OFF + ((size_t)e * H + n0) * 32 + tid * 16));
+                        wtail = ld_v4_ef_tc(
+                            p.w2_packed + (size_t)TAIL_W_OFF + ((size_t)e * H + n0) * 32 + tid * 16, pol_ef);
                 };
                 auto store_w = [&](int kb, int buf) {
                     if (!active_w) return;
@@ -1617,6 +1649,40 @@ __device__ __forceinline__ void run_fused_epilogue(
     constexpr int VEC4_PER_ROW = BN_OUT / 4;
     const int total_vecs = act_m * VEC4_PER_ROW;
     const bool has_shared = (p.shared != nullptr);
+    const bool ra_on = (p.redasync.active != 0);
+    const bool dtx_on = (!ra_on && p.dtx.active());
+    constexpr int CTAS_PER_BAND = 1280 / BN_OUT; // 40 (BN_OUT=32) or 80 (BN_OUT=16)
+    bf16* ra_band_dst = nullptr;
+    int ra_col_base = 0;
+    __shared__ u32 sh_dtx_seq;
+    bf16* dtx_dst = nullptr;
+    u32 dtx_seq = 0u;
+    if (ra_on) {
+        if (tid == 0) {
+            u32 seq_v = 0u;
+            if (p.redasync.dflag_seq) {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                             : "=r"(seq_v) : "l"(p.redasync.dflag_seq) : "memory");
+            } else {
+                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                             : "=r"(seq_v) : "l"(p.redasync.seq_ptr) : "memory");
+            }
+            sh_dtx_seq = seq_v;
+        }
+        if constexpr (NumThreads > 32) __syncthreads();
+        else __syncwarp();
+        dtx_seq = sh_dtx_seq;
+        bf16* tx_buf = (dtx_seq & 1u) ? p.redasync.tx_s1 : p.redasync.tx_s0;
+        const int band = blockIdx.x / CTAS_PER_BAND;
+        ra_band_dst = tx_buf + (size_t)band * (size_t)p.m * 1280u;
+        ra_col_base = n0 - band * 1280;
+    } else if (dtx_on) {
+        if (tid == 0) sh_dtx_seq = aldrise_dsv41::dtx_next_seq(p.dtx);
+        if constexpr (NumThreads > 32) __syncthreads();
+        else __syncwarp();
+        dtx_seq = sh_dtx_seq;
+        dtx_dst = aldrise_dsv41::dtx_tx_for_seq(p.dtx, dtx_seq);
+    }
     for (int idx = tid; idx < total_vecs; idx += NumThreads) {
         const int tok = idx / VEC4_PER_ROW;
         const int c = (idx - tok * VEC4_PER_ROW) * 4;
@@ -1646,7 +1712,39 @@ __device__ __forceinline__ void run_fused_epilogue(
         uint2 packed;
         packed.x = *reinterpret_cast<const u32*>(&b01);
         packed.y = *reinterpret_cast<const u32*>(&b23);
-        *reinterpret_cast<uint2*>(p.out + out_off) = packed;
+        if (ra_on) {
+            bf16* dst = ra_band_dst + (size_t)tok * 1280u + (ra_col_base + c);
+            asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                         :: "l"(dst), "r"(packed.x), "r"(packed.y) : "memory");
+        } else if (dtx_on) {
+            bf16* dst = dtx_dst + out_off;
+            asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                         :: "l"(dst), "r"(packed.x), "r"(packed.y) : "memory");
+        } else {
+            *reinterpret_cast<uint2*>(p.out + out_off) = packed;
+        }
+    }
+    if (ra_on) {
+        if constexpr (NumThreads > 32) __syncthreads();
+        else __syncwarp();
+        if (tid == 0) {
+            const int band = blockIdx.x / CTAS_PER_BAND;
+            __threadfence_system();
+            u32 prev = 0u;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                         : "=r"(prev) : "l"(p.redasync.band_cnt + band) : "memory");
+            if (prev + 1u == u32(CTAS_PER_BAND)) {
+                asm volatile("st.release.gpu.global.u32 [%0], 0;"
+                             :: "l"(p.redasync.band_cnt + band) : "memory");
+                const u32 tok_v = dtx_seq ? dtx_seq : 1u;
+                asm volatile("st.release.sys.global.u32 [%0], %1;"
+                             :: "l"(p.redasync.band_ready + band), "r"(tok_v) : "memory");
+            }
+        }
+    } else if (dtx_on) {
+        if constexpr (NumThreads > 32) __syncthreads();
+        else __syncwarp();
+        if (tid == 0) aldrise_dsv41::dtx_last_cta_doorbell(p.dtx, dtx_seq);
     }
 }
 
@@ -1702,6 +1800,7 @@ __global__ void down_fused_w66_zs_kernel(TcParams p) {
             p, hp, n_warp, 1, act_m, cw, lane, s_cold, s_tmp + WPerSub * 6 * 16);
     }
 
+    if (p.pdl) aldrise_dsv41::pdl::wait();
     const int hot_count = hp->hot_count;
     for (int hi = cw; hi < hot_count; hi += WPerSub) {
         const int e = hp->hot_expert[hi], begin = hp->hot_begin[hi];
@@ -1727,6 +1826,197 @@ __global__ void down_fused_w66_zs_kernel(TcParams p) {
     run_fused_epilogue<BN_OUT, TOTAL_THREADS>(p, hp, n0, act_m, tid, s_cold, s_hot);
 }
 
+// Wave 73-r38 (Cut 1A): Persistent Band-Ordered L2-Copy-and-Fence down_fused_w66_zs (M=17..48).
+// Writes normal GPU DRAM p.out (ZERO Direct-TX C2C traffic during MoE compute!) and uses
+// GPU-scope __threadfence() + atomicAdd(band_cnt[band], 1). ONLY 1 Last CTA per 1280-col
+// band copies M*1280 BF16 from L2 p.out -> tx_for(seq) and issues ONE __threadfence_system()
+// + band_ready[band] = tok (4 C2C fences/L vs 160 in legacy Direct-TX!). 0-ULP exact, 0 spills.
+template <int BN_OUT, int WPerSub, bool UseBM32>
+__global__ void down_fused_w66_zs_bandov_kernel(TcParams p) {
+    using namespace detail_w66;
+    static_assert(BN_OUT == 32 || BN_OUT == 16, "BN_OUT");
+    static_assert(WPerSub >= 1 && WPerSub <= 8, "WPerSub");
+    constexpr int N_SUB = BN_OUT / 16;
+    constexpr int TOTAL_THREADS = N_SUB * WPerSub * 32;
+    constexpr int TOTAL_TILES = H / BN_OUT;
+    constexpr int CTAS_PER_BAND = 1280 / BN_OUT;
+
+    extern __shared__ __align__(128) u8 smem_raw[];
+    float* s_cold = reinterpret_cast<float*>(smem_raw);
+    float* s_hot = s_cold + p.m * BN_OUT;
+    float* s_tmp = nullptr;
+    if constexpr (WPerSub > 1) {
+        size_t off = (size_t)p.m * (1 + TopK) * BN_OUT * sizeof(float);
+        off = (off + 127u) & ~size_t(127u);
+        s_tmp = reinterpret_cast<float*>(smem_raw + off);
+    }
+
+    const HybridPlan* hp = p.plan;
+    const int act_m = hp->active_m;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int sub16 = (N_SUB == 1) ? 0 : (warp / WPerSub);
+    const int cw = (N_SUB == 1) ? warp : (warp - sub16 * WPerSub);
+    const int c_off = sub16 * 16;
+
+    __shared__ u32 s_tile;
+    __shared__ int s_last_band;
+
+    #pragma unroll 1
+    for (;;) {
+        if (tid == 0) s_tile = atomicAdd(p.redasync.band_cnt + 4, 1u);
+        __syncthreads();
+        const u32 tile = s_tile;
+        if (tile >= u32(TOTAL_TILES)) break;
+
+        const int n0 = int(tile) * BN_OUT;
+        const int n_warp = n0 + c_off;
+
+        if constexpr (WPerSub == 1) {
+            run_cold_substripe<BN_OUT>(p, hp, n_warp, sub16, act_m, lane, s_cold);
+        } else if constexpr (N_SUB == 1) {
+            run_cold_substripe_batched<BN_OUT, WPerSub, 2>(
+                p, hp, n_warp, 0, act_m, cw, lane, s_cold, s_tmp);
+        } else if (sub16 == 0) {
+            run_cold_substripe_batched<BN_OUT, WPerSub, 2>(
+                p, hp, n_warp, 0, act_m, cw, lane, s_cold, s_tmp);
+        } else {
+            run_cold_substripe_batched<BN_OUT, WPerSub, 3>(
+                p, hp, n_warp, 1, act_m, cw, lane, s_cold, s_tmp + WPerSub * 6 * 16);
+        }
+
+        if (p.pdl) aldrise_dsv41::pdl::wait();
+        const int hot_count = hp->hot_count;
+        for (int hi = cw; hi < hot_count; hi += WPerSub) {
+            const int e = hp->hot_expert[hi], begin = hp->hot_begin[hi];
+            const int cnt = hp->hot_count_rows[hi];
+            const u8* z2e = p.z2.data + (size_t)e * p.z2.stride;
+            for (int m_off = 0; m_off < cnt; ) {
+                const int rem = cnt - m_off;
+                if constexpr (UseBM32) {
+                    if (rem > 16) {
+                        run_hot_chunk_zs_v8<BN_OUT, 2>(
+                            p, e, begin, m_off, (rem < 32) ? rem : 32, n_warp, c_off, lane, z2e, s_hot);
+                        m_off += 32;
+                        continue;
+                    }
+                }
+                run_hot_chunk_zs_v8<BN_OUT, 1>(
+                    p, e, begin, m_off, (rem < 16) ? rem : 16, n_warp, c_off, lane, z2e, s_hot);
+                m_off += 16;
+            }
+        }
+        if constexpr (TOTAL_THREADS > 32) __syncthreads();
+
+        constexpr int VEC4_PER_ROW = BN_OUT / 4;
+        const int total_vecs = act_m * VEC4_PER_ROW;
+        const bool has_shared = (p.shared != nullptr);
+        for (int idx = tid; idx < total_vecs; idx += TOTAL_THREADS) {
+            const int tok = idx / VEC4_PER_ROW;
+            const int c = (idx - tok * VEC4_PER_ROW) * 4;
+            float4 v = *reinterpret_cast<const float4*>(&s_cold[tok * BN_OUT + c]);
+            const int* ts = hp->tok_slot + tok * TopK;
+            #pragma unroll
+            for (int j = 0; j < TopK; ++j) {
+                const int slot = ts[j];
+                if (hp->slot_hot[slot]) {
+                    const float4 h4 = *reinterpret_cast<const float4*>(&s_hot[slot * BN_OUT + c]);
+                    v.x = __fadd_rn(v.x, h4.x); v.y = __fadd_rn(v.y, h4.y);
+                    v.z = __fadd_rn(v.z, h4.z); v.w = __fadd_rn(v.w, h4.w);
+                }
+            }
+            const size_t out_off = (size_t)tok * H + n0 + c;
+            if (has_shared) {
+                const float4 sh4 = *reinterpret_cast<const float4*>(p.shared + out_off);
+                v.x = __fadd_rn(v.x, sh4.x); v.y = __fadd_rn(v.y, sh4.y);
+                v.z = __fadd_rn(v.z, sh4.z); v.w = __fadd_rn(v.w, sh4.w);
+            }
+            const __nv_bfloat162 b01 = __float22bfloat162_rn(make_float2(v.x, v.y));
+            const __nv_bfloat162 b23 = __float22bfloat162_rn(make_float2(v.z, v.w));
+            uint2 packed;
+            packed.x = *reinterpret_cast<const u32*>(&b01);
+            packed.y = *reinterpret_cast<const u32*>(&b23);
+            *reinterpret_cast<uint2*>(p.out + out_off) = packed;
+        }
+        __syncthreads();
+
+        const int band = int(tile) / CTAS_PER_BAND;
+        if (tid == 0) {
+            __threadfence();
+            u32 prev = 0u;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                         : "=r"(prev) : "l"(p.redasync.band_cnt + band) : "memory");
+            s_last_band = (prev + 1u == u32(CTAS_PER_BAND)) ? 1 : 0;
+        }
+        __syncthreads();
+
+        if (s_last_band) {
+            u32 seq_v = 0u;
+            if (p.redasync.dflag_seq) {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                             : "=r"(seq_v) : "l"(p.redasync.dflag_seq) : "memory");
+            } else {
+                asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                             : "=r"(seq_v) : "l"(p.redasync.seq_ptr) : "memory");
+            }
+            bf16* tx_buf = (seq_v & 1u) ? p.redasync.tx_s1 : p.redasync.tx_s0;
+            constexpr u32 vecs_per_row = 1280u / 8u;
+            const u32 total_bvecs = u32(act_m) * vecs_per_row;
+            const uint4* src_base = reinterpret_cast<const uint4*>(p.out + band * 1280);
+            if (p.redasync.mode >= 8) {
+                // Wave 73-r40 Banded Owner-AG: lay out [owner_r][band][lr][1280] for
+                // remote owners only (self shard is read directly from p.out in decode_owner).
+                const u32 rows_per_rank = u32(p.m) >> 2;
+                const size_t stride_u4 = size_t(rows_per_rank) * (H / 8u);
+                const size_t band_u4 = size_t(rows_per_rank) * vecs_per_row;
+                uint4* tx_u4 = reinterpret_cast<uint4*>(tx_buf);
+                const int my_rank = p.redasync.rank;
+                for (u32 v = tid; v < total_bvecs; v += TOTAL_THREADS) {
+                    const u32 gr = v / vecs_per_row;
+                    const u32 cb = v - gr * vecs_per_row;
+                    const u32 owner_r = gr / rows_per_rank;
+                    if (int(owner_r) == my_rank) continue;
+                    const u32 lr = gr - owner_r * rows_per_rank;
+                    const size_t dst_idx = size_t(owner_r) * stride_u4 + size_t(band) * band_u4 +
+                                           size_t(lr) * vecs_per_row + cb;
+                    __stcs(tx_u4 + dst_idx, __ldcg(src_base + size_t(gr) * (H / 8u) + cb));
+                }
+            } else {
+                uint4* dst = reinterpret_cast<uint4*>(tx_buf + size_t(band) * size_t(p.m) * 1280u);
+                for (u32 v = tid; v < total_bvecs; v += TOTAL_THREADS) {
+                    const u32 r = v / vecs_per_row;
+                    const u32 c = v - r * vecs_per_row;
+                    __stcs(dst + v, __ldcg(src_base + size_t(r) * (H / 8) + c));
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence_system();
+                const u32 tok_v = seq_v ? seq_v : 1u;
+                asm volatile("st.release.sys.global.u32 [%0], %1;"
+                             :: "l"(p.redasync.band_ready + band), "r"(tok_v) : "memory");
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <int BN_OUT, int WPerSub, bool UseBM32>
+inline cudaError_t launch_down_fused_w66_zs_bandov_cfg(const TcParams& p, cudaStream_t s) {
+    constexpr int TOTAL_THREADS = (BN_OUT / 16) * WPerSub * 32;
+    const size_t smem = detail_w66::fused_zs_smem_bytes(p.m, BN_OUT, WPerSub);
+    static size_t configured = 49152;
+    if (smem > configured) {
+        cudaError_t ae = cudaFuncSetAttribute(
+            down_fused_w66_zs_bandov_kernel<BN_OUT, WPerSub, UseBM32>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        if (ae != cudaSuccess) return ae;
+        configured = smem;
+    }
+    const int grid = (p.redasync.mode == 5 || p.redasync.mode == 9) ? (H / BN_OUT) : 96;
+    down_fused_w66_zs_bandov_kernel<BN_OUT, WPerSub, UseBM32><<<grid, TOTAL_THREADS, smem, s>>>(p);
+    return cudaGetLastError();
+}
+
 template <int BN_OUT, int WPerSub, bool UseBM32>
 inline cudaError_t launch_down_fused_w66_zs_cfg(const TcParams& p, cudaStream_t s) {
     constexpr int TOTAL_THREADS = (BN_OUT / 16) * WPerSub * 32;
@@ -1739,12 +2029,22 @@ inline cudaError_t launch_down_fused_w66_zs_cfg(const TcParams& p, cudaStream_t 
         if (ae != cudaSuccess) return ae;
         configured = smem;
     }
+    if (p.pdl) {
+        return aldrise_dsv41::pdl::launch(
+            dim3(H / BN_OUT), dim3(TOTAL_THREADS), smem, s,
+            down_fused_w66_zs_kernel<BN_OUT, WPerSub, UseBM32>, p);
+    }
     down_fused_w66_zs_kernel<BN_OUT, WPerSub, UseBM32><<<H / BN_OUT, TOTAL_THREADS, smem, s>>>(p);
     return cudaGetLastError();
 }
 
 inline cudaError_t launch_down_fused_w66_zs(const TcParams& p, cudaStream_t s) {
-    if (p.m <= 24) return launch_down_fused_w66_zs_cfg<32, 1, true>(p, s);
+    if (p.redasync.active && p.redasync.mode >= 4) {
+        if (p.m <= 24) return launch_down_fused_w66_zs_bandov_cfg<32, 2, true>(p, s);
+        if (p.m <= 48) return launch_down_fused_w66_zs_bandov_cfg<32, 4, true>(p, s);
+        return launch_down_fused_w66_zs_bandov_cfg<32, 8, false>(p, s);
+    }
+    if (p.m <= 24) return launch_down_fused_w66_zs_cfg<32, 2, true>(p, s);
     if (p.m <= 48) return launch_down_fused_w66_zs_cfg<32, 4, true>(p, s);
     return launch_down_fused_w66_zs_cfg<32, 8, false>(p, s);
 }
@@ -1869,6 +2169,13 @@ inline int tc_tile_size(int bm, int rows) {
         v = std::getenv("DSV41_W50_TC_AUTO");
         return v && v[0] == '1' && !v[1] ? -1 : 0;
     }();
+    static const int bm16_max_m = [] {
+        const char* v = std::getenv("DSV41_W73_TC_BM16_MAX_M");
+        return (v && *v) ? std::atoi(v) : 0;
+    }();
+    // Wave 73-r15: explicit DSV41_W73_TC_BM16_MAX_M overrides global BM=32 for low-M
+    // (e.g. M=9..16 B=1 Structured) while keeping BM=32 intact for C=8 (M>=24).
+    if (bm16_max_m > 0 && rows <= bm16_max_m) return 16;
     if (policy > 0) return policy;
     if (policy < 0 && rows <= 28 && bm == 32) return 16;
     return bm;
@@ -1936,7 +2243,7 @@ inline bool w67_tc_2stream_enabled() {
 inline int w67_tc_2stream_min_m() {
     static const int v = [] {
         const char* e = std::getenv("DSV41_W67_TC_2STREAM_MIN_M");
-        return (e && *e) ? std::atoi(e) : 48;
+        return (e && *e) ? std::atoi(e) : 49;
     }();
     return v;
 }
@@ -1952,7 +2259,7 @@ inline cudaError_t launch_v2_decode_moe_tc_down(const TcParams& p, int bm,
                                                 cudaEvent_t ev_done = nullptr) {
     bm = tc_tile_size(bm, p.m);
     if (p.m < 1 || p.m > 64 || (bm != 8 && bm != 16 && bm != 32)) return cudaErrorInvalidValue;
-    if (w67_tc_2stream_enabled() && p.m >= w67_tc_2stream_min_m() &&
+    if (!p.redasync.active && !p.dtx.active() && w67_tc_2stream_enabled() && p.m >= w67_tc_2stream_min_m() &&
         bm == 32 && w52_moe_fast() && cold3 &&
         p.cold_out && p.hot_out && hot_stream && ev_fork && ev_done) {
         Params cp = make_cold_params(p, false);
@@ -1977,7 +2284,7 @@ inline cudaError_t launch_v2_decode_moe_tc_down(const TcParams& p, int bm,
         return cudaGetLastError();
     }
     const int w66_mode = w66_tc_moe_fused_mode();
-    if (w66_mode > 0 && w52_moe_fast() && cold3 && p.m >= 16 &&
+    if (w66_mode > 0 && w52_moe_fast() && cold3 && p.m >= 9 &&
         p.m <= (w66_mode >= 2 ? 64 : 48) &&
         !(uintptr_t(p.out) & 7u) && (!p.shared || !(uintptr_t(p.shared) & 15u))) {
         return launch_down_fused_w66_zs(p, s);

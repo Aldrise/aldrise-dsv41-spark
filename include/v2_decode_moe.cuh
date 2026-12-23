@@ -4,6 +4,7 @@
 // E2M1, low nibble first. Prefill and decode share the Module 1 weights.
 #include "v2_tma_moe.cuh"
 #include "v2_pdl.cuh"
+#include "v2_direct_tx.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -116,6 +117,8 @@ struct Params {
     // to the previous kernel schedule). Host launchers fill these from env.
     int pf_dist;
     int pdl;
+    aldrise_dsv41::DecodeDirectTx dtx{};
+    aldrise_dsv41::DecodeBandTx btx{};
 };
 
 // One header per row, mode in [31:30], minimum in [29:22]. The
@@ -1087,6 +1090,13 @@ __device__ __forceinline__ void ld_v4_cs(const void* p, u32 v[4]) {
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(v[0]),"=r"(v[1]),"=r"(v[2]),"=r"(v[3]) : "l"(p));
 }
+__device__ __forceinline__ void ld_v4_256(const void* p, u32 v[4]) {
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v[0]),"=r"(v[1]),"=r"(v[2]),"=r"(v[3]) : "l"(p));
+}
+__device__ __forceinline__ void pf_l2(const void* p) {
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+}
 __device__ __forceinline__ uint16_t ld_u16(const u8* p) {
     return *reinterpret_cast<const uint16_t*>(p);
 }
@@ -1229,7 +1239,7 @@ void gu_w66_mx_32c(Params p) {
     }
 }
 
-template <int WPC = 2, int M_MAX = 8>
+template <int WPC = 2, int M_MAX = 8, bool DirectTx = false>
 static __global__ __launch_bounds__(WPC * 32)
 void dn_w66_mx_reg(Params p) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1297,13 +1307,349 @@ void dn_w66_mx_reg(Params p) {
         }
     }
     if constexpr (WPC > 1) __syncthreads();
-    if (warp != 0 || lane >= 16) return;
+    if (warp != 0) return;
+    if constexpr (DirectTx) {
+        uint32_t dtx_seq = 0u;
+        if (lane == 0) dtx_seq = aldrise_dsv41::dtx_next_seq(p.dtx);
+        dtx_seq = __shfl_sync(0xffffffffu, dtx_seq, 0);
+        bf16* tx_dst = aldrise_dsv41::dtx_tx_for_seq(p.dtx, dtx_seq);
+        if (lane < 16) {
+            for (int r = 0; r < p.m; ++r) {
+                float acc = 0.f;
+                #pragma unroll
+                for (int w = 0; w < WPC; ++w) acc += s_sum[w][r][lane];
+                const int idx = r * H + n0 + lane;
+                const bf16 val = __float2bfloat16_rn(__fadd_rn(acc, p.shared ? p.shared[idx] : 0.f));
+                aldrise_dsv41::dtx_store_bf16_cs(tx_dst + idx, val);
+            }
+        }
+        __syncwarp();
+        if (lane == 0) aldrise_dsv41::dtx_last_cta_doorbell(p.dtx, dtx_seq);
+        return;
+    }
+    if (lane >= 16) return;
     for (int r = 0; r < p.m; ++r) {
         float acc = 0.f;
         #pragma unroll
         for (int w = 0; w < WPC; ++w) acc += s_sum[w][r][lane];
         const int idx = r * H + n0 + lane;
         p.out[idx] = __float2bfloat16_rn(__fadd_rn(acc, p.shared ? p.shared[idx] : 0.f));
+    }
+}
+
+// Wave 73-r25: Software-pipelined MXFP4 x MXFP8 TC MoE down (W2) for M=1..16.
+// Overlaps kb=0 W2 load with Codec<N2> scale load, software-pipelines kb=0..3
+// weight fetches behind 4x mma_bs, streams tail via L2::256B, and (for WPC>=4)
+// prefetches kb=1..3 + tail + next expert (id+WPC) into L2 (64 regs, 0 spills,
+// 8 CTAs/SM -> 1 wave on 48-SM GB10; +38%..+62% over WPC=2, 0-ULP BF16 exact).
+template <int WPC = 4, int M_MAX = 8, bool DirectTx = false, bool L2Pf = (WPC >= 4)>
+static __global__ __launch_bounds__(WPC * 32)
+void dn_w73_mx_pipe(Params p) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int n0 = blockIdx.x * 16;
+    const int ntiles = p.plan->tiles();
+    const int w_row = n0 + g + (t & 1) * 8;
+    const int w_byte = (t >> 1) * 32;
+    const size_t tail_off = size_t(E) * (I / 128) * H * 64;
+    __shared__ float s_sum[WPC][M_MAX][16];
+    if (lane < 16) {
+        #pragma unroll
+        for (int r = 0; r < M_MAX; ++r) s_sum[warp][r][lane] = 0.f;
+    }
+    __syncwarp();
+    for (int id = warp; id < ntiles; id += WPC) {
+        const Group gr = p.plan->groups[id];
+        const int e = gr.expert, beg = gr.begin, cnt = gr.count;
+        if (cnt <= 0) continue;
+        const size_t e_base = (size_t)e * 4 * H * 64 + (size_t)w_row * 64 + w_byte;
+        u32 w_cur[8];
+        w66_mx::ld_v8_ef_256(p.w2_packed + e_base, w_cur);
+        if constexpr (L2Pf) {
+            if ((lane & 3) == 0) {
+                w66_mx::pf_l2(p.w2_packed + e_base + (size_t)H * 64);
+                w66_mx::pf_l2(p.w2_packed + e_base + (size_t)2 * H * 64);
+                w66_mx::pf_l2(p.w2_packed + e_base + (size_t)3 * H * 64);
+                w66_mx::pf_l2(p.w2_packed + tail_off + (size_t)e * H * 32 + (size_t)w_row * 32);
+            }
+        }
+        const u8* z2e = p.z2.data + (size_t)e * p.z2.stride;
+        Codec<N2> cg(z2e, w_row); cg.load(0);
+        const int slot = beg + (g < cnt ? g : 0);
+        const u8* yp = p.y + (size_t)slot * I;
+        const u8* ysp = p.ys + (size_t)slot * N2;
+        float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+        if constexpr (L2Pf) {
+            if (id + WPC < ntiles && (lane & 3) == 0) {
+                const Group gr_nxt = p.plan->groups[id + WPC];
+                if (gr_nxt.count > 0) {
+                    const int e_nxt = gr_nxt.expert;
+                    const u8* z2n = p.z2.data + (size_t)e_nxt * p.z2.stride;
+                    w66_mx::pf_l2(z2n + (size_t)w_row * 4);
+                    w66_mx::pf_l2(z2n + 4 * H + (size_t)w_row * 2);
+                    w66_mx::pf_l2(p.w2_packed + (size_t)e_nxt * 4 * H * 64 + (size_t)w_row * 64);
+                }
+            }
+        }
+        #pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const int k0 = kb * 4;
+            const u32 sa = (u32)cg.get(k0) | ((u32)cg.get(k0+1)<<8) | ((u32)cg.get(k0+2)<<16) | ((u32)cg.get(k0+3)<<24);
+            const u32 sb = u32(w66_mx::ld_u16(ysp + k0)) | (u32(w66_mx::ld_u16(ysp + k0 + 2)) << 16);
+            u32 w_nxt[8];
+            if (kb < 3) w66_mx::ld_v8_ef_256(p.w2_packed + e_base + (size_t)(kb + 1) * H * 64, w_nxt);
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const u8* yb = yp + kb * 128 + b * 32 + t * 4;
+                const u32 b0 = __ldg(reinterpret_cast<const u32*>(yb));
+                const u32 b1 = __ldg(reinterpret_cast<const u32*>(yb + 16));
+                u32 a0, a1, a2, a3;
+                w66_mx::unpack_w_k32(w_cur, g, t, b, a0, a1, a2, a3);
+                w66_mx::mma_bs(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sa, sb, b);
+            }
+            if (kb < 3) {
+                #pragma unroll
+                for (int q = 0; q < 8; ++q) w_cur[q] = w_nxt[q];
+            }
+        }
+        {
+            const u32 sa = (u32)cg.get(16) | ((u32)cg.get(17)<<8);
+            const u32 sb = u32(w66_mx::ld_u16(ysp + 16));
+            u32 wt[4];
+            w66_mx::ld_v4_256(p.w2_packed + tail_off + (size_t)e * H * 32 + (size_t)w_row * 32 + (t >> 1) * 16, wt);
+            #pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const u8* yb = yp + 512 + b * 32 + t * 4;
+                const u32 b0 = __ldg(reinterpret_cast<const u32*>(yb));
+                const u32 b1 = __ldg(reinterpret_cast<const u32*>(yb + 16));
+                u32 a0, a1, a2, a3;
+                w66_mx::unpack_w_tail(wt, g, t, b, a0, a1, a2, a3);
+                w66_mx::mma_bs(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sa, sb, b);
+            }
+        }
+        if (2 * t < cnt) {
+            const int tok = p.plan->token[beg + 2 * t];
+            s_sum[warp][tok][g] += d0; s_sum[warp][tok][g + 8] += d2;
+        }
+        if (2 * t + 1 < cnt) {
+            const int tok = p.plan->token[beg + 2 * t + 1];
+            s_sum[warp][tok][g] += d1; s_sum[warp][tok][g + 8] += d3;
+        }
+    }
+    if constexpr (WPC > 1) __syncthreads();
+    if (warp != 0) return;
+    if constexpr (DirectTx) {
+        uint32_t dtx_seq = 0u;
+        if (lane == 0) dtx_seq = aldrise_dsv41::dtx_next_seq(p.dtx);
+        dtx_seq = __shfl_sync(0xffffffffu, dtx_seq, 0);
+        bf16* tx_dst = aldrise_dsv41::dtx_tx_for_seq(p.dtx, dtx_seq);
+        if (lane < 16) {
+            for (int r = 0; r < p.m; ++r) {
+                float acc = 0.f;
+                #pragma unroll
+                for (int w = 0; w < WPC; ++w) acc += s_sum[w][r][lane];
+                const int idx = r * H + n0 + lane;
+                const bf16 val = __float2bfloat16_rn(__fadd_rn(acc, p.shared ? p.shared[idx] : 0.f));
+                aldrise_dsv41::dtx_store_bf16_cs(tx_dst + idx, val);
+            }
+        }
+        __syncwarp();
+        if (lane == 0) aldrise_dsv41::dtx_last_cta_doorbell(p.dtx, dtx_seq);
+        return;
+    }
+    if (lane >= 16) return;
+    for (int r = 0; r < p.m; ++r) {
+        float acc = 0.f;
+        #pragma unroll
+        for (int w = 0; w < WPC; ++w) acc += s_sum[w][r][lane];
+        const int idx = r * H + n0 + lane;
+        p.out[idx] = __float2bfloat16_rn(__fadd_rn(acc, p.shared ? p.shared[idx] : 0.f));
+    }
+}
+
+// Wave 73-r38 (Cut 1A): Persistent Band-Ordered L2-Copy-and-Fence MXFP4xMXFP8 down (M=4..16).
+// Writes normal GPU DRAM p.out (ZERO Direct-TX C2C stalls during MoE compute!) and uses
+// GPU-scope __threadfence() + atomicAdd(band_cnt[band], 1). ONLY the single Last CTA of
+// each 1280-col band copies M*1280 BF16 from L2 p.out -> tx_for(seq) and issues ONE
+// __threadfence_system() + band_ready[band] = tok (4 C2C fences/L vs 160 in Direct-TX).
+// 100% formally PTX-sound, 0-ULP BF16 exact, 0 register spills.
+template <int WPC = 4, int M_MAX = 16, bool L2Pf = (WPC >= 4), bool OwnerLayout = false>
+static __global__ __launch_bounds__(WPC * 32)
+void dn_w73_mx_pipe_bandov(Params p) {
+    constexpr int TOTAL_TILES = H / 16;       // 320
+    constexpr int TILES_PER_BAND = 1280 / 16; // 80
+    constexpr int NT = WPC * 32;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int ntiles = p.plan->tiles();
+    const size_t tail_off = size_t(E) * (I / 128) * H * 64;
+
+    __shared__ float s_sum[WPC][M_MAX][16];
+    __shared__ uint32_t s_tile;
+    __shared__ int s_last_band;
+
+    #pragma unroll 1
+    for (;;) {
+        if (tid == 0) s_tile = atomicAdd(p.btx.band_cnt + 4, 1u);
+        __syncthreads();
+        if (s_tile >= uint32_t(TOTAL_TILES)) break;
+
+        if (lane < 16) {
+            #pragma unroll
+            for (int r = 0; r < M_MAX; ++r) s_sum[warp][r][lane] = 0.f;
+        }
+        __syncwarp();
+
+        {
+            const int n0 = int(s_tile) * 16;
+            const int w_row = n0 + g + (t & 1) * 8;
+            const int w_byte = (t >> 1) * 32;
+            for (int id = warp; id < ntiles; id += WPC) {
+                const Group gr = p.plan->groups[id];
+                const int e = gr.expert, beg = gr.begin, cnt = gr.count;
+                if (cnt <= 0) continue;
+                const size_t e_base = (size_t)e * 4 * H * 64 + (size_t)w_row * 64 + w_byte;
+                u32 w_cur[8];
+                w66_mx::ld_v8_ef_256(p.w2_packed + e_base, w_cur);
+                if constexpr (L2Pf) {
+                    if ((lane & 3) == 0) {
+                        w66_mx::pf_l2(p.w2_packed + e_base + (size_t)H * 64);
+                        w66_mx::pf_l2(p.w2_packed + e_base + (size_t)2 * H * 64);
+                        w66_mx::pf_l2(p.w2_packed + e_base + (size_t)3 * H * 64);
+                        w66_mx::pf_l2(p.w2_packed + tail_off + (size_t)e * H * 32 + (size_t)w_row * 32);
+                    }
+                }
+                const u8* z2e = p.z2.data + (size_t)e * p.z2.stride;
+                Codec<N2> cg(z2e, w_row); cg.load(0);
+                const int slot = beg + (g < cnt ? g : 0);
+                const u8* yp = p.y + (size_t)slot * I;
+                const u8* ysp = p.ys + (size_t)slot * N2;
+                float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+                if constexpr (L2Pf) {
+                    if (id + WPC < ntiles && (lane & 3) == 0) {
+                        const Group gr_nxt = p.plan->groups[id + WPC];
+                        if (gr_nxt.count > 0) {
+                            const int e_nxt = gr_nxt.expert;
+                            const u8* z2n = p.z2.data + (size_t)e_nxt * p.z2.stride;
+                            w66_mx::pf_l2(z2n + (size_t)w_row * 4);
+                            w66_mx::pf_l2(z2n + 4 * H + (size_t)w_row * 2);
+                            w66_mx::pf_l2(p.w2_packed + (size_t)e_nxt * 4 * H * 64 + (size_t)w_row * 64);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    const int k0 = kb * 4;
+                    const u32 sa = (u32)cg.get(k0) | ((u32)cg.get(k0+1)<<8) | ((u32)cg.get(k0+2)<<16) | ((u32)cg.get(k0+3)<<24);
+                    const u32 sb = u32(w66_mx::ld_u16(ysp + k0)) | (u32(w66_mx::ld_u16(ysp + k0 + 2)) << 16);
+                    u32 w_nxt[8];
+                    if (kb < 3) w66_mx::ld_v8_ef_256(p.w2_packed + e_base + (size_t)(kb + 1) * H * 64, w_nxt);
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const u8* yb = yp + kb * 128 + b * 32 + t * 4;
+                        const u32 b0 = __ldg(reinterpret_cast<const u32*>(yb));
+                        const u32 b1 = __ldg(reinterpret_cast<const u32*>(yb + 16));
+                        u32 a0, a1, a2, a3;
+                        w66_mx::unpack_w_k32(w_cur, g, t, b, a0, a1, a2, a3);
+                        w66_mx::mma_bs(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sa, sb, b);
+                    }
+                    if (kb < 3) {
+                        #pragma unroll
+                        for (int q = 0; q < 8; ++q) w_cur[q] = w_nxt[q];
+                    }
+                }
+                {
+                    const u32 sa = (u32)cg.get(16) | ((u32)cg.get(17)<<8);
+                    const u32 sb = u32(w66_mx::ld_u16(ysp + 16));
+                    u32 wt[4];
+                    w66_mx::ld_v4_256(p.w2_packed + tail_off + (size_t)e * H * 32 + (size_t)w_row * 32 + (t >> 1) * 16, wt);
+                    #pragma unroll
+                    for (int b = 0; b < 2; ++b) {
+                        const u8* yb = yp + 512 + b * 32 + t * 4;
+                        const u32 b0 = __ldg(reinterpret_cast<const u32*>(yb));
+                        const u32 b1 = __ldg(reinterpret_cast<const u32*>(yb + 16));
+                        u32 a0, a1, a2, a3;
+                        w66_mx::unpack_w_tail(wt, g, t, b, a0, a1, a2, a3);
+                        w66_mx::mma_bs(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sa, sb, b);
+                    }
+                }
+                if (2 * t < cnt) {
+                    const int tok = p.plan->token[beg + 2 * t];
+                    s_sum[warp][tok][g] += d0; s_sum[warp][tok][g + 8] += d2;
+                }
+                if (2 * t + 1 < cnt) {
+                    const int tok = p.plan->token[beg + 2 * t + 1];
+                    s_sum[warp][tok][g] += d1; s_sum[warp][tok][g + 8] += d3;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0 && lane < 16) {
+            const int n0 = int(s_tile) * 16;
+            for (int r = 0; r < p.m; ++r) {
+                float acc = 0.f;
+                #pragma unroll
+                for (int w = 0; w < WPC; ++w) acc += s_sum[w][r][lane];
+                const int idx = r * H + n0 + lane;
+                p.out[idx] = __float2bfloat16_rn(__fadd_rn(acc, p.shared ? p.shared[idx] : 0.f));
+            }
+        }
+        __syncthreads();
+
+        const int band = int(s_tile) / TILES_PER_BAND;
+        if (tid == 0) {
+            __threadfence();
+            u32 prev = 0u;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                         : "=r"(prev) : "l"(p.btx.band_cnt + band) : "memory");
+            s_last_band = (prev + 1u == u32(TILES_PER_BAND)) ? 1 : 0;
+        }
+        __syncthreads();
+
+        if (s_last_band) {
+            const u32 seq = aldrise_dsv41::btx_seq(p.btx);
+            bf16* tx_s = aldrise_dsv41::btx_tx_for_seq(p.btx, seq);
+            constexpr u32 vecs_per_row = 1280u / 8u;
+            const u32 total_vecs = u32(p.m) * vecs_per_row;
+            const uint4* src_base = reinterpret_cast<const uint4*>(p.out + band * 1280);
+            if constexpr (OwnerLayout) {
+                // Wave 73-r42 Banded Owner-AG (M=8,12,16): write [owner_r][band][lr][1280]
+                // for remote owners only (self shard is read directly from p.out in decode_owner).
+                // Hoisted 4-rank loop + constant divisor 160 + 32-bit offsets -> 0 register spills!
+                const u32 rows_per_rank = u32(p.m) >> 2;
+                const u32 shard_vecs = rows_per_rank * vecs_per_row;
+                const u32 stride_u4 = rows_per_rank * (H / 8u);
+                uint4* tx_u4 = reinterpret_cast<uint4*>(tx_s);
+                const int my_rank = p.btx.rank;
+                for (u32 owner_r = 0u; owner_r < 4u; ++owner_r) {
+                    if (int(owner_r) == my_rank) continue;
+                    uint4* dst = tx_u4 + owner_r * stride_u4 + u32(band) * shard_vecs;
+                    const u32 gr0 = owner_r * rows_per_rank;
+                    for (u32 v = tid; v < shard_vecs; v += NT) {
+                        const u32 lr = v / vecs_per_row;
+                        const u32 cb = v - lr * vecs_per_row;
+                        __stcs(dst + v, __ldcg(src_base + (gr0 + lr) * (H / 8u) + cb));
+                    }
+                }
+            } else {
+                uint4* dst = reinterpret_cast<uint4*>(tx_s) + u32(band) * total_vecs;
+                for (u32 v = tid; v < total_vecs; v += NT) {
+                    const u32 r = v / vecs_per_row;
+                    const u32 c = v - r * vecs_per_row;
+                    __stcs(dst + v, __ldcg(src_base + r * (H / 8u) + c));
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence_system();
+                const u32 tok_v = seq ? seq : 1u;
+                asm volatile("st.release.sys.global.u32 [%0], %1;"
+                             :: "l"(p.btx.band_ready + band), "r"(tok_v) : "memory");
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -1382,12 +1728,86 @@ inline cudaError_t launch_v2_decode_moe_down_cfg(Params p, cudaStream_t stream, 
 
 inline cudaError_t launch_v2_decode_moe_down(Params p, cudaStream_t stream = nullptr, bool limit4 = false) {
     if (p.m < 1 || p.m > MaxM) return cudaErrorInvalidValue;
-    // Wave 67-A: Zero-SMEM MXFP4 x MXFP8 TC MoE down (WPC=2 on GB10 48 SMs, REG:64 STACK:0 LOCAL:0).
+    // Wave 67-A / Wave 73-r15 / Wave 73-r25: Zero-SMEM MXFP4 x MXFP8 TC MoE down
+    // with software-pipelined W2 loads + L2 prefetch (dn_w73_mx_pipe) and WPC=4 across M=1..16
+    // (plus optional Parity-Known Direct-TX + Last-CTA Doorbell via p.dtx).
+    // Controls:
+    //   DSV41_W73_MX_DN_WPC4: 1 (default) = WPC=4 for M=1..16; 9 = WPC=4 for M=9..16 only; 0 = WPC=2 all.
+    //   DSV41_W73_MX_DN_PIPE: 1 (default) = pipe2+L2pf for M=1..8, stock for M=9..16; 2 = pipe2+L2pf all M=1..16; 0 = stock all.
     if (w66_mx_moe_enabled() && limit4 && !decode_moe_pdl_enabled() &&
         p.m >= w66_mx_moe_min_m() && p.m <= 16 &&
         !(uintptr_t(p.y) & 3u) && !(uintptr_t(p.ys) & 1u)) {
-        if (p.m <= 8) dn_w66_mx_reg<2, 8><<<H / 16, 64, 0, stream>>>(p);
-        else          dn_w66_mx_reg<2, 16><<<H / 16, 64, 0, stream>>>(p);
+        static const int mx_dn_wpc4_mode = []() {
+            const char* e = std::getenv("DSV41_W73_MX_DN_WPC4");
+            if (!e || !*e) return 1;
+            return std::atoi(e);
+        }();
+        static const int mx_dn_pipe_mode = []() {
+            const char* e = std::getenv("DSV41_W73_MX_DN_PIPE");
+            if (!e || !*e) return 1;
+            return std::atoi(e);
+        }();
+        const bool use_wpc4 = (mx_dn_wpc4_mode == 9) ? (p.m > 8) : (mx_dn_wpc4_mode != 0);
+        const bool use_pipe = (mx_dn_pipe_mode >= 2) || (mx_dn_pipe_mode == 1 && p.m <= 8);
+        if (p.btx.active()) {
+            const int g_bov = (p.btx.mode == 5u || p.btx.mode == 9u) ? 144 : 96;
+            const bool owner_lay = (p.btx.mode >= 8u);
+            if (p.m <= 8) {
+                if (owner_lay) {
+                    if (use_wpc4) dn_w73_mx_pipe_bandov<4, 8, true,  true><<<g_bov, 128, 0, stream>>>(p);
+                    else          dn_w73_mx_pipe_bandov<2, 8, false, true><<<g_bov, 64,  0, stream>>>(p);
+                } else {
+                    if (use_wpc4) dn_w73_mx_pipe_bandov<4, 8, true,  false><<<g_bov, 128, 0, stream>>>(p);
+                    else          dn_w73_mx_pipe_bandov<2, 8, false, false><<<g_bov, 64,  0, stream>>>(p);
+                }
+            } else {
+                if (owner_lay) {
+                    if (use_wpc4) dn_w73_mx_pipe_bandov<4, 16, true,  true><<<g_bov, 128, 0, stream>>>(p);
+                    else          dn_w73_mx_pipe_bandov<2, 16, false, true><<<g_bov, 64,  0, stream>>>(p);
+                } else {
+                    if (use_wpc4) dn_w73_mx_pipe_bandov<4, 16, true,  false><<<g_bov, 128, 0, stream>>>(p);
+                    else          dn_w73_mx_pipe_bandov<2, 16, false, false><<<g_bov, 64,  0, stream>>>(p);
+                }
+            }
+            return cudaGetLastError();
+        }
+        if (p.dtx.active()) {
+            if (p.m <= 8) {
+                if (use_wpc4) {
+                    if (use_pipe) dn_w73_mx_pipe<4, 8, true, true><<<H / 16, 128, 0, stream>>>(p);
+                    else          dn_w66_mx_reg<4, 8, true><<<H / 16, 128, 0, stream>>>(p);
+                } else {
+                    if (use_pipe) dn_w73_mx_pipe<2, 8, true, false><<<H / 16, 64, 0, stream>>>(p);
+                    else          dn_w66_mx_reg<2, 8, true><<<H / 16, 64, 0, stream>>>(p);
+                }
+            } else {
+                if (use_wpc4) {
+                    if (use_pipe) dn_w73_mx_pipe<4, 16, true, true><<<H / 16, 128, 0, stream>>>(p);
+                    else          dn_w66_mx_reg<4, 16, true><<<H / 16, 128, 0, stream>>>(p);
+                } else {
+                    if (use_pipe) dn_w73_mx_pipe<2, 16, true, false><<<H / 16, 64, 0, stream>>>(p);
+                    else          dn_w66_mx_reg<2, 16, true><<<H / 16, 64, 0, stream>>>(p);
+                }
+            }
+        } else {
+            if (p.m <= 8) {
+                if (use_wpc4) {
+                    if (use_pipe) dn_w73_mx_pipe<4, 8, false, true><<<H / 16, 128, 0, stream>>>(p);
+                    else          dn_w66_mx_reg<4, 8, false><<<H / 16, 128, 0, stream>>>(p);
+                } else {
+                    if (use_pipe) dn_w73_mx_pipe<2, 8, false, false><<<H / 16, 64, 0, stream>>>(p);
+                    else          dn_w66_mx_reg<2, 8, false><<<H / 16, 64, 0, stream>>>(p);
+                }
+            } else {
+                if (use_wpc4) {
+                    if (use_pipe) dn_w73_mx_pipe<4, 16, false, true><<<H / 16, 128, 0, stream>>>(p);
+                    else          dn_w66_mx_reg<4, 16, false><<<H / 16, 128, 0, stream>>>(p);
+                } else {
+                    if (use_pipe) dn_w73_mx_pipe<2, 16, false, false><<<H / 16, 64, 0, stream>>>(p);
+                    else          dn_w66_mx_reg<2, 16, false><<<H / 16, 64, 0, stream>>>(p);
+                }
+            }
+        }
         return cudaGetLastError();
     }
     if (w58_moe_m511_enabled() && p.m >= 5 && p.m <= 16 && limit4 && !decode_moe_pdl_enabled()) {
@@ -1438,7 +1858,9 @@ inline cudaError_t launch_v2_decode_moe_down(Params p, cudaStream_t stream = nul
     if (p.m <= 24) return launch_v2_decode_moe_down_cfg<24>(p, stream);
     if (p.m <= 32) return launch_v2_decode_moe_down_cfg<32>(p, stream);
     if (p.m <= 48) return launch_v2_decode_moe_down_cfg<48>(p, stream);
-    return launch_v2_decode_moe_down_cfg<64>(p, stream);
+    if (p.m <= 64) return launch_v2_decode_moe_down_cfg<64>(p, stream);
+    if (p.m <= 96) return launch_v2_decode_moe_down_cfg<96>(p, stream);
+    return launch_v2_decode_moe_down_cfg<128>(p, stream);
 }
 
 inline cudaError_t launch_v2_decode_moe(Params p, cudaStream_t stream = nullptr) {

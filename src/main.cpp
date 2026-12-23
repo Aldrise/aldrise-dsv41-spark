@@ -52,7 +52,7 @@ static void print_usage(const char* argv0) {
         "  --port PORT              HTTP port (default 21888)\n"
         "  --host ADDR              HTTP bind address (default 0.0.0.0)\n"
         "  --max-seq-len N          Max sequence length (33792; TP4 --spark-fast default 270336, max 1048576)\n"
-        "  --prefill-chunk N        Prefill cap (default 4096, TP4 opt-in up to 16384)\n"
+        "  --prefill-chunk N        Prefill cap (default 4096, TP4 opt-in up to 32768)\n"
         "  --prefill-slice N        Check cancellation every N prefill rows at most (0 = chunk cap, $DSV41_PREFILL_SLICE)\n"
         "  DSV41_PREFIX_CACHE=0|1   Reuse the last conversation (default on with --spark-fast)\n"
         "  DSV41_PREFIX_SLOTS=1..16 Multi-slot LRU prefix cache (default 4 on --spark-fast)\n"

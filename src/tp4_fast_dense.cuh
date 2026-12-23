@@ -4,6 +4,7 @@
 // Column-major FP32 compute, host alpha, beta=0, C=D BF16 or FP32.
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
@@ -26,10 +27,14 @@ struct Call {
     const void *w,*x;
     void *y;
     float alpha=1;
+    cublasLtMatrixLayout_t d=nullptr;
+    cublasLtMatrixLayout_t out_layout() const { return d ? d : c; }
     cublasStatus_t launch(cublasLtHandle_t h, const Result& r, void* ws, size_t bytes,
                           cudaStream_t s) const {
         const float zero=0;
-        return cublasLtMatmul(h,op,&alpha,w,a,x,b,&zero,y,c,y,c,&r.algo,ws,bytes,s);
+        const cublasLtMatrixLayout_t dl = out_layout();
+        const void* cptr = (d && d != c) ? nullptr : y;
+        return cublasLtMatmul(h,op,&alpha,w,a,x,b,&zero,cptr,c,y,dl,&r.algo,ws,bytes,s);
     }
 };
 namespace detail {
@@ -76,16 +81,17 @@ inline int attr(cublasLtMatmulDesc_t d,cublasLtMatmulDescAttributes_t id){
         epilogue=attr(p.op,CUBLASLT_MATMUL_DESC_EPILOGUE);
         sa=attr(p.op,CUBLASLT_MATMUL_DESC_A_SCALE_MODE);
         sb=attr(p.op,CUBLASLT_MATMUL_DESC_B_SCALE_MODE);
+        const auto dl = p.out_layout();
         at=layout<int>(p.a,CUBLASLT_MATRIX_LAYOUT_TYPE);
         bt=layout<int>(p.b,CUBLASLT_MATRIX_LAYOUT_TYPE);
-        ct=layout<int>(p.c,CUBLASLT_MATRIX_LAYOUT_TYPE);
+        ct=layout<int>(dl,CUBLASLT_MATRIX_LAYOUT_TYPE);
         lda=layout<int64_t>(p.a,CUBLASLT_MATRIX_LAYOUT_LD);
         ldb=layout<int64_t>(p.b,CUBLASLT_MATRIX_LAYOUT_LD);
-        ldc=layout<int64_t>(p.c,CUBLASLT_MATRIX_LAYOUT_LD);
-        m=layout<uint64_t>(p.c,CUBLASLT_MATRIX_LAYOUT_COLS);
-        n=layout<uint64_t>(p.c,CUBLASLT_MATRIX_LAYOUT_ROWS);
+        ldc=layout<int64_t>(dl,CUBLASLT_MATRIX_LAYOUT_LD);
+        m=layout<uint64_t>(dl,CUBLASLT_MATRIX_LAYOUT_COLS);
+        n=layout<uint64_t>(dl,CUBLASLT_MATRIX_LAYOUT_ROWS);
         k=layout<uint64_t>(p.a,ta==CUBLAS_OP_N?CUBLASLT_MATRIX_LAYOUT_COLS:CUBLASLT_MATRIX_LAYOUT_ROWS);
-        if(m<=0 || n<=0 || k<=0 || ldc<n || (ct!=CUDA_R_16BF && ct!=CUDA_R_32F))
+        if(m<=0 || n<=0 || k<=0 || ldc<n || (ct!=CUDA_R_16BF && ct!=CUDA_R_32F && ct!=CUDA_R_8F_E4M3))
             throw CUBLAS_STATUS_NOT_SUPPORTED;
     }
 };
@@ -118,6 +124,54 @@ template<class T> static __global__ void compare(const T* ref,const T* first,con
         atomicAdd(&sums->mismatch,diff); atomicAdd(&sums->invalid,invalid);
     }
 }
+static __global__ void compare_mxfp8(const uint8_t* ref, const uint8_t* sref,
+        const uint8_t* first, const uint8_t* sfirst,
+        const uint8_t* repeat, const uint8_t* srepeat,
+        int m, int n, int ld, Sums* sums) {
+    const int ng = (n + 31) / 32;
+    const int nk4 = (ng + 3) / 4;
+    const size_t count = size_t(m) * size_t(n);
+    auto ue8m0 = [](uint8_t e) -> float {
+        if (e == 255u) return __uint_as_float(0x7fc00000u);
+        if (e == 0u) return __uint_as_float(0x00400000u);
+        return __uint_as_float(uint32_t(e) << 23);
+    };
+    double xy = 0, xx = 0, yy = 0;
+    unsigned diff = 0, invalid = 0, reference_diff = 0;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += size_t(gridDim.x) * blockDim.x) {
+        const int col = int(i / size_t(n));
+        const int row = int(i % size_t(n));
+        const size_t j = size_t(col) * size_t(ld) + size_t(row);
+        const int g = row >> 5;
+        const size_t sidx = (size_t(col >> 7) * size_t(nk4) + size_t(g >> 2)) * 512u +
+                            size_t(col & 31) * 16u + size_t((col >> 5) & 3) * 4u + size_t(g & 3);
+        const uint8_t r0 = ref[j], f0 = first[j], p0 = repeat[j];
+        const uint8_t sr = sref[sidx], sf = sfirst[sidx], sp = srepeat[sidx];
+        diff += (f0 != p0) || (sf != sp);
+        reference_diff += (r0 != f0) || (sr != sf);
+        __nv_fp8_e4m3 er, ef, ep;
+        er.__x = r0; ef.__x = f0; ep.__x = p0;
+        const float a = float(er) * ue8m0(sr);
+        const float b = float(ef) * ue8m0(sf);
+        const float c = float(ep) * ue8m0(sp);
+        invalid += !isfinite(a) || !isfinite(b) || !isfinite(c);
+        xy += double(a) * b; xx += double(a) * a; yy += double(b) * b;
+    }
+    for (int i = 16; i; i /= 2) {
+        xy += __shfl_down_sync(0xffffffff, xy, i);
+        xx += __shfl_down_sync(0xffffffff, xx, i);
+        yy += __shfl_down_sync(0xffffffff, yy, i);
+        diff += __shfl_down_sync(0xffffffff, diff, i);
+        reference_diff += __shfl_down_sync(0xffffffff, reference_diff, i);
+        invalid += __shfl_down_sync(0xffffffff, invalid, i);
+    }
+    if (!(threadIdx.x & 31)) {
+        atomicAdd(&sums->xy, xy); atomicAdd(&sums->xx, xx); atomicAdd(&sums->yy, yy);
+        atomicAdd(&sums->reference_diff, reference_diff);
+        atomicAdd(&sums->mismatch, diff); atomicAdd(&sums->invalid, invalid);
+    }
+}
 } // detail
 
 struct Accuracy {
@@ -125,7 +179,8 @@ struct Accuracy {
     unsigned changes,invalid,reference_diff;
     bool pass() const {return !changes && !invalid && cosine>=0.99999999;}
 };
-inline Accuracy verify(const void* ref,const void* a,const void* b,int m,int n,int ld,int ct,cudaStream_t s){
+inline Accuracy verify(const void* ref,const void* a,const void* b,int m,int n,int ld,int ct,cudaStream_t s,
+                       const void* sref=nullptr,const void* sa=nullptr,const void* sb=nullptr){
     using namespace detail;
     Buffer scratch(sizeof(Sums));
     auto* d=static_cast<Sums*>(scratch.p);
@@ -136,6 +191,10 @@ inline Accuracy verify(const void* ref,const void* a,const void* b,int m,int n,i
     };
     if(ct==CUDA_R_32F) launch(float{});
     else if(ct==CUDA_R_16BF) launch(__nv_bfloat16{});
+    else if(ct==CUDA_R_8F_E4M3 && sref && sa && sb)
+        compare_mxfp8<<<384,256,0,s>>>((const uint8_t*)ref,(const uint8_t*)sref,
+                                       (const uint8_t*)a,(const uint8_t*)sa,
+                                       (const uint8_t*)b,(const uint8_t*)sb,m,n,ld,d);
     else throw CUBLAS_STATUS_NOT_SUPPORTED;
     check(cudaGetLastError());
     Sums h{};
@@ -150,7 +209,7 @@ inline int heuristics(cublasLtHandle_t h,const Call& p,size_t bytes,Result* out,
     auto st=cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                  &bytes,sizeof bytes);
     int count=0;
-    if(st==0) st=cublasLtMatmulAlgoGetHeuristic(h,p.op,p.a,p.b,p.c,p.c,pref,limit,out,&count);
+    if(st==0) st=cublasLtMatmulAlgoGetHeuristic(h,p.op,p.a,p.b,p.c,p.out_layout(),pref,limit,out,&count);
     cublasLtMatmulPreferenceDestroy(pref);
     detail::check(st);
     return count;
@@ -239,7 +298,7 @@ public:
         if (it == entries.end()) return false;
         const auto& algo = it->second.algo.algo;
         Result checked{};
-        if (cublasLtMatmulAlgoCheck(h, p.op, p.a, p.b, p.c, p.c, &algo, &checked) != CUBLAS_STATUS_SUCCESS ||
+        if (cublasLtMatmulAlgoCheck(h, p.op, p.a, p.b, p.c, p.out_layout(), &algo, &checked) != CUBLAS_STATUS_SUCCESS ||
             checked.state != CUBLAS_STATUS_SUCCESS || checked.workspaceSize > workspace_bytes) {
             entries.erase(it);
             return false;
@@ -270,7 +329,7 @@ public:
             if (it==entries.end()) return false;
             const auto& algo=it->second.algo.algo;
             Result checked{};
-            if (cublasLtMatmulAlgoCheck(h,p.op,p.a,p.b,p.c,p.c,&algo,&checked)!=CUBLAS_STATUS_SUCCESS ||
+            if (cublasLtMatmulAlgoCheck(h,p.op,p.a,p.b,p.c,p.out_layout(),&algo,&checked)!=CUBLAS_STATUS_SUCCESS ||
                 checked.state!=CUBLAS_STATUS_SUCCESS || checked.workspaceSize>workspace_bytes) return false;
             out=checked;
             out.algo=algo;
@@ -304,10 +363,23 @@ private:
         Result ref=baseline(h,p);
         std::array<Result,64> list{};
         int count=heuristics(h,p,workspace_bytes,list.data(),64);
-        const size_t bytes=((key.m-1)*key.ldc+key.n)*(key.ct==CUDA_R_32F?4:2);
+        const size_t elem_bytes = (key.ct==CUDA_R_32F ? 4 : (key.ct==CUDA_R_16BF ? 2 : 1));
+        const size_t bytes=((key.m-1)*key.ldc+key.n)*elem_bytes;
         Buffer truth(bytes), repeat(bytes);
+        void* sfd_ptr = nullptr;
+        size_t sfd_bytes = 0;
+        if (key.ct == CUDA_R_8F_E4M3) {
+            size_t sz = 0;
+            check(cublasLtMatmulDescGetAttribute(p.op, CUBLASLT_MATMUL_DESC_D_OUT_SCALE_POINTER,
+                                                 &sfd_ptr, sizeof(sfd_ptr), &sz));
+            if (!sfd_ptr) throw CUBLAS_STATUS_INVALID_VALUE;
+            const size_t ng = size_t((key.n + 31) / 32);
+            sfd_bytes = size_t((key.m + 127) / 128) * ((ng + 3) / 4) * 512u;
+        }
+        Buffer sfd_truth(sfd_bytes ? sfd_bytes : 16), sfd_first(sfd_bytes ? sfd_bytes : 16);
         Call q=p; q.y=truth.p;
         check(q.launch(h,ref,ws,MiB,s));
+        if (sfd_bytes) check(cudaMemcpyAsync(sfd_truth.p, sfd_ptr, sfd_bytes, cudaMemcpyDeviceToDevice, s));
         Event begin,end;
         struct Trial {Result r; float ms;};
         std::vector<Trial> trials;
@@ -342,13 +414,22 @@ private:
         }
         std::sort(trials.begin(),trials.begin()+finalists,faster);
         // Validate in time order. No unchecked algorithm enters the map.
+        const double min_cos = (key.ct == CUDA_R_8F_E4M3) ? 0.99999 : 0.99999999;
         for(auto& t:trials){
             q.y=repeat.p;
             check(cudaMemsetAsync(repeat.p,0xff,bytes,s));
+            if (sfd_bytes) check(cudaMemsetAsync(sfd_ptr, 0xff, sfd_bytes, s));
             check(p.launch(h,t.r,ws,workspace_bytes,s));
+            if (sfd_bytes) {
+                check(cudaMemcpyAsync(sfd_first.p, sfd_ptr, sfd_bytes, cudaMemcpyDeviceToDevice, s));
+                check(cudaMemsetAsync(sfd_ptr, 0xaa, sfd_bytes, s));
+            }
             check(q.launch(h,t.r,ws,workspace_bytes,s));
-            Accuracy v=verify(truth.p,p.y,repeat.p,key.m,key.n,key.ldc,key.ct,s);
-            if(v.pass() && (!invariant || !v.reference_diff))
+            Accuracy v=verify(truth.p,p.y,repeat.p,key.m,key.n,key.ldc,key.ct,s,
+                              sfd_bytes ? sfd_truth.p : nullptr,
+                              sfd_bytes ? sfd_first.p : nullptr,
+                              sfd_bytes ? sfd_ptr : nullptr);
+            if(!v.changes && !v.invalid && v.cosine>=min_cos && (!invariant || !v.reference_diff))
                 return {t.r,v,count,int(trials.size())};
         }
         throw CUBLAS_STATUS_NOT_SUPPORTED;

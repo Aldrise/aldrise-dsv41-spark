@@ -514,12 +514,24 @@ struct Session {
     }
 
     // Commit only. Do not run a speculative lookup just to seed a prompt.
+    // Wave 73-r33: O(1) head+mid+tail prefix verification (matches DualSamDrafter)
+    // to eliminate ~500 KB/round L2 scans on 15K+ batch prompts.
     void sync_history(const Corpus& c, const Id* h, int n) {
         const Vocab& v = c.vocab;
-        if ((int)history.size() > n ||
-            !std::equal(history.begin(), history.end(), h)) {
-            reset();
+        const int cur = (int)history.size();
+        bool is_prefix = (cur <= n);
+        if (is_prefix && cur > 0) {
+            if (cur <= 192) {
+                is_prefix = (std::memcmp(history.data(), h, size_t(cur) * sizeof(Id)) == 0);
+            } else {
+                const int mid = (cur - 64) / 2;
+                is_prefix =
+                    (std::memcmp(history.data(), h, 64u * sizeof(Id)) == 0) &&
+                    (std::memcmp(history.data() + mid, h + mid, 64u * sizeof(Id)) == 0) &&
+                    (std::memcmp(history.data() + (cur - 64), h + (cur - 64), 64u * sizeof(Id)) == 0);
+            }
         }
+        if (!is_prefix) reset();
         auto append = [&](Id x) { intra.append(x); };
         for (int i = (int)history.size(); i < n; ++i) {
             committed.feed(v, h[i], append);
