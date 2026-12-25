@@ -710,6 +710,32 @@ static void test_logprobs_stream_options_and_metrics() {
     ++g_tests_passed;
 }
 
+static void test_pre_tokenized_prompt_spacing() {
+    // Compact writers send "prompt":[1,2]; Python's json.dumps puts a space after ':'.
+    const std::vector<int32_t> want{0, 128803, 42};
+    for (const char* text : {
+             R"({"model":"m","prompt":[0,128803,42],"max_tokens":1})",
+             R"({"model": "m", "prompt": [0, 128803, 42], "max_tokens": 1})",
+             "{\"model\" :\t\"m\", \"prompt\" :\n [ 0 , 128803 , 42 ], \"max_tokens\" : 1}",
+             R"({"prompt_token_ids": [0, 128803, 42]})"}) {
+        JsonVal v;
+        std::vector<int32_t> ids;
+        bool pre = false;
+        CHECK(parse_json_with_fast_ids(text, std::strlen(text), v, &ids, &pre, 1048576, 129280));
+        CHECK(pre);
+        CHECK(ids == want);
+    }
+    // Text prompts, with or without the space, stay text.
+    for (const char* text : {R"({"prompt":"[1, 2]"})", R"({"prompt": "[1, 2]"})"}) {
+        JsonVal v;
+        std::vector<int32_t> ids;
+        bool pre = false;
+        CHECK(parse_json_with_fast_ids(text, std::strlen(text), v, &ids, &pre, 1048576, 129280));
+        CHECK(!pre && ids.empty());
+    }
+    ++g_tests_passed;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--render-stdin") == 0) {
         bool strict_no_norm = (argc >= 3 && std::strcmp(argv[2], "--no-norm") == 0);
@@ -717,6 +743,7 @@ int main(int argc, char** argv) {
     }
 
     test_json_parser_and_serializer();
+    test_pre_tokenized_prompt_spacing();
     test_chat_template_validation_and_edges();
     test_is_title_gen_request();
     test_think_splitters_parity();

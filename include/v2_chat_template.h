@@ -625,6 +625,7 @@ private:
                 skip_ws();
                 if (p_ >= e_ || *p_ != ':') return false;
                 ++p_;
+                skip_ws(); // most JSON writers put a space here; peek_int_array() needs '['
                 JsonVal v;
                 const bool root_ids = (depth == 0) && (fast_root_ids_ != nullptr) &&
                     (key == "prompt_token_ids" || (key == "prompt" && peek_int_array()));
