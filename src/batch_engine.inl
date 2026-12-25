@@ -186,17 +186,17 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
         tail_n[s] = L[s] - tail_base[s];
         tail_local_need[s] = rmap.local_rows(rank, tail_n[s]);
     }
-    // Disjoint candidate-mask regions inside d_cand_mask_ (per slot).
-    int mask_row_skip[8] = {};
+    // Disjoint candidate-mask regions (per slot), counted in this rank's own rows.
+    // Size them by the fullest rank so every rank accepts or rejects the same step.
+    int mask_row_off[8] = {};
     {
         long long cursor = 0;
-        const long long cap_bytes = (long long)max_rows *
-            (((long long)cfg.max_seq_len + 127) / 128) * 16;
+        const long long cap_bytes =
+            (long long)nsa_state.v2_index_view(CANDIDATE_SOURCE_L).cand_bytes;
         for (int s = 0; s < nslots; ++s) {
             const int mbytes = ((end_pos[s] + 127) / 128) * 16;
-            const int skip = int((cursor + mbytes - 1) / mbytes);
-            mask_row_skip[s] = skip;
-            cursor = (long long)(skip + L[s] + 4) * mbytes + 16;
+            mask_row_off[s] = int((cursor + mbytes - 1) / mbytes);
+            cursor = (long long)(mask_row_off[s] + rmap.max_local_rows(L[s])) * mbytes;
         }
         if (cursor > cap_bytes) return false;
     }
@@ -476,10 +476,10 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                     if (w.attn.has_indexer && lv > 0) {
                         if (v2.mxfp4_idx) {
                             e = v2_index_mxfp4(l, w.attn, 0, rank, Ls, lv, false, true, stream,
-                                               mask_row_skip[s], Js, layers_run > 24);
+                                               mask_row_off[s], Js, layers_run > 24);
                         } else {
                             e = nsa_state.v2_index_legacy(l, w.attn, 0, rank, Ls, lv, false, true,
-                                                          stream, mask_row_skip[s], Ls, Js);
+                                                          stream, mask_row_off[s], Ls, Js);
                         }
                         if (!cuda_ok(e, "packed indexer")) return false;
                     }
@@ -506,10 +506,10 @@ bool batch_run_packed_short_prefill(const batch::BatchStepCmd& cmd,
                 if (w.attn.has_indexer && lv > 0) {
                     if (v2.mxfp4_idx) {
                         e = v2_index_mxfp4(l, w.attn, cs, rank, Ls, lv, false, true, stream,
-                                           mask_row_skip[s], Js, layers_run > 24);
+                                           mask_row_off[s], Js, layers_run > 24);
                     } else {
                         e = nsa_state.v2_index_legacy(l, w.attn, cs, rank, Ls, lv, false, true,
-                                                      stream, mask_row_skip[s], ep, Js);
+                                                      stream, mask_row_off[s], ep, Js);
                     }
                     if (!cuda_ok(e, "packed indexer")) return false;
                 }
@@ -2981,6 +2981,7 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
             return false;
         }
         cudaGraphExec_t exec = nullptr;
+        const long mem_before = mem_available_mib();
         cudaError_t inst = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
         cudaGraphDestroy(g);
         if (inst != cudaSuccess) return false;
@@ -2995,6 +2996,7 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
             ent.row_offsets.push_back(a.row_offset);
         }
         batch_graphs_.push_back(std::move(ent));
+        log_graph_memory("batch-verify", n_act, total_rows, batch_graphs_.size(), mem_before);
         ge = &batch_graphs_.back();
     }
     if (no_graph) {

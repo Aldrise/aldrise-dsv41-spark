@@ -245,10 +245,9 @@ struct V2RowPos {
         if (active) return base_pos + map.local_to_global(rank, r & ~3);
         return first_pos + (r & ~3) * step;
     }
-    __host__ __device__ int mask_row(int r) const {
-        if (active) return map.local_to_global(rank, r);
-        return r * step + rank;
-    }
+    // Candidate masks hold only the rows this rank owns, in local order. A rank
+    // never reads another rank's mask rows, so global rows would leave 3/4 unused.
+    __host__ __device__ int mask_row(int r) const { return r; }
 };
 
 inline V2RowPos v2_row_pos_for(const V2RankMap& m, int base_pos, int rank, int old_first, int old_step) {

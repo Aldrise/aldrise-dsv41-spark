@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
                 mark(S_IDX, 1);
                 const int ratio = attn.compress_ratio;
                 CK(v2i::run_mxfp4_index(iv.iq, iv.iw, iv.index_k, iv.scores, iv.score_words,
-                                         iv.cand_mask, iv.cand_local, iv.topk, iv.max_seq_len,
+                                         iv.cand_mask, iv.cand_mask, iv.topk, iv.max_seq_len,
                                          rank, 4, layer, ratio, chunk_start, M, loc, true, isc, s));
                 mark(S_IDX, 0);
             } else {

@@ -262,7 +262,7 @@ static int run_packed_slot_case(int layer, int L0, int L1) {
         for (int s = 0; s < 2; ++s) {
             const int mb = ((Ls[s] + 127) / 128) * 16;
             mask_skip[s] = int((cur + mb - 1) / mb);
-            cur = (long long)(mask_skip[s] + Ls[s] + 4) * mb + 16;
+            cur = (long long)(mask_skip[s] + lp[s]) * mb;
         }
     }
     // Use the production hoisted path here. The single-slot reference

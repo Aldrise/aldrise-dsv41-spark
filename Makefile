@@ -35,6 +35,7 @@ HEADERS := \
 	include/nsa_rope_quant_impl.cuh \
 	include/checkpoint_math.cuh \
 	include/v2_rank_map.cuh \
+	include/v2_mem_log.h \
 	include/v2_pdl.cuh \
 	include/suffix_tree.h \
 	include/comp_gemm_w10.cuh \

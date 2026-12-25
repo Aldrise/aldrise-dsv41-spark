@@ -391,7 +391,7 @@ static int test_attn_config(const char* label, int layer_id, int ratio, bool com
                                         locBv[r], locBp, false, true, 0, H, H));
                 if (indexer)
                     CK(st[r]->v2_index_legacy(layer_id, ws_att.attn, H, r, rowsB, locBv[r], false,
-                                              true, 0, H, rows, locA));
+                                              true, 0, locA, rows, locA));
                 CK(st[r]->v2_attn_apply(layer_id, ws_att.attn, fp8, H, r, locBv[r],
                                         out[r] + (size_t)locA * HIDDEN_DIM, 0, locA));
             }
@@ -405,7 +405,7 @@ static int test_attn_config(const char* label, int layer_id, int ratio, bool com
                 auto view = st[r]->v2_index_view(layer_id);
                 topk_h[r] = download(view.topk, (size_t)locv[r] * INDEX_TOPK);
                 if (layer_id == CANDIDATE_SOURCE_L)
-                    cmask_h[r] = download(view.cand_mask, (size_t)rows * mask_bytes);
+                    cmask_h[r] = download(view.cand_mask, (size_t)locv[r] * mask_bytes);
             }
             auto sbuf = st[r]->v2_state_buffers();
             if (comp && bank >= 0)
@@ -526,7 +526,7 @@ static int test_mxfp4_slices(const char* label, int layer_id, int ratio, int row
         if (e != cudaSuccess) { fprintf(stderr, "mxfp4 A fail %s\n", cudaGetErrorString(e)); return 101; }
         e = v2_idx::run_mxfp4_index(iq + (size_t)locA * INDEX_HEADS * INDEX_HEAD_DIM,
                                     iw + (size_t)locA * INDEX_HEADS, ik, scores, score_words,
-                                    cm2 + (size_t)H * mask_bytes, cl,
+                                    cm2 + (size_t)locA * mask_bytes, cl,
                                     topk2 + (size_t)locA * INDEX_TOPK, max_seq,
                                     rank, 4, layer_id, ratio, H, rowsB, locBv, true, sc, 0);
         if (e != cudaSuccess) { fprintf(stderr, "mxfp4 B fail %s\n", cudaGetErrorString(e)); return 102; }

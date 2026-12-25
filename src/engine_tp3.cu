@@ -54,6 +54,7 @@ NsaMhcState::FullPrefixBuffers NsaMhcState::prefix_full_buffers() {
 #include "v2_pf_dense_fp4.cuh"
 #include "cf_mlp_w12.h"
 #include "v2_prefix_pool.h"
+#include "v2_mem_log.h"
 #include "v2_prompt_logprobs.cuh"
 #include "v2_slot_sam.h"
 #include "v2_tree_spec.h"
@@ -1296,6 +1297,7 @@ struct AldriseDsv41Engine::Impl {
 
     cudaGraphExec_t graph_exec[batch::kMaxBatch][MAX_VERIFY_ROWS + 1]{};
     cudaGraphExec_t graph_exec_long[batch::kMaxBatch][MAX_VERIFY_ROWS + 1]{};
+    size_t solo_graphs_ = 0; // verify graphs captured by build_verify_graph
 
     std::vector<int32_t> host_seq; // committed tokens positions [0, host_seq.size())
     int32_t anchor_token = -1;
@@ -3859,9 +3861,11 @@ struct AldriseDsv41Engine::Impl {
             return end_err;
         }
         cudaGraphExec_t exec = nullptr;
+        const long mem_before = mem_available_mib();
         cudaError_t inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
         cudaGraphDestroy(g);
         if (inst_err != cudaSuccess) return inst_err;
+        log_graph_memory("verify", 1, M, ++solo_graphs_, mem_before);
         if(part==1)prefix_graph[active_bank][M]=exec;
         else if(part==2)suffix_graph[active_bank][int(temperature>0)][M]=exec;
         else if(part==3)no_head_graph[active_bank][M]=exec;
@@ -7108,7 +7112,12 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
             const char* e = std::getenv("DSV41_W72_PREALLOC_SLOT0");
             return !e || !*e || std::atoi(e) != 0;
         }();
-        if (w72_prealloc_slot0 && im.num_persistent_slots_ > 0) {
+        // Only the single-stream path commits a pool slot, and with batching on it
+        // always runs in the ephemeral slot (batch_make_gp clears prefix_cache unless
+        // the pool already holds the prompt). Reuse goes through the per-bank warm
+        // snapshots below, so do not reserve a second full-context KV copy here.
+        // ensure_slot_storage() still allocates on demand.
+        if (w72_prealloc_slot0 && im.num_persistent_slots_ > 0 && !im.batch_mode_) {
             if (im.ensure_slot_storage(0)) {
                 auto& s0 = im.slots_[0];
                 if (s0.earlier_snapshot.data) (void)cudaMemsetAsync(s0.earlier_snapshot.data, 0, PrefixSnapshot::bytes, im.stream);

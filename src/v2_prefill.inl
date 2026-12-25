@@ -410,14 +410,14 @@ v2_moe_fp4::W2Fp4Maps* v2_w2fp4maps_for(int layer, const uint8_t* w2, int m) {
 // scoring pages with E2M1xE2M1 m16n8k64 MMA.
 cudaError_t v2_index_mxfp4(int layer_id, const LayerAttnWeights& attn, int chunk_start,
                            int tp_rank, int M, int local_valid, bool keys_only,
-                           bool index_bound, cudaStream_t s, int row_skip = 0,
+                           bool index_bound, cudaStream_t s, int mask_row_off = 0,
                            int local_row_off = 0, bool need_cand_mask = true,
                            int topk_row_off = -1, bool reuse_packed_keys = false) {
     if (!attn.has_indexer || keys_only || local_valid <= 0) return cudaSuccess;
     if (checkpoint_prefill) return cudaErrorInvalidValue;
     const NsaMhcState::V2IndexView view = nsa_state.v2_index_view(layer_id);
     if (!view.iq || !view.iw || !view.index_k || !view.scores || !view.topk ||
-        !view.cand_mask || !view.cand_local || view.tp_size != 4)
+        !view.cand_mask || view.tp_size != 4)
         return cudaErrorInvalidValue;
     const int ratio = attn.compress_ratio;
     const int last_pos = chunk_start + v2.rank_map.local_to_global(tp_rank, local_valid - 1);
@@ -426,14 +426,17 @@ cudaError_t v2_index_mxfp4(int layer_id, const LayerAttnWeights& attn, int chunk
                        last_vis <= v2_idx::XML_MAX_KEYS && view.max_seq_len > 0;
     if (!mxfp4) {
         return nsa_state.v2_index_legacy(layer_id, attn, chunk_start, tp_rank, M,
-                                         local_valid, keys_only, index_bound, s, row_skip,
+                                         local_valid, keys_only, index_bound, s, mask_row_off,
                                          chunk_start + M, local_row_off, topk_row_off);
     }
-    // Skipped prefix rows keep the L20 global-row mask layout. M is the
-    // distance from this slice's chunk_start to the full chunk end so the
-    // mask pitch matches the single-pass layer layout.
+    // mask_row_off counts this rank's own rows before the slice, so skipped
+    // prefix rows keep the L20 mask layout. M is the distance from this slice's
+    // chunk_start to the full chunk end so the mask pitch matches the
+    // single-pass layer layout. L20 writes the mask where later layers read it.
     const int mask_bytes = ((chunk_start + M + 127) / 128) * 16;
-    uint8_t* cand_mask = view.cand_mask + (size_t)row_skip * mask_bytes;
+    if (mask_row_off < 0 || (size_t)(mask_row_off + local_valid) * mask_bytes > view.cand_bytes)
+        return cudaErrorInvalidValue;
+    uint8_t* cand_mask = view.cand_mask + (size_t)mask_row_off * mask_bytes;
     const __nv_bfloat16* iq = view.iq + (size_t)local_row_off * INDEX_HEADS * INDEX_HEAD_DIM;
     const float* iw = view.iw + (size_t)local_row_off * INDEX_HEADS;
     const int topk_off = (topk_row_off >= 0) ? topk_row_off : local_row_off;
@@ -454,7 +457,7 @@ cudaError_t v2_index_mxfp4(int layer_id, const LayerAttnWeights& attn, int chunk
     sc.bkey_words = v2.idx_bkey_words;
     return v2_idx::run_mxfp4_index(
         iq, iw, view.index_k, view.scores, view.score_words,
-        cand_mask, view.cand_local, topk, view.max_seq_len,
+        cand_mask, cand_mask, topk, view.max_seq_len,
         tp_rank, view.tp_size, layer_id, ratio, chunk_start, M, local_valid,
         index_bound, sc, s, &v2.rank_map, chunk_start, need_cand_mask,
         reuse_packed_keys);
@@ -462,14 +465,18 @@ cudaError_t v2_index_mxfp4(int layer_id, const LayerAttnWeights& attn, int chunk
 
 cudaError_t v2_index_mxfp4_pre(int layer_id, const LayerAttnWeights& attn, int row_chunk_start,
                                int old_key_end, int tp_rank, int M, int local_valid, bool keys_only,
-                               cudaStream_t s, int local_row_off, bool need_cand_mask,
-                               v2_idx::V2IdxOverlapState& st) {
+                               cudaStream_t s, int mask_row_off, int local_row_off,
+                               bool need_cand_mask, v2_idx::V2IdxOverlapState& st) {
     st = v2_idx::V2IdxOverlapState{};
     if (!attn.has_indexer || keys_only || local_valid <= 0 || checkpoint_prefill || !v2.mxfp4_idx)
         return cudaSuccess;
     const NsaMhcState::V2IndexView view = nsa_state.v2_index_view(layer_id);
-    if (!view.iq || !view.iw || !view.index_k || !view.scores || !view.cand_local || view.tp_size != 4)
+    if (!view.iq || !view.iw || !view.index_k || !view.scores || !view.cand_mask || view.tp_size != 4)
         return cudaSuccess;
+    const int mask_bytes = ((row_chunk_start + M + 127) / 128) * 16;
+    if (mask_row_off < 0 || (size_t)(mask_row_off + local_valid) * mask_bytes > view.cand_bytes)
+        return cudaErrorInvalidValue;
+    uint8_t* cand_mask = view.cand_mask + (size_t)mask_row_off * mask_bytes;
     const __nv_bfloat16* iq = view.iq + (size_t)local_row_off * INDEX_HEADS * INDEX_HEAD_DIM;
     const float* iw = view.iw + (size_t)local_row_off * INDEX_HEADS;
     v2_idx::Mxfp4Scratch sc;
@@ -478,18 +485,18 @@ cudaError_t v2_index_mxfp4_pre(int layer_id, const LayerAttnWeights& attn, int r
     sc.tile_cap = v2.idx_tile_cap; sc.bits_global = v2.idx_bits; sc.bkey_global = v2.idx_bkey;
     sc.bits_words = v2.idx_bits_words; sc.bkey_words = v2.idx_bkey_words;
     return v2_idx::run_mxfp4_index_pre(
-        iq, iw, view.index_k, view.scores, view.score_words, view.cand_local,
+        iq, iw, view.index_k, view.scores, view.score_words, cand_mask,
         view.max_seq_len, tp_rank, view.tp_size, layer_id, attn.compress_ratio,
         row_chunk_start, old_key_end, M, local_valid, sc, s, &v2.rank_map, need_cand_mask, st);
 }
 
-cudaError_t v2_index_mxfp4_tail(int layer_id, int tp_rank, cudaStream_t s, int row_skip,
+cudaError_t v2_index_mxfp4_tail(int layer_id, int tp_rank, cudaStream_t s, int mask_row_off,
                                 int local_row_off, int topk_row_off,
                                 const v2_idx::V2IdxOverlapState& st) {
     const NsaMhcState::V2IndexView view = nsa_state.v2_index_view(layer_id);
-    if (!view.iw || !view.index_k || !view.scores || !view.topk || !view.cand_mask || !view.cand_local)
+    if (!view.iw || !view.index_k || !view.scores || !view.topk || !view.cand_mask)
         return cudaErrorInvalidValue;
-    uint8_t* cand_mask = view.cand_mask + (size_t)row_skip * st.mask_bytes;
+    uint8_t* cand_mask = view.cand_mask + (size_t)mask_row_off * st.mask_bytes;
     const float* iw = view.iw + (size_t)local_row_off * INDEX_HEADS;
     const int topk_off = (topk_row_off >= 0) ? topk_row_off : local_row_off;
     int32_t* topk = view.topk + (size_t)topk_off * INDEX_TOPK;
@@ -499,7 +506,7 @@ cudaError_t v2_index_mxfp4_tail(int layer_id, int tp_rank, cudaStream_t s, int r
     sc.tile_cap = v2.idx_tile_cap; sc.bits_global = v2.idx_bits; sc.bkey_global = v2.idx_bkey;
     sc.bits_words = v2.idx_bits_words; sc.bkey_words = v2.idx_bkey_words;
     return v2_idx::run_mxfp4_index_tail(
-        iw, view.index_k, view.scores, cand_mask, view.cand_local, topk, tp_rank, sc, s, st);
+        iw, view.index_k, view.scores, cand_mask, cand_mask, topk, tp_rank, sc, s, st);
 }
 
 bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool last_chunk,
@@ -850,7 +857,7 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
     // Wave 73-r46: Tighter 16-row (4 local rows/rank) tail-clip alignment on
     // L21..L39 for non-128 prompt lengths (e.g. Staggered C=4 M=15456..15459,
     // long_32k M=15078). Eliminates 96..224 causally unreachable dead rows per
-    // layer while preserving cyclic rank ownership (skip%4==0), cand_mask global
+    // layer while preserving cyclic rank ownership (skip%4==0), cand_mask owner-local
     // row indexing, and DSpark tap_base retention (identical to 256/128 on 8K/16K).
     static const bool w73_tail_align16_env = [] {
         const char* v = std::getenv("DSV41_W73_TAIL_ALIGN16");
@@ -1182,7 +1189,8 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
                     V2_CALL(cudaEventRecord(ev_shared_fork, s));
                     V2_CALL(cudaStreamWaitEvent(shared_stream, ev_shared_fork, 0));
                     V2_CALL(v2_index_mxfp4(l, w.attn, chunk_start + ov_skip, rank, ov_rows, ov_loc,
-                                           keys_only, true, shared_stream, ov_skip, 0, false, ov_j_off, reuse_ov));
+                                           keys_only, true, shared_stream, rmap.local_rows(rank, ov_skip),
+                                           0, false, ov_j_off, reuse_ov));
                     V2_CALL(cudaEventRecord(ev_shared_done, shared_stream));
                     idx_later_forked = true;
                 }
@@ -1196,7 +1204,8 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
                 V2_CALL(cudaEventRecord(ev_shared_fork, s));
                 V2_CALL(cudaStreamWaitEvent(shared_stream, ev_shared_fork, 0));
                 V2_CALL(v2_index_mxfp4_pre(l, w.attn, chunk_start + ov_skip, chunk_start, rank, ov_rows, ov_loc,
-                                           keys_only, shared_stream, 0, layers_run > 24, idx_comp_ov));
+                                           keys_only, shared_stream, rmap.local_rows(rank, ov_skip), 0,
+                                           layers_run > 24, idx_comp_ov));
                 if (idx_comp_ov.active) {
                     V2_CALL(cudaEventRecord(ev_shared_done, shared_stream));
                     idx_comp_forked = true;
@@ -1246,7 +1255,8 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
                     V2_CALL(cudaEventRecord(ev_shared_fork, s));
                     V2_CALL(cudaStreamWaitEvent(shared_stream, ev_shared_fork, 0));
                     V2_CALL(v2_index_mxfp4(l, w.attn, chunk_start + ov_skip, rank, ov_rows, ov_loc,
-                                           keys_only, true, shared_stream, ov_skip, 0, false, ov_j_off, reuse_ov));
+                                           keys_only, true, shared_stream, rmap.local_rows(rank, ov_skip),
+                                           0, false, ov_j_off, reuse_ov));
                     V2_CALL(cudaEventRecord(ev_shared_done, shared_stream));
                     idx_later_forked = true;
                 }
@@ -1260,7 +1270,8 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
                 V2_CALL(cudaEventRecord(ev_shared_fork, s));
                 V2_CALL(cudaStreamWaitEvent(shared_stream, ev_shared_fork, 0));
                 V2_CALL(v2_index_mxfp4_pre(l, w.attn, chunk_start + ov_skip, chunk_start, rank, ov_rows, ov_loc,
-                                           keys_only, shared_stream, 0, layers_run > 24, idx_comp_ov));
+                                           keys_only, shared_stream, rmap.local_rows(rank, ov_skip), 0,
+                                           layers_run > 24, idx_comp_ov));
                 if (idx_comp_ov.active) {
                     V2_CALL(cudaEventRecord(ev_shared_done, shared_stream));
                     idx_comp_forked = true;
@@ -1428,7 +1439,8 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
             idx_later_forked = false;
         } else if (idx_comp_forked) {
             V2_CALL(cudaStreamWaitEvent(s, ev_shared_done, 0));
-            V2_CALL(v2_index_mxfp4_tail(l, rank, s, skip, idx_local_row_off, j_off, idx_comp_ov));
+            V2_CALL(v2_index_mxfp4_tail(l, rank, s, rmap.local_rows(rank, skip), idx_local_row_off,
+                                        j_off, idx_comp_ov));
             if (l == CANDIDATE_SOURCE_L && idx_comp_ov.last_vis > INDEX_TOPK &&
                 idx_comp_ov.last_vis <= v2_idx::XML_MAX_KEYS) {
                 l20_idx_packed = true;
@@ -1443,14 +1455,16 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
                 const bool reuse_k = (l > CANDIDATE_SOURCE_L) && l20_idx_packed && (l20_idx_vis == cur_last_vis);
                 const bool need_cand_l = (layers_run > 24) && (cur_last_vis > v2_idx::XML_CANDIDATE_LIMIT);
                 V2_CALL(v2_index_mxfp4(l, w.attn, chunk_start + skip, rank, rows, loc_rows,
-                                       keys_only, true, s, skip, idx_local_row_off, need_cand_l, j_off, reuse_k));
+                                       keys_only, true, s, rmap.local_rows(rank, skip), idx_local_row_off,
+                                       need_cand_l, j_off, reuse_k));
                 if (l == CANDIDATE_SOURCE_L && cur_last_vis > INDEX_TOPK && cur_last_vis <= v2_idx::XML_MAX_KEYS) {
                     l20_idx_packed = true;
                     l20_idx_vis = cur_last_vis;
                 }
             } else {
                 V2_CALL(nsa_state.v2_index_legacy(l, w.attn, chunk_start + skip, rank, rows,
-                                                  loc_rows, keys_only, true, s, skip, -1, idx_local_row_off, j_off));
+                                                  loc_rows, keys_only, true, s, rmap.local_rows(rank, skip),
+                                                  -1, idx_local_row_off, j_off));
             }
         }
         if (prof && !pend()) return false;
@@ -2216,10 +2230,11 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
             if (w.attn.has_indexer && locA > 0) {
                 if (v2.mxfp4_idx)
                     V2_CALL(v2_index_mxfp4(l, w.attn, startA, rank, rows, locA,
-                                           keys_only, true, s, skip, 0, layers_run > 24, j_off));
+                                           keys_only, true, s, rmap.local_rows(rank, skip), 0,
+                                           layers_run > 24, j_off));
                 else
                     V2_CALL(nsa_state.v2_index_legacy(l, w.attn, startA, rank, rows,
-                                                      locA, keys_only, true, s, skip,
+                                                      locA, keys_only, true, s, rmap.local_rows(rank, skip),
                                                       startA + rows, 0, j_off));
             }
             V2_CALL(nsa_state.v2_attn_apply(l, w.attn, fp8_ws, startA, rank,
@@ -2244,11 +2259,12 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
             if (w.attn.has_indexer && locB > 0) {
                 if (v2.mxfp4_idx)
                     V2_CALL(v2_index_mxfp4(l, w.attn, startB, rank, rowsB, locB,
-                                           keys_only, true, s, skip + H_ab, locA, layers_run > 24,
+                                           keys_only, true, s, rmap.local_rows(rank, skip) + locA, locA,
+                                           layers_run > 24,
                                            j_off + locA));
                 else
                     V2_CALL(nsa_state.v2_index_legacy(l, w.attn, startB, rank, rowsB,
-                                                      locB, keys_only, true, s, skip + H_ab,
+                                                      locB, keys_only, true, s, rmap.local_rows(rank, skip) + locA,
                                                       startB + rowsB, locA, j_off + locA));
             }
             V2_CALL(nsa_state.v2_attn_apply(l, w.attn, fp8_ws, startB, rank,
@@ -2301,10 +2317,11 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
             if (w.attn.has_indexer && locA > 0) {
                 if (v2.mxfp4_idx)
                     V2_CALL(v2_index_mxfp4(l, w.attn, startA, rank, rows, locA,
-                                           keys_only, true, s, skip, 0, layers_run > 24, j_off));
+                                           keys_only, true, s, rmap.local_rows(rank, skip), 0,
+                                           layers_run > 24, j_off));
                 else
                     V2_CALL(nsa_state.v2_index_legacy(l, w.attn, startA, rank, rows,
-                                                      locA, keys_only, true, s, skip,
+                                                      locA, keys_only, true, s, rmap.local_rows(rank, skip),
                                                       startA + rows, 0, j_off));
             }
             V2_CALL(nsa_state.v2_attn_apply(l, w.attn, fp8_ws, startA, rank,
@@ -2331,11 +2348,12 @@ bool prefill_v2_impl(int M, int chunk_start, int omit, int prompt_rows, bool las
             if (w.attn.has_indexer && locB > 0) {
                 if (v2.mxfp4_idx)
                     V2_CALL(v2_index_mxfp4(l, w.attn, startB, rank, rowsB, locB,
-                                           keys_only, true, s, skip + H_ab, locA, layers_run > 24,
+                                           keys_only, true, s, rmap.local_rows(rank, skip) + locA, locA,
+                                           layers_run > 24,
                                            j_off + locA));
                 else
                     V2_CALL(nsa_state.v2_index_legacy(l, w.attn, startB, rank, rowsB,
-                                                      locB, keys_only, true, s, skip + H_ab,
+                                                      locB, keys_only, true, s, rmap.local_rows(rank, skip) + locA,
                                                       startB + rowsB, locA, j_off + locA));
             }
             V2_CALL(nsa_state.v2_attn_apply(l, w.attn, fp8_ws, startB, rank,
