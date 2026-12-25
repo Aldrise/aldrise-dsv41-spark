@@ -2953,6 +2953,8 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
         }
         if (!cuda_ok(cudaStreamSynchronize(stream), "batch pre-capture sync"))
             return false;
+        reclaim_graphs();
+        const double build_start = now_ms();
         if (batch_graphs_.size() >= 128) {
             if (batch_graphs_.front().exec) cudaGraphExecDestroy(batch_graphs_.front().exec);
             batch_graphs_.erase(batch_graphs_.begin());
@@ -2996,9 +2998,11 @@ bool batch_decode_forward(const batch::BatchStepCmd& cmd,
             ent.row_offsets.push_back(a.row_offset);
         }
         batch_graphs_.push_back(std::move(ent));
-        log_graph_memory("batch-verify", n_act, total_rows, batch_graphs_.size(), mem_before);
+        log_graph_memory("batch-verify", n_act, total_rows, batch_graphs_.size(), mem_before,
+                         now_ms() - build_start);
         ge = &batch_graphs_.back();
     }
+    if (ge) ge->last_use = ++graph_clock_;
     if (no_graph) {
         cudaError_t br = run_body();
         if (br != cudaSuccess) {
