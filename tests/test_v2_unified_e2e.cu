@@ -672,11 +672,12 @@ static void run_index_test() {
         CHECK(cudaMemcpy(b.data(), cm_mx, b.size(), cudaMemcpyDeviceToHost));
         int cdiff = 0;
         for (int r = 0; r < N; r++) {
-            size_t base = (size_t)(4 * r + rank) * mask20;
+            size_t base = (size_t)r * mask20;
             for (int k = 0; k < mask20; k++) cdiff += a[base + k] != b[base + k];
         }
         printf("[test] mxfp4 indexer layer20 candidate mask byte diffs=%d/%d\n", cdiff,
                N * mask20);
+        require(cdiff == 0, "mxfp4 candidate mask match");
         // later layer 24 using each pipeline's own candidate mask
         CHECK(v2_test_select_index_rows(24, 1, MAXSEQ, first, N, rank, mask20, true,
                                         dq, dw, dk, sc_leg, score_words, cm_leg, cl_leg,

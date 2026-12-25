@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
                     v2i::mxfp4_candidate_mask<<<t,256,cand_smem,0>>>(d_scores,pitch,d_clocal,mask_bytes,r0,t,first,4,ratio,MAXSEQ,nb_max);
                 }
                 CK(cudaEventRecord(ev[3]));
-                v2i::mxfp4_scatter_cand<<<n,128,0,0>>>(d_clocal,d_cmask,n,mask_bytes,rank);
+                v2i::mxfp4_publish_cand(d_clocal,d_cmask,n,mask_bytes,(cudaStream_t)0);
                 CK(cudaEventRecord(ev[4]));
             } else { CK(cudaEventRecord(ev[3])); CK(cudaEventRecord(ev[4])); }
             for(int r0=0;r0<n;r0+=cap){

@@ -342,6 +342,7 @@ struct W70NsaImplBase {
     uint8_t *d_cand_mask_ = nullptr;
     int32_t *d_topk_idxs_ = nullptr;
     size_t score_words = 0;
+    size_t cand_mask_bytes = 0;
     // Wave 65 Qwen4 V8.2 ports scratch (< 7 MiB total):
     uint32_t *d_par_topk_scratch_ = nullptr;
     int par_topk_max_rows_ = 0;
@@ -356,7 +357,6 @@ struct W70NsaImplBase {
         void *ag_full = nullptr;
         float *cval_local = nullptr;
         float *cgate_local = nullptr;
-        uint8_t *cand_local = nullptr;
         __nv_bfloat16 *kv_stage = nullptr;
         uint8_t *comp_stage = nullptr;
         uint8_t *win_fp4 = nullptr;
@@ -5180,6 +5180,7 @@ cudaError_t NsaMhcState::pack_attn_sp(const LayerAttnWeights &a, Fp8GemmWorkspac
 struct IndexPanel {
     int first, count, step, rank, mask_bytes;
     V2RowPos rp{};
+    bool owner_mask = false; // mask rows are owner-local (V2), not gathered global rows
     static IndexPanel make(int start, int n, int max_seq, int rank = -1, int end = 0) {
         if (rank < 0) return {start,n,1,0,candidate_stride(max_seq)};
         return {start+rank,(n+3-rank)/4,4,rank,sp_mask_bytes(end)};
@@ -5242,7 +5243,8 @@ static cudaError_t select_index_rows(IndexPanel panel, int layer_id, int ratio, 
     const bool use_map = !impl_rank_map_balanced(panel);
     IndexRows rows{};
     rows.step = panel.step;
-    rows.mask_pitch = use_map ? panel.mask_bytes : panel.mask_bytes * (later ? panel.step : 1);
+    const bool local_mask = use_map || panel.owner_mask;
+    rows.mask_pitch = local_mask ? panel.mask_bytes : panel.mask_bytes * (later ? panel.step : 1);
     if (use_map) {
         rows.rp = panel.rp;
         rows.rp.active = 1;
@@ -5255,7 +5257,7 @@ static cudaError_t select_index_rows(IndexPanel panel, int layer_id, int ratio, 
     const int pitch = sharded ? std::max(1,last_vis) : max_seq;
     const int cap = sharded ? std::min(size_t(n),(score_words/pitch) & ~size_t(3)) : 256;
     if (cap < 1) return cudaErrorInvalidValue;
-    if (later && !use_map) candidate += size_t(panel.rank)*panel.mask_bytes;
+    if (later && !local_mask) candidate += size_t(panel.rank)*panel.mask_bytes;
     if (sharded && source) {
         // Initialize padding and invisible suffixes before transmitting them.
         auto e = cudaMemsetAsync(candidate,0,size_t(n)*panel.mask_bytes,s);
@@ -5372,6 +5374,8 @@ static cudaError_t run_attention(ImplT *im, int layer_id, const __nv_bfloat16 *x
         return cudaErrorInvalidValue;
     const auto panel = IndexPanel::make(start_pos,M,im->max_seq_len,
         sp_index ? im->tp_rank : -1, sp_index ? sp_index->chunk_end : 0);
+    if (attn.has_indexer && !keys_only &&
+        size_t(row_offset + M) * panel.mask_bytes > im->cand_mask_bytes) return cudaErrorInvalidValue;
     auto* candidate_rows = im->d_cand_mask_ + size_t(row_offset) * panel.mask_bytes;
     auto* topk_rows = im->d_topk_idxs_ + size_t(row_offset) * INDEX_TOPK;
     // Project only live rows. Keep the original reduction grouping for
@@ -5854,14 +5858,6 @@ __global__ void k_v2_ring_update(__nv_bfloat16* __restrict__ ring, const __nv_bf
     for (int d = threadIdx.x; d < HEAD_DIM; d += blockDim.x)
         ring[(size_t)slot * HEAD_DIM + d] = kv[(size_t)r * HEAD_DIM + d];
 }
-__global__ void k_v2_cand_scatter(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
-                                  int rows, int bytes, V2RowPos rp) {
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    uint8_t* out = dst + (size_t)rp.mask_row(r) * bytes;
-    const uint8_t* in = src + (size_t)r * bytes;
-    for (int i = threadIdx.x; i < bytes; i += blockDim.x) out[i] = in[i];
-}
 
 // Standalone verification hook: run the legacy select_index_rows path on
 // caller-owned buffers with V2 cyclic-row (step=4) semantics.
@@ -5874,16 +5870,15 @@ cudaError_t v2_test_select_index_rows(int layer_id, int ratio, int max_seq_len,
                                       size_t scratch_bytes, cudaStream_t s) {
     const bool source = (layer_id == CANDIDATE_SOURCE_L);
     IndexPanel panel{first, local_valid, 4, rank, mask_bytes};
+    panel.owner_mask = true;
     uint8_t* cand = source ? cand_local : cand_mask;
     cudaError_t e = select_index_rows(panel, layer_id, ratio, max_seq_len, nullptr, iq, iw, ik,
                                       nullptr, scores, score_words, cand, topk, index_bound,
                                       scratch, scratch_bytes, s);
     if (e != cudaSuccess) return e;
-    if (source) {
-        k_v2_cand_scatter<<<local_valid, 128, 0, s>>>(cand_local, cand_mask, local_valid,
-                                                      mask_bytes, V2RowPos::linear(first, 4, rank));
-        e = cudaGetLastError();
-    }
+    if (source && cand_local != cand_mask)
+        e = cudaMemcpyAsync(cand_mask, cand_local, (size_t)local_valid * mask_bytes,
+                            cudaMemcpyDeviceToDevice, s);
     return e;
 }
 
@@ -7326,7 +7321,7 @@ NsaMhcState::V2IndexView NsaMhcState::v2_index_view(int layer_id) const {
     v.scores = im->d_scores_;
     v.score_words = im->score_words;
     v.cand_mask = im->d_cand_mask_;
-    v.cand_local = im->v2.cand_local;
+    v.cand_bytes = im->cand_mask_bytes;
     v.topk = im->d_topk_idxs_;
     v.max_rows = im->max_rows;
     v.max_seq_len = im->max_seq_len;
@@ -7338,7 +7333,7 @@ NsaMhcState::V2IndexView NsaMhcState::v2_index_view(int layer_id) const {
 cudaError_t NsaMhcState::v2_index_legacy(int layer_id, const LayerAttnWeights& attn,
                                          int chunk_start, int tp_rank, int M, int local_valid,
                                          bool keys_only, bool index_bound, cudaStream_t s,
-                                         int row_skip, int full_end, int local_row_off,
+                                         int mask_row_off, int full_end, int local_row_off,
                                          int topk_row_off) {
     if (!impl_) return cudaErrorInvalidValue;
     if (checkpoint_prefill) return cudaErrorInvalidValue;
@@ -7352,12 +7347,15 @@ cudaError_t NsaMhcState::v2_index_legacy(int layer_id, const LayerAttnWeights& a
         topk_off < 0 || topk_off + local_valid > im->v2.local_cap)
         return cudaErrorInvalidValue;
     const int mask_bytes = sp_mask_bytes(full_end >= 0 ? full_end : chunk_start + M);
-    const bool source = (layer_id == CANDIDATE_SOURCE_L);
+    if (mask_row_off < 0 ||
+        (size_t)(mask_row_off + local_valid) * mask_bytes > im->cand_mask_bytes)
+        return cudaErrorInvalidValue;
     IndexPanel panel{chunk_start + tp_rank, local_valid, 4, tp_rank, mask_bytes};
+    panel.owner_mask = true;
     panel.rp = v2_row_pos_for(im->v2.rank_map, chunk_start, tp_rank,
                               chunk_start + tp_rank, 4);
-    uint8_t* cand = source ? im->v2.cand_local
-                           : im->d_cand_mask_ + (size_t)row_skip * mask_bytes;
+    // L20 writes the owned rows in place; the later layers read the same rows.
+    uint8_t* cand = im->d_cand_mask_ + (size_t)mask_row_off * mask_bytes;
     const __nv_bfloat16* iq = im->d_iq_ + (size_t)local_row_off * INDEX_HEADS * INDEX_HEAD_DIM;
     const float* iw = im->d_iw_ + (size_t)local_row_off * INDEX_HEADS;
     int32_t* topk = im->d_topk_idxs_ + (size_t)topk_off * INDEX_TOPK;
@@ -7366,14 +7364,6 @@ cudaError_t NsaMhcState::v2_index_legacy(int layer_id, const LayerAttnWeights& a
                                       iq, iw, im->cur_index_k(bank), nullptr,
                                       im->d_scores_, im->score_words, cand, topk,
                                       index_bound, im->d_attn_out_, scratch_bytes, s);
-    if (e != cudaSuccess) return e;
-    if (source) {
-        k_v2_cand_scatter<<<local_valid, 128, 0, s>>>(
-            im->v2.cand_local, im->d_cand_mask_ + (size_t)row_skip * mask_bytes,
-            local_valid, mask_bytes, panel.rp);
-        e = cudaGetLastError();
-        if (e != cudaSuccess) return e;
-    }
     return e;
 }
 
@@ -8807,7 +8797,12 @@ cudaError_t NsaMhcState::init(int tp_rank, int max_seq_len, int max_rows, int tp
     impl_->score_words = index_score_words(tp_size,max_rows,max_seq_len);
     e = alloc((void **)&impl_->d_scores_, impl_->score_words * sizeof(float));
     if (e != cudaSuccess) return e;
-    e = alloc((void **)&impl_->d_cand_mask_, (size_t)max_rows * (tp_size == 4 ? sp_mask_bytes(max_seq_len) : candidate_stride(max_seq_len)));
+    // V2 keeps only this rank's rows, plus a few rows of slack so up to eight packed
+    // slots can align their regions. The gathered TP4 and TP3 paths index global rows.
+    impl_->cand_mask_bytes = tight
+        ? (v2_rows + 64) * sp_mask_bytes(max_seq_len)
+        : (size_t)max_rows * (tp_size == 4 ? sp_mask_bytes(max_seq_len) : candidate_stride(max_seq_len));
+    e = alloc((void **)&impl_->d_cand_mask_, impl_->cand_mask_bytes);
     if (e != cudaSuccess) return e;
     e = alloc((void **)&impl_->d_topk_idxs_, v2_rows * INDEX_TOPK * sizeof(int32_t));
     if (e != cudaSuccess) return e;
@@ -8830,7 +8825,6 @@ cudaError_t NsaMhcState::init(int tp_rank, int max_seq_len, int max_rows, int tp
             auto& vb = impl_->v2;
             vb.max_rows_pad = (max_rows + 3) & ~3;
             vb.local_cap = local_cap;
-            const size_t mask_bytes = (size_t)sp_mask_bytes(max_seq_len);
             e = alloc((void **)&vb.kv_full, (size_t)vb.max_rows_pad * HEAD_DIM * 2);
             if (e == cudaSuccess) e = alloc((void **)&vb.win,
                 (size_t)(vb.max_rows_pad + WINDOW_SIZE) * HEAD_DIM * 2);
@@ -8840,7 +8834,6 @@ cudaError_t NsaMhcState::init(int tp_rank, int max_seq_len, int max_rows, int tp
             if (e == cudaSuccess) e = alloc((void **)&vb.ag_full, (size_t)vb.max_rows_pad * 5328);
             if (e == cudaSuccess) e = alloc((void **)&vb.cval_local, (size_t)vb.local_cap * HEAD_DIM * sizeof(float));
             if (e == cudaSuccess) e = alloc((void **)&vb.cgate_local, (size_t)vb.local_cap * HEAD_DIM * sizeof(float));
-            if (e == cudaSuccess) e = alloc((void **)&vb.cand_local, (size_t)vb.local_cap * mask_bytes);
             if (e == cudaSuccess) e = alloc((void **)&vb.kv_stage, (size_t)vb.local_cap * HEAD_DIM * 2);
             if (e == cudaSuccess) e = alloc((void **)&vb.comp_stage, (size_t)vb.local_cap * 5328);
             if (e != cudaSuccess) return e;
@@ -8957,7 +8950,6 @@ void NsaMhcState::shutdown() {
     freep(impl_->v2.kv_full); freep(impl_->v2.win);
     freep(impl_->v2.ag_local); freep(impl_->v2.ag_full);
     freep(impl_->v2.cval_local); freep(impl_->v2.cgate_local);
-    freep(impl_->v2.cand_local);
     freep(impl_->v2.kv_stage); freep(impl_->v2.comp_stage); freep(impl_->v2.win_fp4);
     bytes_ = 0;
 }

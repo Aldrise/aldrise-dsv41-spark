@@ -19,6 +19,7 @@
 #include "v2_lean_rdma.cuh"
 #include "mxfp4_draft_gemv.cuh"
 #include "v2_dec_fp4.cuh"
+#include "v2_mem_log.h"
 #include <cooperative_groups.h>
 
 #include <algorithm>
@@ -7462,10 +7463,15 @@ cudaError_t DSparkTp3Drafter::Impl::build_graph(
                 tp_rank, graph_slot, rows, n, kernels, copies);
     }
     cudaGraphExec_t exec = nullptr;
+    const long mem_before = mem_available_mib();
     cudaError_t inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
     cudaGraphDestroy(g);
     if (inst_err != cudaSuccess) return inst_err;
     store_slot_graph(graph_slot, rows, exec);
+    size_t held = 0;
+    for (const auto& slot : slot_graph_exec)
+        for (cudaGraphExec_t ex : slot) held += ex != nullptr;
+    log_graph_memory("draft", 1, rows, held, mem_before);
     cap_model = &model;
     cap_nsa = &nsa_state;
     cap_fp8 = &fp8_ws;
@@ -8639,6 +8645,7 @@ cudaError_t DSparkTp3Drafter::draft_block_batch(int n_slots,
             if (e != cudaSuccess) { if (g) cudaGraphDestroy(g); return e; }
             if (end_err != cudaSuccess) { if (g) cudaGraphDestroy(g); return end_err; }
             cudaGraphExec_t exec = nullptr;
+            const long mem_before = mem_available_mib();
             cudaError_t inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
             cudaGraphDestroy(g);
             if (inst_err != cudaSuccess) return inst_err;
@@ -8657,6 +8664,7 @@ cudaError_t DSparkTp3Drafter::draft_block_batch(int n_slots,
             ent.exec = exec;
             ent.last_use = 0;
             im.batch_graphs.push_back(ent);
+            log_graph_memory("batch-draft", n_slots, rows_per_slot, im.batch_graphs.size(), mem_before);
             im.bcap_model = &model; im.bcap_nsa = &nsa_state; im.bcap_fp8 = &fp8_ws;
             im.bcap_moe = &moe_ws; im.bcap_comm = &comm; im.bcap_ring = im.v2_ring;
             hit = &im.batch_graphs.back();

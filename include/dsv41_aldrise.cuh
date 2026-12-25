@@ -1192,8 +1192,8 @@ public:
         const __nv_bfloat16* index_k = nullptr;
         float* scores = nullptr;
         size_t score_words = 0;
-        uint8_t* cand_mask = nullptr;
-        uint8_t* cand_local = nullptr;
+        uint8_t* cand_mask = nullptr; // owner-local rows; mask bytes per row vary per call
+        size_t cand_bytes = 0;
         int32_t* topk = nullptr;
         int max_rows = 0;
         int max_seq_len = 0;
@@ -1204,7 +1204,7 @@ public:
     // Legacy Higham-screened page indexer (select_index_rows path).
     cudaError_t v2_index_legacy(int layer_id, const LayerAttnWeights& attn, int chunk_start,
                                 int tp_rank, int M, int local_valid, bool keys_only,
-                                bool index_bound, cudaStream_t s, int row_skip = 0,
+                                bool index_bound, cudaStream_t s, int mask_row_off = 0,
                                 int full_end = -1, int local_row_off = 0, int topk_row_off = -1);
     // Local cyclic-row projections: wqkv_a, norm split, KV RoPE+FP8 grid,
     // optional compressor FP32 locals, optional index Q/weights locals.

@@ -1596,13 +1596,12 @@ __global__ __launch_bounds__(256) void mxfp4_topk_rows(
     }
 }
 
-__global__ void mxfp4_scatter_cand(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
-                                   int rows, int bytes, V2RowPos rp) {
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    uint8_t* out = dst + (size_t)rp.mask_row(r) * bytes;
-    const uint8_t* in = src + (size_t)r * bytes;
-    for (int i = threadIdx.x; i < bytes; i += blockDim.x) out[i] = in[i];
+// Publish the L20 mask for the later layers. The engine passes one buffer for
+// both, so this is a no-op there; separate buffers are copied row for row.
+inline void mxfp4_publish_cand(const uint8_t* src, uint8_t* dst, int rows, int bytes,
+                               cudaStream_t s) {
+    if (src != dst)
+        cudaMemcpyAsync(dst, src, (size_t)rows * bytes, cudaMemcpyDeviceToDevice, s);
 }
 
 
@@ -1619,7 +1618,7 @@ __global__ __launch_bounds__(128) void mxfp4_score_backup_gather(
     if (vis > max_seq) vis = max_seq;
     if (vis <= INDEX_TOPK) return;
     const int nb = (vis + CANDIDATE_BLOCK_SIZE - 1) / CANDIDATE_BLOCK_SIZE;
-    const uint8_t* cm = cand_mask + (size_t)(4 * pr + rank) * mask_bytes;
+    const uint8_t* cm = cand_mask + (size_t)pr * mask_bytes;
     const float* sc = scores + (size_t)lr * pitch;
     float* dst = backup + (size_t)lr * XML_CANDIDATE_LIMIT;
     __shared__ int wc[5];
@@ -1656,7 +1655,7 @@ __global__ __launch_bounds__(128) void mxfp4_score_backup_restore(
                                : 0;
     const int page_lim = seed_start / NSA_PAGE;
     const int nb = (vis + CANDIDATE_BLOCK_SIZE - 1) / CANDIDATE_BLOCK_SIZE;
-    const uint8_t* cm = cand_mask + (size_t)(4 * pr + rank) * mask_bytes;
+    const uint8_t* cm = cand_mask + (size_t)pr * mask_bytes;
     const uint8_t* rj = reject + (size_t)lr * reject_stride;
     float* sc = scores + (size_t)lr * pitch;
     const float* src = backup + (size_t)lr * XML_CANDIDATE_LIMIT;
@@ -4178,8 +4177,8 @@ inline cudaError_t run_mxfp4_index(
                 }
             }
             if (source && need_cand_mask) {
-                mxfp4_scatter_cand<<<n, 128, 0, s>>>(cand_local, cand_mask, n, mask_bytes, rp);
-                V2IDX_CHK("mxfp4_scatter_cand");
+                mxfp4_publish_cand(cand_local, cand_mask, n, mask_bytes, s);
+                V2IDX_CHK("mxfp4_publish_cand");
             }
             if (do_prof) {
                 float p_pack = 0.f;
@@ -4333,8 +4332,8 @@ inline cudaError_t run_mxfp4_index(
         V2IDX_CHK("mxfp4_topk_rows");
     }
     if (source && need_cand_mask) {
-        mxfp4_scatter_cand<<<n, 128, 0, s>>>(cand_local, cand_mask, n, mask_bytes, rp);
-        V2IDX_CHK("mxfp4_scatter_cand");
+        mxfp4_publish_cand(cand_local, cand_mask, n, mask_bytes, s);
+        V2IDX_CHK("mxfp4_publish_cand");
     }
     if (do_backup && backup_buf) {
         mxfp4_score_backup_restore<<<last_t, 128, 0, s>>>(
@@ -4638,14 +4637,14 @@ inline cudaError_t run_mxfp4_index_tail(
     if (e != cudaSuccess) return e;
     if (do_prof) cudaEventRecord(tp_ev[2], s);
 
-    // 3. L20 candidate mask + scatter (if source).
+    // 3. L20 candidate mask (if source).
     if (st.source && st.need_cand_mask) {
         mxfp4_candidate_mask_fast<<<st.n, 256, 0, s>>>(
             sc.bkey_global, st.bkey_stride, cand_local, st.mask_bytes,
             0, st.n, st.rp, st.ratio, st.max_seq_len);
         e = cudaGetLastError();
         if (e != cudaSuccess) return e;
-        mxfp4_scatter_cand<<<st.n, 128, 0, s>>>(cand_local, cand_mask, st.n, st.mask_bytes, st.rp);
+        mxfp4_publish_cand(cand_local, cand_mask, st.n, st.mask_bytes, s);
         e = cudaGetLastError();
         if (e != cudaSuccess) return e;
     }

@@ -54,6 +54,7 @@ NsaMhcState::FullPrefixBuffers NsaMhcState::prefix_full_buffers() {
 #include "v2_pf_dense_fp4.cuh"
 #include "cf_mlp_w12.h"
 #include "v2_prefix_pool.h"
+#include "v2_mem_log.h"
 #include "v2_prompt_logprobs.cuh"
 #include "v2_slot_sam.h"
 #include "v2_tree_spec.h"
@@ -1296,6 +1297,44 @@ struct AldriseDsv41Engine::Impl {
 
     cudaGraphExec_t graph_exec[batch::kMaxBatch][MAX_VERIFY_ROWS + 1]{};
     cudaGraphExec_t graph_exec_long[batch::kMaxBatch][MAX_VERIFY_ROWS + 1]{};
+    // Verify graphs held by build_verify_graph, with the time of their last launch.
+    std::unordered_map<cudaGraphExec_t*, uint64_t> solo_graph_use_;
+    uint64_t graph_clock_ = 0;
+    void touch_graph(cudaGraphExec_t* cell) { solo_graph_use_[cell] = ++graph_clock_; }
+
+    // Call right before a capture, with the stream synchronized. A graph costs
+    // about 27 MiB and there is one per bank, width and kind, so without this
+    // varied traffic uses up all free memory. While memory is above the floor
+    // nothing is freed and every graph is kept.
+    void reclaim_graphs() {
+        static constexpr size_t kKeep = 96;
+        const long floor = graph_free_floor_mib();
+        if (floor <= 0) return;
+        const long before = mem_available_mib();
+        if (before < 0 || before >= floor) return;
+        int freed = 0;
+        while (freed < 2 && solo_graph_use_.size() + batch_graphs_.size() > kKeep) {
+            auto solo = solo_graph_use_.end();
+            for (auto it = solo_graph_use_.begin(); it != solo_graph_use_.end(); ++it)
+                if (solo == solo_graph_use_.end() || it->second < solo->second) solo = it;
+            auto wide = batch_graphs_.end();
+            for (auto it = batch_graphs_.begin(); it != batch_graphs_.end(); ++it)
+                if (wide == batch_graphs_.end() || it->last_use < wide->last_use) wide = it;
+            if (wide != batch_graphs_.end() &&
+                (solo == solo_graph_use_.end() || wide->last_use < solo->second)) {
+                if (wide->exec) cudaGraphExecDestroy(wide->exec);
+                batch_graphs_.erase(wide);
+            } else {
+                if (*solo->first) cudaGraphExecDestroy(*solo->first);
+                *solo->first = nullptr;
+                solo_graph_use_.erase(solo);
+            }
+            ++freed;
+        }
+        fprintf(stderr, "[dsv41-mem] below the %ld MiB floor: freed %d graphs, kept %zu+%zu, available=%ld MiB (%+ld)\n",
+                floor, freed, solo_graph_use_.size(), batch_graphs_.size(),
+                mem_available_mib(), mem_available_mib() - before);
+    }
 
     std::vector<int32_t> host_seq; // committed tokens positions [0, host_seq.size())
     int32_t anchor_token = -1;
@@ -1355,6 +1394,7 @@ struct AldriseDsv41Engine::Impl {
     struct BatchSingleTokenCtx { Impl* im = nullptr; int bank = -1; bool skip_first = false; };
     struct BatchGraphEntry {
         uint64_t sig = 0;
+        uint64_t last_use = 0;
         cudaGraphExec_t exec = nullptr;
         int n_slots = 0;
         int total_rows = 0;
@@ -3299,6 +3339,8 @@ struct AldriseDsv41Engine::Impl {
         }
         if (!eager_prof && !cuda_ok(cudaStreamSynchronize(stream), "pre-capture sync"))
             return cudaGetLastError();
+        if (!eager_prof) reclaim_graphs();
+        const double build_start = now_ms();
         // Wave 56: initialize isolated solo seed_scratch workspace outside capture.
         const int seed_ov_mode = w56_seed_ov_mode();
         if (seed_ov_mode > 0 && part != 1 && temperature <= 0.f && M <= 16 &&
@@ -3859,14 +3901,18 @@ struct AldriseDsv41Engine::Impl {
             return end_err;
         }
         cudaGraphExec_t exec = nullptr;
+        const long mem_before = mem_available_mib();
         cudaError_t inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
         cudaGraphDestroy(g);
         if (inst_err != cudaSuccess) return inst_err;
-        if(part==1)prefix_graph[active_bank][M]=exec;
-        else if(part==2)suffix_graph[active_bank][int(temperature>0)][M]=exec;
-        else if(part==3)no_head_graph[active_bank][M]=exec;
-        else if(part==4)graph_exec_long[active_bank][M]=exec;
-        else (temperature>0?noisy_graph[active_bank]:graph_exec[active_bank])[M] = exec;
+        cudaGraphExec_t* cell = part==1 ? &prefix_graph[active_bank][M]
+                              : part==2 ? &suffix_graph[active_bank][int(temperature>0)][M]
+                              : part==3 ? &no_head_graph[active_bank][M]
+                              : part==4 ? &graph_exec_long[active_bank][M]
+                              : temperature>0 ? &noisy_graph[active_bank][M] : &graph_exec[active_bank][M];
+        *cell = exec;
+        touch_graph(cell);
+        log_graph_memory("verify", 1, M, solo_graph_use_.size(), mem_before, now_ms() - build_start);
         return cudaSuccess;
     }
 
@@ -6290,6 +6336,7 @@ struct AldriseDsv41Engine::Impl {
                     b1_capture = !prefix_graph[active_bank][M];
                     if(!prefix_graph[active_bank][M] && !cuda_ok(build_verify_graph(M,1),"build verify to L20"))return false;
                     split_start=now_ms();
+                    touch_graph(&prefix_graph[active_bank][M]);
                     if(!cuda_ok(cudaGraphLaunch(prefix_graph[active_bank][M],stream),"verify to L20"))return false;
                     // Every surviving node has all its ancestors in [0,cut).
                     // No row is reindexed. Never commit an abandoned row.
@@ -6314,6 +6361,7 @@ struct AldriseDsv41Engine::Impl {
                         cudaError_t ge = build_verify_graph(M, 3);
                         if (!cuda_ok(ge, "build_verify_graph(no_head)")) return false;
                     }
+                    touch_graph(&no_head_graph[active_bank][M]);
                     if (!cuda_ok(cudaGraphLaunch(no_head_graph[active_bank][M], stream), "cudaGraphLaunch(no_head)")) return false;
                     uint64_t r_seeds[MAX_VERIFY_ROWS];
                     uint32_t r_pos1[MAX_VERIFY_ROWS];
@@ -6355,6 +6403,7 @@ struct AldriseDsv41Engine::Impl {
                             nsa_state.set_par_topk_hint(-1);
                             if (!cuda_ok(ge, "build_verify_graph")) return false;
                         }
+                        touch_graph(&graphs[M]);
                         if (!cuda_ok(cudaGraphLaunch(graphs[M], stream), "cudaGraphLaunch")) return false;
                     }
                     if (!cuda_ok(cudaMemcpyAsync(h_global_top1, d_global_top1,
@@ -7108,7 +7157,12 @@ bool AldriseDsv41Engine::init(const Config& cfg) {
             const char* e = std::getenv("DSV41_W72_PREALLOC_SLOT0");
             return !e || !*e || std::atoi(e) != 0;
         }();
-        if (w72_prealloc_slot0 && im.num_persistent_slots_ > 0) {
+        // Only the single-stream path commits a pool slot, and with batching on it
+        // always runs in the ephemeral slot (batch_make_gp clears prefix_cache unless
+        // the pool already holds the prompt). Reuse goes through the per-bank warm
+        // snapshots below, so do not reserve a second full-context KV copy here.
+        // ensure_slot_storage() still allocates on demand.
+        if (w72_prealloc_slot0 && im.num_persistent_slots_ > 0 && !im.batch_mode_) {
             if (im.ensure_slot_storage(0)) {
                 auto& s0 = im.slots_[0];
                 if (s0.earlier_snapshot.data) (void)cudaMemsetAsync(s0.earlier_snapshot.data, 0, PrefixSnapshot::bytes, im.stream);
